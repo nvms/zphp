@@ -208,6 +208,35 @@ EOF
 "$ZPHP" run "$TMPDIR/gen_big.php" > "$TMPDIR/big_functions.php"
 run_test "big functions" "$TMPDIR/big_functions.php"
 
+# the entry script's source beside the executable shadows the packed one: the
+# compiled names, literals, doc comments and attributes point into that
+# source, which must live as long as the code does. the padding makes it big
+# enough that a freed copy is unmapped in release builds, not only poisoned
+cat > "$TMPDIR/beside.php" << 'EOF'
+<?php
+#[Attribute]
+class Tag { public function __construct(public string $text) {} }
+/** the doc comment of a shadowed function */
+#[Tag('an attribute text')]
+function shadowed_function_name(string $who): string { return "a string literal for $who"; }
+class ShadowedClass {
+    const LABEL = 'a class constant';
+    public $prop = 'a property default';
+    public function shadowedMethod() { return __METHOD__ . ' ' . self::LABEL . ' ' . $this->prop; }
+}
+$churn = [];
+for ($i = 0; $i < 2000; $i++) $churn[] = str_repeat(chr(65 + $i % 26), $i % 300);
+echo shadowed_function_name('disk'), "\n";
+echo (new ShadowedClass)->shadowedMethod(), "\n";
+$f = new ReflectionFunction('shadowed_function_name');
+echo $f->getName(), ' ', $f->getDocComment(), ' ', $f->getAttributes()[0]->newInstance()->text, "\n";
+print_r(get_defined_functions()['user']);
+print_r(array_map(fn($m) => $m->name, (new ReflectionClass('ShadowedClass'))->getMethods()));
+EOF
+printf '/* %s */\n' "$(head -c 4000000 /dev/zero | tr '\0' 'p')" >> "$TMPDIR/beside.php"
+beside_copy() { cp "$TMPDIR/beside.php" "$1/beside.php"; }
+PREPARE=beside_copy run_test "source beside the executable" "$TMPDIR/beside.php"
+
 # a project of several files: every require, autoloaded class, template and
 # data file has to come from the executable, which runs away from the tree
 APP="$TMPDIR/project"

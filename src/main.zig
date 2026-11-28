@@ -1223,8 +1223,18 @@ fn packedResult(allocator: std.mem.Allocator, packed_app: *const bundle.Bundle, 
 // the disk copy next to the executable shadows the packed entry script
 fn compileDiskEntry(allocator: std.mem.Allocator, entry: []const u8) !CompileResult {
     const source = try readSource(allocator, entry);
-    defer allocator.free(source);
-    return compileSource(allocator, source, entry);
+    var result = compileSource(allocator, source, entry) catch |err| {
+        allocator.free(source);
+        return err;
+    };
+    // compiled names, literals, doc comments and attribute texts are slices
+    // of the source: the result owns it from here
+    result.string_allocs.append(allocator, source) catch |err| {
+        allocator.free(source);
+        result.deinit();
+        return err;
+    };
+    return result;
 }
 
 // the script's remaining output. a write the reader refused (a closed pipe)
