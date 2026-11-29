@@ -2595,7 +2595,9 @@ pub const Value = union(enum) {
                 for (la.names, 0..) |name, i| {
                     if (i >= sa.len or i >= sb.len) break;
                     const va = sa[i];
-                    const vb = b.rawForScope(name, null);
+                    // one layout (php's same-class case) compares slot by
+                    // slot: a name repeats for privates of different classes
+                    const vb = if (b.slot_layout == a.slot_layout) sb[i] else b.rawForScope(name, null);
                     // an uninitialized property only equals another one
                     if (va == .undef or vb == .undef) {
                         if (va == .undef and vb == .undef) continue;
