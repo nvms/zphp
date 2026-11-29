@@ -14,6 +14,7 @@ const NativeContext = vm_mod.NativeContext;
 const NativeResult = vm_mod.NativeResult;
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 const object_properties = @import("../runtime/object_properties.zig");
+const memory = @import("../runtime/memory.zig");
 const Args = @import("string_ports.zig").Args;
 const html = @import("html.zig");
 
@@ -808,148 +809,262 @@ const Parser = struct {
         if (self.errcode == .none) self.errcode = .syntax;
     }
 
-    // value: object | array | a scalar token. returns null after an error
-    fn parseValue(self: *Parser, t: Token) RuntimeError!?Value {
-        switch (t) {
-            .lbrace => return self.parseObject(),
-            .lbracket => return self.parseArray(),
-            .string, .int, .double => {
-                const v = self.value;
-                self.value = .null;
-                return v;
-            },
-            .null_ => return .null,
-            .true_ => return .{ .bool = true },
-            .false_ => return .{ .bool = false },
-            else => {
-                self.dropValue();
-                self.syntaxError();
-                return null;
-            },
-        }
-    }
-
-    // PHP_JSON_DEPTH_INC, checked before the next token is read
-    fn enter(self: *Parser) bool {
-        if (self.max_depth != 0 and self.depth >= self.max_depth) {
-            self.errcode = .depth;
-            return false;
-        }
-        if (vm_mod.stack_limit.overflowed()) {
-            self.errcode = .depth;
-            return false;
-        }
-        self.depth += 1;
-        return true;
-    }
-
     fn discard(self: *Parser, v: Value) void {
         if (v == .string) v.string.release() else self.ctx.vm.discardOrphan(v);
     }
 
-    fn parseArray(self: *Parser) RuntimeError!?Value {
-        if (!self.enter()) return null;
-        var arr: ?*PhpArray = null;
-        errdefer if (arr) |x| self.discard(.{ .array = x });
-        var t = try self.scan();
-        if (t != .rbracket and t != .rbrace) {
-            while (true) {
-                const v = (try self.parseValue(t)) orelse {
-                    if (arr) |x| self.discard(.{ .array = x });
-                    return null;
-                };
-                if (!self.validate) {
-                    if (arr == null) arr = try self.ctx.createArray();
-                    try arr.?.append(self.ctx.allocator, v);
-                    if (v == .string) v.string.release();
-                }
-                t = try self.scan();
-                if (t != .comma) break;
-                t = try self.scan();
-            }
-        }
-        if (t == .rbracket) {
-            self.depth -= 1;
-            if (self.validate) return .null;
-            return .{ .array = arr orelse try self.ctx.createArray() };
-        }
-        if (t == .rbrace) {
-            self.errcode = .state_mismatch;
-        } else {
-            self.dropValue();
-            self.syntaxError();
-        }
-        if (arr) |x| self.discard(.{ .array = x });
-        return null;
+    // yydestruct: the symbols declared with a <value> drop it
+    fn destruct(self: *Parser, kind: u8, v: Value) void {
+        if (yy.carries_value[kind]) self.discard(v);
     }
 
-    fn parseObject(self: *Parser) RuntimeError!?Value {
-        if (!self.enter()) return null;
+    // a semantic action's outcome: go on, YYERROR, or YYACCEPT
+    const Outcome = enum { ok, fail, accept };
+
+    // the actions of json_parser.y's rules, by rule number. rhs holds the
+    // values of the rule's symbols; out starts as $1 (bison's default)
+    fn action(self: *Parser, rule: u8, rhs: []Value, out: *Value) RuntimeError!Outcome {
         const assoc = self.options & OBJECT_AS_ARRAY != 0;
-        var container: ?Value = null;
-        errdefer if (container) |cv| self.discard(cv);
-        var t = try self.scan();
-        if (t != .rbrace and t != .rbracket) {
-            while (true) {
-                if (t != .string) {
-                    self.dropValue();
-                    self.syntaxError();
-                    break;
+        switch (rule) {
+            // start: value EOI
+            2 => return .accept,
+            // the mid-rule actions of object and array: PHP_JSON_DEPTH_INC
+            3, 11 => {
+                out.* = .null;
+                if (self.max_depth != 0 and self.depth >= self.max_depth) {
+                    self.errcode = .depth;
+                    return .fail;
                 }
-                const key_value = self.value;
-                self.value = .null;
-                defer if (key_value == .string) key_value.string.release();
-                t = try self.scan();
-                if (t != .colon) {
-                    self.dropValue();
-                    self.syntaxError();
-                    break;
-                }
-                const v = (try self.parseValue(try self.scan())) orelse break;
-                if (!self.validate) {
-                    defer if (v == .string) v.string.release();
-                    // php makes the object once its first member's value is
-                    // parsed, so objects nested there are numbered before it
-                    if (container == null) {
-                        // made before it is stored: a failed allocation must
-                        // not leave the optional half written for the errdefer
-                        const made: Value = if (assoc) .{ .array = try self.ctx.createArray() } else .{ .object = try self.ctx.vm.allocObject(.{ .class_name = "stdClass" }) };
-                        container = made;
-                    }
-                    if (!try self.update(container.?, key_value.string, v)) {
-                        // a string is released by the defer above
-                        if (v != .string) self.ctx.vm.discardOrphan(v);
-                        break;
-                    }
-                }
-                t = try self.scan();
-                if (t != .comma) {
-                    if (t == .rbrace) {
-                        self.depth -= 1;
-                        if (self.validate) return .null;
-                        return container.?;
-                    }
-                    if (t == .rbracket) {
-                        self.errcode = .state_mismatch;
-                    } else {
-                        self.dropValue();
-                        self.syntaxError();
-                    }
-                    break;
-                }
-                t = try self.scan();
-            }
-            if (container) |cv| self.discard(cv);
-            return null;
+                self.depth += 1;
+            },
+            // object: '{' $@1 members object_end, array: '[' $@2 elements array_end
+            4, 12 => {
+                out.* = rhs[2];
+                self.depth -= 1;
+            },
+            // object_end: ']', array_end: '}'
+            6, 14 => {
+                self.errcode = .state_mismatch;
+                return .fail;
+            },
+            // members: %empty
+            7 => out.* = try self.emptyObject(assoc),
+            // member: key ':' value. the object is made once its first
+            // member's value is parsed, so objects nested there come first
+            9 => {
+                out.* = .null;
+                if (self.validate) return .ok;
+                out.* = try self.emptyObject(assoc);
+                if (!try self.member(out.*, rhs[0], rhs[2])) return .fail;
+            },
+            // member: member ',' key ':' value
+            10 => if (!self.validate and !try self.member(rhs[0], rhs[2], rhs[4])) return .fail,
+            // elements: %empty
+            15 => out.* = if (self.validate) .null else .{ .array = try self.ctx.createArray() },
+            // element: value
+            17 => {
+                out.* = .null;
+                if (self.validate) return .ok;
+                const arr = try self.ctx.createArray();
+                out.* = .{ .array = arr };
+                try self.append(arr, rhs[0]);
+            },
+            // element: element ',' value
+            18 => if (!self.validate) try self.append(rhs[0].array, rhs[2]),
+            else => {},
         }
-        if (t == .rbracket) {
-            self.errcode = .state_mismatch;
-            return null;
-        }
-        self.depth -= 1;
+        return .ok;
+    }
+
+    fn emptyObject(self: *Parser, assoc: bool) RuntimeError!Value {
         if (self.validate) return .null;
         if (assoc) return .{ .array = try self.ctx.createArray() };
         return .{ .object = try self.ctx.vm.allocObject(.{ .class_name = "stdClass" }) };
+    }
+
+    // php_json_parser_object_update: the object takes the key and value
+    // over; a failure frees them and the object
+    fn member(self: *Parser, container: Value, key: Value, v: Value) RuntimeError!bool {
+        const stored = try self.update(container, key.string, v);
+        key.string.release();
+        if (v == .string) v.string.release();
+        if (!stored) {
+            if (v != .string) self.ctx.vm.discardOrphan(v);
+            self.discard(container);
+        }
+        return stored;
+    }
+
+    // php_json_parser_array_append: the array takes the value over
+    fn append(self: *Parser, arr: *PhpArray, v: Value) RuntimeError!void {
+        try arr.append(self.ctx.allocator, v);
+        if (v == .string) v.string.release();
+    }
+
+    fn push(states: *std.ArrayListUnmanaged(u8), values: *std.ArrayListUnmanaged(Value), allocator: std.mem.Allocator, state: u8, v: Value) RuntimeError!void {
+        try states.ensureUnusedCapacity(allocator, 1);
+        try values.ensureUnusedCapacity(allocator, 1);
+        states.appendAssumeCapacity(state);
+        values.appendAssumeCapacity(v);
+    }
+
+    // php_json_yyparse: the bison parser json_parser.y generates, driven by
+    // its tables, so the parser's stack (YYMAXDEPTH states), the order it
+    // reads tokens and runs actions, and what an error frees in which
+    // order, are php's
+    fn parse(self: *Parser) RuntimeError!?Value {
+        defer self.scratch.deinit(self.ctx.allocator);
+        // bison's stacks come from malloc, outside memory_get_usage
+        const untracked = memory.root(self.ctx.allocator);
+        var states: std.ArrayListUnmanaged(u8) = .empty;
+        defer states.deinit(untracked);
+        var values: std.ArrayListUnmanaged(Value) = .empty;
+        defer values.deinit(untracked);
+        // yychar and yylval: the lookahead's symbol, null when there is none
+        var lookahead: ?u8 = null;
+        var lookahead_value: Value = .null;
+        errdefer {
+            if (lookahead) |kind| self.destruct(kind, lookahead_value);
+            var i = states.items.len;
+            while (i > 1) {
+                i -= 1;
+                self.destruct(yy.stos[states.items[i]], values.items[i]);
+            }
+        }
+        try push(&states, &values, untracked, 0, .null);
+        var state: u8 = 0;
+        var rule: u8 = 0;
+        // the symbols of the rule whose action failed or accepted, which
+        // leave the stack without their destructors
+        var rule_len: usize = 0;
+        var result: ?Value = null;
+        const Step = enum { set_state, backup, default_action, reduce, syntax_error, action_error, unwind, accept, abort, exhausted };
+        var step: Step = .set_state;
+        while (true) switch (step) {
+            // yysetstate: a full stack at YYMAXDEPTH is exhausted
+            .set_state => {
+                if (states.items.len >= yy.max_depth) {
+                    step = .exhausted;
+                    continue;
+                }
+                step = if (state == yy.final) .accept else .backup;
+            },
+            .backup => {
+                var n: i32 = yy.pact[state];
+                if (n == yy.pact_ninf) {
+                    step = .default_action;
+                    continue;
+                }
+                if (lookahead == null) {
+                    const t = try self.scan();
+                    lookahead = yy.translate(t);
+                    // php_json_yylex hands a validating parser no values
+                    if (self.validate) self.dropValue();
+                    // the scanner sets no value for the literal names
+                    lookahead_value = switch (t) {
+                        .true_ => .{ .bool = true },
+                        .false_ => .{ .bool = false },
+                        else => self.value,
+                    };
+                    self.value = .null;
+                }
+                const kind = lookahead.?;
+                n += kind;
+                if (n < 0 or n > yy.last or yy.check[@intCast(n)] != kind) {
+                    step = .default_action;
+                    continue;
+                }
+                const act = yy.table[@intCast(n)];
+                if (act <= 0) {
+                    if (act == yy.table_ninf) {
+                        step = .syntax_error;
+                        continue;
+                    }
+                    rule = @intCast(-act);
+                    step = .reduce;
+                    continue;
+                }
+                state = @intCast(act);
+                try push(&states, &values, untracked, state, lookahead_value);
+                lookahead = null;
+                lookahead_value = .null;
+                step = .set_state;
+            },
+            .default_action => {
+                rule = yy.defact[state];
+                step = if (rule == 0) .syntax_error else .reduce;
+            },
+            .reduce => {
+                const len: usize = yy.r2[rule];
+                const rhs = values.items[values.items.len - len ..];
+                var out: Value = if (len > 0) rhs[0] else .null;
+                switch (try self.action(rule, rhs, &out)) {
+                    .ok => {},
+                    .fail => {
+                        rule_len = len;
+                        step = .action_error;
+                        continue;
+                    },
+                    .accept => {
+                        result = rhs[0];
+                        rule_len = len;
+                        step = .accept;
+                        continue;
+                    },
+                }
+                states.shrinkRetainingCapacity(states.items.len - len);
+                values.shrinkRetainingCapacity(values.items.len - len);
+                const top = states.items[states.items.len - 1];
+                const lhs = yy.r1[rule] - yy.ntokens;
+                const i: i32 = @as(i32, yy.pgoto[lhs]) + top;
+                state = if (i >= 0 and i <= yy.last and yy.check[@intCast(i)] == top) @intCast(yy.table[@intCast(i)]) else yy.defgoto[lhs];
+                try push(&states, &values, untracked, state, out);
+                step = .set_state;
+            },
+            // yyerrlab
+            .syntax_error => {
+                self.syntaxError();
+                step = .unwind;
+            },
+            // yyerrorlab
+            .action_error => {
+                states.shrinkRetainingCapacity(states.items.len - rule_len);
+                values.shrinkRetainingCapacity(values.items.len - rule_len);
+                rule_len = 0;
+                step = .unwind;
+            },
+            // yyerrlab1: no state shifts the error token, so every symbol
+            // is popped with its value destroyed and the parse aborts
+            .unwind => {
+                while (states.items.len > 1) {
+                    const top = states.items.len - 1;
+                    self.destruct(yy.stos[states.items[top]], values.items[top]);
+                    states.shrinkRetainingCapacity(top);
+                    values.shrinkRetainingCapacity(top);
+                }
+                step = .abort;
+            },
+            // yyexhaustedlab's "memory exhausted" error, then yyreturnlab:
+            // the lookahead goes first, then the stack from the top
+            .exhausted, .accept, .abort => {
+                if (step == .exhausted) self.syntaxError();
+                if (lookahead) |kind| self.destruct(kind, lookahead_value);
+                lookahead = null;
+                states.shrinkRetainingCapacity(states.items.len - rule_len);
+                values.shrinkRetainingCapacity(values.items.len - rule_len);
+                while (states.items.len > 1) {
+                    const top = states.items.len - 1;
+                    self.destruct(yy.stos[states.items[top]], values.items[top]);
+                    states.shrinkRetainingCapacity(top);
+                    values.shrinkRetainingCapacity(top);
+                }
+                if (step == .accept) return result;
+                // what the error freed is gone before json_decode goes on
+                // (its handles free for a JsonException)
+                if (self.ctx.vm.hasPendingReleases()) self.ctx.vm.drainPendingDestruct();
+                return null;
+            },
+        };
     }
 
     // php_json_parser_object_update
@@ -968,19 +1083,54 @@ const Parser = struct {
         try container.object.set(self.ctx.allocator, name, v);
         return true;
     }
+};
 
-    // start: value EOI
-    fn parse(self: *Parser) RuntimeError!?Value {
-        defer self.scratch.deinit(self.ctx.allocator);
-        const v = (try self.parseValue(try self.scan())) orelse return null;
-        const t = try self.scan();
-        if (t != .eoi) {
-            self.dropValue();
-            self.syntaxError();
-            self.discard(v);
-            return null;
-        }
-        return v;
+// json_parser.tab.c's tables (bison 3.8 for json_parser.y)
+const yy = struct {
+    const final = 16;
+    const last = 26;
+    const ntokens = 18;
+    const pact_ninf = -16;
+    const table_ninf = -1;
+    // YYMAXDEPTH
+    const max_depth = 10000;
+
+    const pact = [40]i8{ -1, -16, -16, -16, -16, -16, -16, -16, -16, -16, 12, -16, -16, -9, 1, -1, -16, -16, -16, -16, 0, 5, 7, 4, 8, -16, -16, -16, -16, 1, -1, -16, -16, -16, -1, 10, -16, -16, -1, -16 };
+    const defact = [40]u8{ 0, 27, 28, 29, 25, 26, 23, 24, 3, 11, 0, 21, 22, 0, 7, 15, 1, 2, 19, 20, 0, 8, 0, 0, 16, 17, 5, 6, 4, 0, 0, 14, 13, 12, 0, 0, 9, 18, 0, 10 };
+    const pgoto = [14]i8{ -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -3, -15 };
+    const defgoto = [14]u8{ 0, 10, 11, 14, 28, 20, 21, 12, 15, 33, 23, 24, 22, 13 };
+    const table = [27]i8{ 25, 17, 1, 2, 3, 4, 5, 6, 7, 18, 19, 8, 16, 26, 27, 36, 9, 31, 32, 37, 0, 29, 30, 39, 34, 38, 35 };
+    const check = [27]i8{ 15, 10, 3, 4, 5, 6, 7, 8, 9, 8, 9, 12, 0, 13, 14, 30, 17, 13, 14, 34, -1, 16, 15, 38, 16, 15, 29 };
+    const stos = [40]u8{ 0, 3, 4, 5, 6, 7, 8, 9, 12, 17, 19, 20, 25, 31, 21, 26, 0, 10, 8, 9, 23, 24, 30, 28, 29, 31, 13, 14, 22, 16, 15, 13, 14, 27, 16, 30, 31, 31, 15, 31 };
+    const r1 = [30]u8{ 0, 18, 19, 21, 20, 22, 22, 23, 23, 24, 24, 26, 25, 27, 27, 28, 28, 29, 29, 30, 30, 31, 31, 31, 31, 31, 31, 31, 31, 31 };
+    const r2 = [30]u8{ 0, 2, 2, 0, 4, 1, 1, 0, 1, 3, 5, 0, 4, 1, 1, 0, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+
+    // the symbols with a <value> (%destructor): the value tokens, then
+    // start, object, members, member, array, elements, element, key, value
+    const carries_value = blk: {
+        var kinds: [32]bool = @splat(false);
+        for ([_]u8{ 3, 4, 5, 6, 7, 8, 9, 19, 20, 23, 24, 25, 28, 29, 30, 31 }) |k| kinds[k] = true;
+        break :blk kinds;
+    };
+
+    // YYTRANSLATE of what php_json_yylex returns
+    fn translate(t: Token) u8 {
+        return switch (t) {
+            .null_ => 3,
+            .true_ => 4,
+            .false_ => 5,
+            .int => 6,
+            .double => 7,
+            .string => 8,
+            .eoi => 10,
+            .err => 11,
+            .lbrace => 12,
+            .rbrace => 13,
+            .rbracket => 14,
+            .colon => 15,
+            .comma => 16,
+            .lbracket => 17,
+        };
     }
 };
 
