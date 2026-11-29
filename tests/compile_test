@@ -208,6 +208,24 @@ EOF
 "$ZPHP" run "$TMPDIR/gen_big.php" > "$TMPDIR/big_functions.php"
 run_test "big functions" "$TMPDIR/big_functions.php"
 
+# signatures past a byte: 300 parameters, defaults, references and a variadic
+cat > "$TMPDIR/gen_wide.php" << 'EOF'
+<?php
+$params = implode(', ', array_map(fn($i) => "\$p$i = $i", range(1, 300)));
+$refs = implode(', ', array_map(fn($i) => "&\$r$i", range(1, 300)));
+$vars = implode(', ', array_map(fn($i) => "\$a[$i]", range(1, 300)));
+echo "<?php\n";
+echo "function wide($params, ...\$more) { return func_num_args() . ' ' . \$p1 . ' ' . \$p300 . ' ' . count(\$more); }\n";
+echo "class Wide { function m($params) { return \$p300; } static function r($refs) { \$r1 = 'first'; \$r300 = 'last'; } }\n";
+echo "echo wide(), ' ', wide(...range(1, 310)), ' ', wide(p300: 'named', k: 1), \"\\n\";\n";
+echo "echo (new Wide)->m(...range(1, 300)), ' ', (new Wide)->m(p300: 'n'), \"\\n\";\n";
+echo "\$a = array_fill(1, 300, 0); Wide::r($vars); echo \$a[1], ' ', \$a[300], \"\\n\";\n";
+echo "\$r = new ReflectionMethod('Wide', 'm'); echo \$r->getNumberOfParameters(), ' ', \$r->getParameters()[299]->getDefaultValue(), \"\\n\";\n";
+echo "echo (new ReflectionFunction('wide'))->getNumberOfParameters(), \"\\n\";\n";
+EOF
+"$ZPHP" run "$TMPDIR/gen_wide.php" > "$TMPDIR/wide_signatures.php"
+run_test "wide signatures" "$TMPDIR/wide_signatures.php"
+
 # the entry script's source beside the executable shadows the packed one: the
 # compiled names, literals, doc comments and attributes point into that
 # source, which must live as long as the code does. the padding makes it big
