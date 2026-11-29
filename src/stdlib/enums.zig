@@ -99,6 +99,20 @@ fn checkEnumArgType(ctx: *NativeContext, backed: anytype, enum_name: []const u8,
     return null;
 }
 
+// the case whose value is `lookup`, through the enum's backed table
+// (zend_enum_get_case_by_value) once it is built
+fn findBackedCase(def: anytype, lookup: Value) ?Value {
+    if (def.enum_table_built) {
+        const name = def.backedCaseNamed(lookup) orelse return null;
+        return def.constants.get(name);
+    }
+    for (def.case_order.items) |name| {
+        const case_obj = def.constants.get(name) orelse continue;
+        if (case_obj == .object and Value.identical(case_obj.object.get("value"), lookup)) return case_obj;
+    }
+    return null;
+}
+
 pub fn enumFrom(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return error.RuntimeError;
     const enum_name = enumClassFromCallName(ctx) orelse return error.RuntimeError;
@@ -107,13 +121,7 @@ pub fn enumFrom(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
     try ctx.vm.updateClassConstants(enum_name);
     const def = ctx.vm.classes.get(enum_name) orelse return error.RuntimeError;
     const lookup = try coerceForLookup(ctx, def.backed_type, args[0]);
-    var iter = def.constants.iterator();
-    while (iter.next()) |entry| {
-        if (entry.value_ptr.* == .object) {
-            const case_val = entry.value_ptr.*.object.get("value");
-            if (Value.identical(case_val, lookup)) return NativeResult.borrowed(ctx.vm.enumCase(entry.value_ptr.*));
-        }
-    }
+    if (findBackedCase(def, lookup)) |case_obj| return NativeResult.borrowed(ctx.vm.enumCase(case_obj));
     const arg_str = try argDisplayString(ctx, lookup);
     const msg = try std.fmt.allocPrint(ctx.allocator, "{s} is not a valid backing value for enum {s}", .{ arg_str, enum_name });
     defer ctx.allocator.free(msg);
@@ -129,12 +137,6 @@ pub fn enumTryFrom(ctx: *NativeContext, args: []const Value) RuntimeError!Native
     try ctx.vm.updateClassConstants(enum_name);
     const def = ctx.vm.classes.get(enum_name) orelse return NativeResult.scalar(.null);
     const lookup = try coerceForLookup(ctx, def.backed_type, args[0]);
-    var iter = def.constants.iterator();
-    while (iter.next()) |entry| {
-        if (entry.value_ptr.* == .object) {
-            const case_val = entry.value_ptr.*.object.get("value");
-            if (Value.identical(case_val, lookup)) return NativeResult.borrowed(ctx.vm.enumCase(entry.value_ptr.*));
-        }
-    }
+    if (findBackedCase(def, lookup)) |case_obj| return NativeResult.borrowed(ctx.vm.enumCase(case_obj));
     return NativeResult.scalar(.null);
 }

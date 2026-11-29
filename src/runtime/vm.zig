@@ -695,6 +695,13 @@ pub const ClassDef = struct {
     // duplicates) when its constants are first updated, as php builds its
     // backed enum table
     enum_table_pending: bool = false,
+    // that table: a backed case's value to its name, filled when the check
+    // passes (enum_table_built), so from()/tryFrom() look a value up
+    // instead of scanning the cases. allocated outside memory_get_usage;
+    // string keys are owned copies
+    backed_int_cases: std.AutoHashMapUnmanaged(i64, []const u8) = .empty,
+    backed_string_cases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    enum_table_built: bool = false,
     // a case's value still waits for its initializer (resolveEnumCaseValues)
     enum_values_pending: bool = false,
     // this class or an ancestor declares a private method, so a subclass
@@ -871,6 +878,27 @@ pub const ClassDef = struct {
         allocator.free(attrs);
     }
 
+    pub fn clearBackedEnumTable(self: *ClassDef, allocator: Allocator) void {
+        const untracked = memory.root(allocator);
+        var keys = self.backed_string_cases.keyIterator();
+        while (keys.next()) |k| untracked.free(k.*);
+        self.backed_string_cases.deinit(untracked);
+        self.backed_int_cases.deinit(untracked);
+        self.backed_string_cases = .empty;
+        self.backed_int_cases = .empty;
+        self.enum_table_built = false;
+    }
+
+    // the name of the backed case whose value is `value`, once the table is
+    // built; null when it isn't (the caller scans) or no case has it
+    pub fn backedCaseNamed(self: *const ClassDef, value: Value) ?[]const u8 {
+        return switch (value) {
+            .int => |i| self.backed_int_cases.get(i),
+            .string => |str| self.backed_string_cases.get(str.bytes()),
+            else => null,
+        };
+    }
+
     fn deinit(self: *ClassDef, allocator: Allocator) void {
         self.methods.deinit(allocator);
         self.method_order.deinit(allocator);
@@ -884,6 +912,7 @@ pub const ClassDef = struct {
         self.used_traits.deinit(allocator);
         self.trait_aliases.deinit(allocator);
         self.case_order.deinit(allocator);
+        self.clearBackedEnumTable(allocator);
         self.deprecated_constants.deinit(allocator);
         for (self.attributes.items) |a| {
             if (a.args.len > 0) allocator.free(a.args);
@@ -19988,7 +20017,10 @@ pub const VM = struct {
     // next use raises it again
     fn buildBackedEnumTable(self: *VM, def: *ClassDef) RuntimeError!void {
         const want: []const u8 = if (def.backed_type == .int_type) "int" else "string";
-        for (def.case_order.items, 0..) |name, i| {
+        const untracked = memory.root(self.allocator);
+        def.clearBackedEnumTable(self.allocator);
+        errdefer def.clearBackedEnumTable(self.allocator);
+        for (def.case_order.items) |name| {
             const case_obj = def.constants.get(name) orelse continue;
             if (case_obj != .object) continue;
             const value = case_obj.object.get("value");
@@ -19999,17 +20031,30 @@ pub const VM = struct {
                 try self.setPendingException("TypeError", msg);
                 return error.RuntimeError;
             }
-            for (def.case_order.items[0..i]) |earlier| {
-                const other = def.constants.get(earlier) orelse continue;
-                if (other != .object) continue;
-                if (!Value.identical(other.object.get("value"), value)) continue;
-                const msg = try std.fmt.allocPrint(self.allocator, "Duplicate value in enum {s} for cases {s} and {s}", .{ def.name, earlier, name });
+            const earlier: ?[]const u8 = if (value == .int) blk: {
+                const slot = try def.backed_int_cases.getOrPut(untracked, value.int);
+                if (slot.found_existing) break :blk slot.value_ptr.*;
+                slot.value_ptr.* = name;
+                break :blk null;
+            } else blk: {
+                const slot = try def.backed_string_cases.getOrPut(untracked, value.string.bytes());
+                if (slot.found_existing) break :blk slot.value_ptr.*;
+                slot.key_ptr.* = untracked.dupe(u8, value.string.bytes()) catch |err| {
+                    def.backed_string_cases.removeByPtr(slot.key_ptr);
+                    return err;
+                };
+                slot.value_ptr.* = name;
+                break :blk null;
+            };
+            if (earlier) |first| {
+                const msg = try std.fmt.allocPrint(self.allocator, "Duplicate value in enum {s} for cases {s} and {s}", .{ def.name, first, name });
                 defer self.allocator.free(msg);
                 try self.setPendingException("Error", msg);
                 return error.RuntimeError;
             }
         }
         def.enum_table_pending = false;
+        def.enum_table_built = true;
     }
 
     // what php reported while compiling a file, raised before the file runs
