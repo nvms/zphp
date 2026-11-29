@@ -134,6 +134,43 @@ pub const ErrorHandlerEntry = struct { handler: Value, mask: i64 };
 
 // a register_tick_function entry; calling keeps a tick inside it from
 // running it again
+// where each of a frame's compiled variables sits, for the loops that ask
+// it of every variable a frame, an include or an eval holds: a scan per
+// name is quadratic in a scope with thousands of variables. small scopes
+// (and a failed allocation) keep the scan
+const SlotLookup = struct {
+    names: []const []const u8,
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+
+    // the scans' cost (names times lookups) a map is built from
+    const map_from = 4096;
+
+    fn init(alloc: Allocator, names: []const []const u8, lookups: usize) SlotLookup {
+        var self: SlotLookup = .{ .names = names };
+        if (names.len < 16 or names.len *| lookups < map_from) return self;
+        self.map.ensureTotalCapacity(alloc, @intCast(names.len)) catch return self;
+        var i = names.len;
+        // the first slot of a name wins, as the scan finds it
+        while (i > 0) {
+            i -= 1;
+            if (names[i].len > 0) self.map.putAssumeCapacity(names[i], @intCast(i));
+        }
+        return self;
+    }
+
+    fn deinit(self: *SlotLookup, alloc: Allocator) void {
+        self.map.deinit(alloc);
+    }
+
+    // the first slot named `name` (never an unnamed one)
+    fn find(self: *const SlotLookup, name: []const u8) ?usize {
+        if (name.len == 0) return null;
+        if (self.map.capacity() > 0) return if (self.map.get(name)) |i| i else null;
+        for (self.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+        return null;
+    }
+};
+
 pub const TickFunction = struct { callable: Value, args: []Value, id: u64, calling: bool = false };
 
 // a trait's own method (name without the `Trait::` prefix) + its compiled func,
@@ -5593,6 +5630,8 @@ pub const VM = struct {
         if (self.frame_count == 0) return;
         const frame = &self.frames[0];
         const names = self.global_slot_names;
+        var compiled_names = SlotLookup.init(self.untracked, names, if (self.globals_array) |ga| ga.entries.items.len else 0);
+        defer compiled_names.deinit(self.untracked);
         while (true) {
             var destroyed = false;
             // variables made at run time come after the compiled ones in
@@ -5610,12 +5649,7 @@ pub const VM = struct {
                     buf[0] = '$';
                     @memcpy(buf[1 .. key.len + 1], key);
                     const name = buf[0 .. key.len + 1];
-                    var compiled = false;
-                    for (names) |n| if (std.mem.eql(u8, n, name)) {
-                        compiled = true;
-                        break;
-                    };
-                    if (compiled or frame.ref_slots.contains(name)) continue;
+                    if (compiled_names.find(name) != null or frame.ref_slots.contains(name)) continue;
                     const value = frame.vars.get(name) orelse continue;
                     if (!soleShutdownReference(value)) continue;
                     const removed = frame.vars.fetchRemove(name).?;
@@ -6011,21 +6045,17 @@ pub const VM = struct {
         }
         var inherited_vars: @TypeOf(self.frames[0].vars) = .{};
         var inherited_refs: @TypeOf(self.frames[0].ref_slots) = .{};
+        var caller_slots = SlotLookup.init(self.untracked, caller_slot_names[0..@min(caller_slot_names.len, caller.locals.len)], heap_result.slot_names.len);
+        defer caller_slots.deinit(self.untracked);
         for (heap_result.slot_names, 0..) |name, eval_slot| {
             if (name.len == 0 or eval_slot >= eval_locals.len) continue;
             if (caller.ref_slots.get(name)) |cell| {
                 eval_locals[eval_slot] = cell.*;
                 continue;
             }
-            var found = false;
-            for (caller_slot_names, 0..) |caller_name, caller_slot| {
-                if (std.mem.eql(u8, caller_name, name) and caller_slot < caller.locals.len) {
-                    eval_locals[eval_slot] = caller.locals[caller_slot];
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+            if (caller_slots.find(name)) |caller_slot| {
+                eval_locals[eval_slot] = caller.locals[caller_slot];
+            } else {
                 if (caller.vars.get(name)) |value| eval_locals[eval_slot] = value;
             }
         }
@@ -26250,10 +26280,12 @@ pub const VM = struct {
             }
         }
         if (vars_populated) {
+            var slots = SlotLookup.init(self.untracked, snames[0..@min(snames.len, frame.locals.len)], frame.vars.count());
+            defer slots.deinit(self.untracked);
             var it = frame.vars.iterator();
-            next: while (it.next()) |entry| {
+            while (it.next()) |entry| {
                 const name = entry.key_ptr.*;
-                for (snames[0..@min(snames.len, frame.locals.len)]) |sn| if (sn.len > 0 and std.mem.eql(u8, sn, name)) continue :next;
+                if (slots.find(name) != null) continue;
                 self.releaseLocal(entry.value_ptr.*, queued);
                 if (self.debug_gc_verify) self.gcRecordFrameRelease(frame, name, entry.value_ptr.*);
                 if (frame.ref_slots.count() > 0) {
@@ -26566,6 +26598,8 @@ pub const VM = struct {
         const include_frame = &self.frames[include_frame_idx];
         const caller = &self.frames[caller_idx];
         const caller_sn = if (caller.func) |func| func.slot_names else caller.slot_names;
+        var caller_slots = SlotLookup.init(self.untracked, caller_sn, include_slot_names.len);
+        defer caller_slots.deinit(self.untracked);
         for (include_slot_names, 0..) |name, si| {
             if (name.len == 0 or si >= include_frame.locals.len) continue;
             const include_cell = include_frame.ref_slots.get(name);
@@ -26577,13 +26611,10 @@ pub const VM = struct {
                 }
                 // a slot and its vars entry are one owning binding: release once
                 const removed = caller.vars.fetchRemove(name);
-                for (caller_sn, 0..) |caller_name, ci| {
-                    if (std.mem.eql(u8, caller_name, name) and ci < caller.locals.len) {
-                        if (removed == null) self.releaseValue(caller.locals[ci]);
-                        caller.locals[ci] = .null;
-                        break;
-                    }
-                }
+                if (caller_slots.find(name)) |ci| if (ci < caller.locals.len) {
+                    if (removed == null) self.releaseValue(caller.locals[ci]);
+                    caller.locals[ci] = .null;
+                };
                 if (removed) |old| self.releaseValue(old.value);
                 continue;
             }
@@ -26600,13 +26631,7 @@ pub const VM = struct {
                 try self.propagateCellWrite(cell, value);
             }
 
-            var caller_slot: ?usize = null;
-            for (caller_sn, 0..) |caller_name, ci| {
-                if (std.mem.eql(u8, caller_name, name)) {
-                    caller_slot = ci;
-                    break;
-                }
-            }
+            const caller_slot = caller_slots.find(name);
             retainValue(value);
             const old_var = try caller.vars.fetchPut(self.allocator, name, value);
             if (caller_slot) |ci| {
@@ -26618,18 +26643,13 @@ pub const VM = struct {
             if (old_var) |old| self.releaseValue(old.value);
         }
 
+        var include_slots = SlotLookup.init(self.untracked, include_slot_names, include_frame.vars.count());
+        defer include_slots.deinit(self.untracked);
         var iter_vars = include_frame.vars.iterator();
         while (iter_vars.next()) |entry| {
             const name = entry.key_ptr.*;
             if (name.len == 0) continue;
-            var is_slot_backed = false;
-            for (include_slot_names) |slot_name| {
-                if (std.mem.eql(u8, slot_name, name)) {
-                    is_slot_backed = true;
-                    break;
-                }
-            }
-            if (is_slot_backed) continue;
+            if (include_slots.find(name) != null) continue;
             const value = if (include_frame.ref_slots.get(name)) |cell| cell.* else entry.value_ptr.*;
             if (include_frame.ref_slots.get(name)) |cell| {
                 try self.bindRefSlot(&caller.ref_slots, name, cell);
