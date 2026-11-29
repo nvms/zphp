@@ -82,8 +82,20 @@ fn resizeBlock(self: *StringPool, bytes: []u8, alignment: Alignment, length: usi
     return self.backing.rawResize(bytes, alignment, length, ra);
 }
 
+// a block outside the size classes may move (mremap for page-sized ones),
+// so a string grown again and again (a long concatenation) isn't copied
+// each time, as php's zend_mm_realloc_huge grows its mapping in place
 fn remap(ctx: *anyopaque, bytes: []u8, alignment: Alignment, length: usize, ra: usize) ?[*]u8 {
-    return if (resize(ctx, bytes, alignment, length, ra)) bytes.ptr else null;
+    const self: *StringPool = @ptrCast(@alignCast(ctx));
+    if (sizeClass(bytes.len, alignment) != null or sizeClass(length, alignment) != null)
+        return if (resize(ctx, bytes, alignment, length, ra)) bytes.ptr else null;
+    const account = self.account orelse return self.backing.rawRemap(bytes, alignment, length, ra);
+    const old_counted = phpLen(bytes.len, alignment);
+    const new_counted = phpLen(length, alignment);
+    if (!account.admitGrowthLen(old_counted, new_counted)) return null;
+    const ptr = self.backing.rawRemap(bytes, alignment, length, ra) orelse return null;
+    account.adjustLen(old_counted, new_counted);
+    return ptr;
 }
 
 fn free(ctx: *anyopaque, bytes: []u8, alignment: Alignment, ra: usize) void {
