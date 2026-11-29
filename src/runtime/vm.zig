@@ -28174,17 +28174,16 @@ pub const VM = struct {
         // a by-reference variadic takes every position past the fixed ones
         const window = if (variadicTakesRef(func)) ac else ref_count;
         var source_buf: [256]RefSource = undefined;
-        const live_sources = self.callerArgSources(ac);
-        const source_count = @min(live_sources.len, source_buf.len);
-        @memcpy(source_buf[0..source_count], live_sources[0..source_count]);
-        const sources = source_buf[0..source_count];
+        const sources = try self.copySources(&source_buf, self.callerArgSources(ac));
+        defer self.freeSources(sources, &source_buf);
         const saved_active_count = self.ic.?.active_arg_count;
-        var saved_active: [256]RefSource = undefined;
-        @memcpy(saved_active[0..saved_active_count], self.ic.?.active_args[0..saved_active_count]);
+        var saved_buf: [256]RefSource = undefined;
+        const saved_active = try self.copySources(&saved_buf, self.ic.?.active_args[0..saved_active_count]);
+        defer self.freeSources(saved_active, &saved_buf);
         for (self.ic.?.active_args[0..self.ic.?.active_arg_count]) |*source| source.* = self.retainArgSource(source.*);
         defer {
             self.clearActiveArgSources();
-            @memcpy(self.ic.?.active_args[0..saved_active_count], saved_active[0..saved_active_count]);
+            @memcpy(self.ic.?.active_args[0..saved_active_count], saved_active);
             self.ic.?.active_arg_count = saved_active_count;
         }
         errdefer self.releaseBoundArgSources(owner);
@@ -28198,8 +28197,9 @@ pub const VM = struct {
         }
         // Keep binding names alive with the owner, not the transient active buffer.
         const active_count = self.ic.?.active_arg_count;
-        var active: [256]RefSource = undefined;
-        @memcpy(active[0..active_count], self.ic.?.active_args[0..active_count]);
+        var active_buf: [256]RefSource = undefined;
+        const active = try self.copySources(&active_buf, self.ic.?.active_args[0..active_count]);
+        defer self.freeSources(active, &active_buf);
         var position: usize = 0;
         for (0..@min(window, sources.len)) |i| {
             if (!paramTakesRef(func, i) or sources[i] == .none) continue;
@@ -28208,7 +28208,7 @@ pub const VM = struct {
             position += 1;
         }
         defer {
-            @memcpy(self.ic.?.active_args[0..active_count], active[0..active_count]);
+            @memcpy(self.ic.?.active_args[0..active_count], active);
             self.ic.?.active_arg_count = active_count;
         }
         try self.bindRefParams(ac, func, vars, refs, owner);
@@ -28229,6 +28229,18 @@ pub const VM = struct {
         return ic.active_frame + 1 == self.frame_count and self.frames[self.frame_count - 1].native;
     }
 
+    // argument sources copied off the active list: into buf, or the heap
+    // for a call that passes more
+    fn copySources(self: *VM, buf: []RefSource, sources: []const RefSource) RuntimeError![]RefSource {
+        const out = if (sources.len <= buf.len) buf[0..sources.len] else self.allocator.alloc(RefSource, sources.len) catch return error.OutOfMemory;
+        @memcpy(out, sources);
+        return out;
+    }
+
+    fn freeSources(self: *VM, copied: []RefSource, buf: []RefSource) void {
+        if (copied.len > buf.len) self.allocator.free(copied);
+    }
+
     fn captureArgSources(self: *VM, ac: usize) void {
         const ic = self.ic orelse return;
         self.clearActiveArgSources();
@@ -28237,8 +28249,17 @@ pub const VM = struct {
             const floor = self.sp - ac;
             const end = @min(self.sp, self.arg_source_end);
             if (end <= floor) return;
-            var count = @min(end - floor, 256);
+            var count = end - floor;
             while (count > 0 and ic.arg_stack[floor + count - 1] == .none) count -= 1;
+            // a call past the list's size grows it (it never shrinks, so a
+            // saved copy always fits back)
+            if (count > ic.active_args.len) {
+                const old_len = ic.active_args.len;
+                if (self.allocator.realloc(ic.active_args, count)) |grown| {
+                    ic.active_args = grown;
+                    @memset(ic.active_args[old_len..], .none);
+                } else |_| count = old_len;
+            }
             ic.active_arg_count = count;
             for (0..count) |i| ic.active_args[i] = self.retainArgSource(ic.arg_stack[floor + i]);
         }
@@ -28327,10 +28348,8 @@ pub const VM = struct {
         }
         if (!any_ref and !variadic_refs) return;
         var source_buf: [256]RefSource = undefined;
-        const live_sources = self.callerArgSources(ac);
-        const source_count = @min(live_sources.len, source_buf.len);
-        @memcpy(source_buf[0..source_count], live_sources[0..source_count]);
-        const arg_sources = source_buf[0..source_count];
+        const arg_sources = try self.copySources(&source_buf, self.callerArgSources(ac));
+        defer self.freeSources(arg_sources, &source_buf);
         for (arg_sources, 0..) |source, ri| {
             if (!(ri < ref_window and func.ref_params[ri]) and !(variadic_refs and ri >= fixed)) continue;
             if (source == .cell) try self.checkArgCell(source.cell.denial);
@@ -34316,13 +34335,14 @@ pub const VM = struct {
         // A native callback may execute calls at the same VM frame depth.
         // Restore the enclosing call's output-argument destinations afterwards.
         const saved_sources_count = self.ic.?.active_arg_count;
-        var saved_sources: [256]RefSource = undefined;
-        @memcpy(saved_sources[0..saved_sources_count], self.ic.?.active_args[0..saved_sources_count]);
+        var saved_buf: [256]RefSource = undefined;
+        const saved_sources = try self.copySources(&saved_buf, self.ic.?.active_args[0..saved_sources_count]);
+        defer self.freeSources(saved_sources, &saved_buf);
         const saved_source_frame = self.ic.?.active_frame;
         for (self.ic.?.active_args[0..self.ic.?.active_arg_count]) |*source| source.* = self.retainArgSource(source.*);
         defer {
             self.clearActiveArgSources();
-            @memcpy(self.ic.?.active_args[0..saved_sources_count], saved_sources[0..saved_sources_count]);
+            @memcpy(self.ic.?.active_args[0..saved_sources_count], saved_sources);
             self.ic.?.active_arg_count = saved_sources_count;
             self.ic.?.active_frame = saved_source_frame;
         }
@@ -35062,13 +35082,14 @@ pub const VM = struct {
         // A native callback may execute calls at the same VM frame depth.
         // Restore the enclosing call's output-argument destinations afterwards.
         const saved_sources_count = self.ic.?.active_arg_count;
-        var saved_sources: [256]RefSource = undefined;
-        @memcpy(saved_sources[0..saved_sources_count], self.ic.?.active_args[0..saved_sources_count]);
+        var saved_buf: [256]RefSource = undefined;
+        const saved_sources = try self.copySources(&saved_buf, self.ic.?.active_args[0..saved_sources_count]);
+        defer self.freeSources(saved_sources, &saved_buf);
         const saved_source_frame = self.ic.?.active_frame;
         for (self.ic.?.active_args[0..self.ic.?.active_arg_count]) |*source| source.* = self.retainArgSource(source.*);
         defer {
             self.clearActiveArgSources();
-            @memcpy(self.ic.?.active_args[0..saved_sources_count], saved_sources[0..saved_sources_count]);
+            @memcpy(self.ic.?.active_args[0..saved_sources_count], saved_sources);
             self.ic.?.active_arg_count = saved_sources_count;
             self.ic.?.active_frame = saved_source_frame;
         }
