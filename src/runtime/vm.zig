@@ -8019,7 +8019,17 @@ pub const VM = struct {
                                     self.currentFrame().ip = end;
                                     continue;
                                 }
-                            } else self.emitUndefinedKeyWarning(ak) catch if (try self.resumeRaised()) continue;
+                            } else {
+                                // the container outlives the handler: a
+                                // temporary (`f()[k]`) goes once the read is
+                                // done, as FETCH_DIM_R frees op1 after it
+                                const held = arr_val.array;
+                                arrayRetain(held);
+                                const warned = self.emitUndefinedKeyWarning(ak);
+                                arrayUnpin(held);
+                                if (held.refcount == 0) self.queueArrayRelease(held);
+                                warned catch if (try self.resumeRaised()) continue;
+                            }
                         }
                         self.push(arr_val.array.get(ak));
                         // FETCH_DIM_R frees a temporary array as it reads
