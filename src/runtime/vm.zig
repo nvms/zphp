@@ -34214,11 +34214,20 @@ pub const VM = struct {
     // accept_extras: names no parameter has go to native_named_args, for a
     // native that passes them on (call_user_func)
     pub fn placeNativeNamedArgs(self: *VM, arr: *PhpArray, params: []const native_params.Param, resolved: *[256]Value, sources: *[256]RefSource, accept_extras: bool) RuntimeError!NativeNamedArgs {
+        return self.placeNativeNamedArgsAfter(&.{}, arr, params, resolved, sources, accept_extras);
+    }
+
+    // as placeNativeNamedArgs, the arguments in arr following the positional
+    // ones in prefix (ReflectionFunction::invoke's own variadic)
+    pub fn placeNativeNamedArgsAfter(self: *VM, prefix: []const Value, arr: *PhpArray, params: []const native_params.Param, resolved: *[256]Value, sources: *[256]RefSource, accept_extras: bool) RuntimeError!NativeNamedArgs {
         @memset(resolved, .null);
         @memset(sources, .none);
         var assigned: [256]bool = @splat(false);
-        var positional: usize = 0;
-        var count: usize = 0;
+        if (prefix.len > resolved.len) return error.RuntimeError;
+        @memcpy(resolved[0..prefix.len], prefix);
+        @memset(assigned[0..prefix.len], true);
+        var positional: usize = prefix.len;
+        var count: usize = prefix.len;
         // a name for a variadic that takes none is passed all the same: the
         // function refuses it once it has checked the rest
         var rejected = false;

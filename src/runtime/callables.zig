@@ -731,23 +731,7 @@ pub fn bindNamed(vm: *VM, name: []const u8, func: *const @import("../pipeline/by
             try vm.setPendingException("Error", msg);
             return null;
         }
-        // checked against the variadic's type, coerced in weak mode
-        var ev = v;
-        const vtype: []const u8 = blk: {
-            const ti = vm.typeInfoFor(name) orelse break :blk "";
-            const vi = func.arity - 1;
-            break :blk if (vi < ti.param_types.len) ti.param_types[vi] else "";
-        };
-        if (vtype.len > 0 and !vm.checkTypeMatch(ev, vtype)) {
-            const strict = if (vm.frame_count >= 1) (if (vm.currentFrame().func) |cf| cf.strict_types else vm.script_strict_types) else vm.script_strict_types;
-            const coerced = if (strict) null else try vm.tryWeakCoerce(ev, vtype);
-            if (coerced) |c| ev = c else {
-                const msg = try std.fmt.allocPrint(vm.allocator, "{s}(): Argument ${s} must be of type {s}, {s} given", .{ name, key, vtype, VM.valueTypeName(ev) });
-                defer vm.allocator.free(msg);
-                try vm.setPendingException("TypeError", msg);
-                return null;
-            }
-        }
+        const ev = try variadicExtraValue(vm, name, func, key, v) orelse return null;
         if (extras == null) extras = try vm.allocArray();
         try extras.?.set(vm.allocator, entry.key, ev);
     }
@@ -772,6 +756,23 @@ pub fn bindNamed(vm: *VM, name: []const u8, func: *const @import("../pipeline/by
     }
     keep = true;
     return .{ .values = values, .origins = origins, .count = count, .extras = extras };
+}
+
+// a named argument a variadic collects, checked against the variadic's
+// type and coerced in weak mode; null with php's TypeError pending
+pub fn variadicExtraValue(vm: *VM, name: []const u8, func: *const @import("../pipeline/bytecode.zig").ObjFunction, key: []const u8, v: Value) RuntimeError!?Value {
+    const vtype: []const u8 = blk: {
+        const ti = vm.typeInfoFor(name) orelse break :blk "";
+        const vi = func.arity - 1;
+        break :blk if (vi < ti.param_types.len) ti.param_types[vi] else "";
+    };
+    if (vtype.len == 0 or vm.checkTypeMatch(v, vtype)) return v;
+    const strict = if (vm.frame_count >= 1) (if (vm.currentFrame().func) |cf| cf.strict_types else vm.script_strict_types) else vm.script_strict_types;
+    if (!strict) if (try vm.tryWeakCoerce(v, vtype)) |c| return c;
+    const msg = try std.fmt.allocPrint(vm.allocator, "{s}(): Argument ${s} must be of type {s}, {s} given", .{ name, key, vtype, VM.valueTypeName(v) });
+    defer vm.allocator.free(msg);
+    try vm.setPendingException("TypeError", msg);
+    return null;
 }
 
 // as invoke, writing by-reference parameters back into args

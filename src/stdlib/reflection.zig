@@ -1686,6 +1686,14 @@ const BoundArgs = struct {
     list: std.ArrayListUnmanaged(Value) = .empty,
     // whether each argument came as a reference (an array entry bound to one)
     by_ref: std.ArrayListUnmanaged(bool) = .empty,
+    // named arguments matching no parameter, for the variadic
+    extras: ?*PhpArray = null,
+
+    // the call that follows hands extras to the callee's variadic (as
+    // callables.invokeArgArray does); reset it after the call
+    fn pass(self: *const BoundArgs, ctx: *NativeContext) void {
+        ctx.vm.pending_named_extras = self.extras;
+    }
 
     fn deinit(self: *BoundArgs, allocator: Allocator) void {
         self.list.deinit(allocator);
@@ -1735,7 +1743,14 @@ fn bindArguments(ctx: *NativeContext, func_key: []const u8, display: []const u8,
             const name = entry.key.string.bytes();
             const index = for (func.params[0..@min(fixed, func.params.len)], 0..) |p, i| {
                 if (std.mem.eql(u8, std.mem.trimStart(u8, p, "$"), name)) break i;
-            } else return raiseError(ctx, "Error", "Unknown named parameter ${s}", .{name});
+            } else {
+                if (!func.is_variadic) return raiseError(ctx, "Error", "Unknown named parameter ${s}", .{name});
+                const v = if (entry.ref) |r| r.* else entry.value;
+                const ev = try callables.variadicExtraValue(ctx.vm, func_key, func, name, v) orelse return error.RuntimeError;
+                if (bound.extras == null) bound.extras = try ctx.vm.allocArray();
+                try bound.extras.?.set(ctx.allocator, entry.key, ev);
+                continue;
+            };
             if (index < given or (index < bound.list.items.len and bound.list.items[index] != .undef))
                 return raiseError(ctx, "Error", "Named parameter ${s} overwrites previous argument", .{name});
             while (bound.list.items.len <= index) try bound.append(ctx.allocator, .undef, false);
@@ -1755,7 +1770,7 @@ fn bindArguments(ctx: *NativeContext, func_key: []const u8, display: []const u8,
     if (native_params.get(func_key)) |sig| {
         var resolved: [256]Value = undefined;
         var sources: [256]vm_mod.RefSource = undefined;
-        const placed = try ctx.vm.placeNativeNamedArgs(arr, sig.params, &resolved, &sources, false);
+        const placed = try ctx.vm.placeNativeNamedArgsAfter(positional, arr, sig.params, &resolved, &sources, @import("../runtime/natives.zig").acceptsNamedExtras(func_key));
         if (placed.problem) |problem| {
             _ = try ctx.vm.throwNamedArgProblem(display, sig.params, problem, resolved[0..placed.count]);
             return error.RuntimeError;
@@ -1827,6 +1842,8 @@ fn newInstanceWith(ctx: *NativeContext, positional: []const Value, named: ?*PhpA
     try bound.warnValues(ctx, key);
     // zend_object_store_ctor_failed: a constructor that threw leaves the
     // object without a destructor call
+    bound.pass(ctx);
+    defer ctx.vm.pending_named_extras = null;
     _ = ctx.callMethod(obj, "__construct", bound.list.items) catch |err| {
         if (ctx.vm.pending_exception != null) obj.destructor_called = true;
         return err;
@@ -4129,6 +4146,8 @@ fn rfInvoke(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     defer bound.deinit(ctx.allocator);
     try bound.warnValues(ctx, fn_name);
     const fake = this.get("__held_closure");
+    bound.pass(ctx);
+    defer ctx.vm.pending_named_extras = null;
     if (fake == .object) return NativeResult.share(try ctx.invokeCallable(fake, bound.list.items));
     return NativeResult.share(try ctx.vm.callByName(fn_name, bound.list.items));
 }
@@ -4141,6 +4160,8 @@ fn rfInvokeArgs(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
     defer bound.deinit(ctx.allocator);
     try bound.warnValues(ctx, fn_name);
     const fake = this.get("__held_closure");
+    bound.pass(ctx);
+    defer ctx.vm.pending_named_extras = null;
     if (fake == .object) return NativeResult.share(try ctx.invokeCallable(fake, bound.list.items));
     return NativeResult.share(try ctx.vm.callByName(fn_name, bound.list.items));
 }
@@ -6372,6 +6393,8 @@ fn methodInvoke(ctx: *NativeContext, args: []const Value, variadic: bool) Runtim
         const key = target.closureName() orelse "";
         var bound = try bindArguments(ctx, key, "{closure}", rest, named);
         defer bound.deinit(ctx.allocator);
+        bound.pass(ctx);
+        defer ctx.vm.pending_named_extras = null;
         return NativeResult.share(try ctx.invokeCallable(target, bound.list.items));
     }
     var object: ?*PhpObject = null;
@@ -6392,6 +6415,8 @@ fn methodInvoke(ctx: *NativeContext, args: []const Value, variadic: bool) Runtim
             const rest = if (variadic) args[1..] else &[_]Value{};
             var bound = try bindArguments(ctx, closure.closureName().?, "{closure}", rest, named);
             defer bound.deinit(ctx.allocator);
+            bound.pass(ctx);
+            defer ctx.vm.pending_named_extras = null;
             return NativeResult.share(try ctx.invokeCallable(closure, bound.list.items));
         }
         const obj = object orelse return throwReflectionFmt(ctx, "Trying to invoke non static method {s}::{s}() without an object", .{ declaring, method_name });
@@ -6412,6 +6437,8 @@ fn methodInvoke(ctx: *NativeContext, args: []const Value, variadic: bool) Runtim
     ctx.vm.native_caller = .{ .name = label, .frames = ctx.vm.frame_count };
     defer ctx.vm.native_caller = outer;
     try bound.warnValues(ctx, owned_key);
+    bound.pass(ctx);
+    defer ctx.vm.pending_named_extras = null;
     if (!is_static) return NativeResult.share(try ctx.vm.callMethodAs(object.?, method_name, owned_key, bound.list.items));
     const called = reflectedClass(this) orelse declaring;
     return NativeResult.share(try ctx.vm.callByNameAs(owned_key, bound.list.items, called));
@@ -6945,6 +6972,8 @@ fn raNewInstance(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResul
         .strict = this.get("__strict") == .bool and this.get("__strict").bool,
         .frame = ctx.vm.frame_count,
     } else null;
+    bound.pass(ctx);
+    defer ctx.vm.pending_named_extras = null;
     _ = try ctx.callMethod(obj, "__construct", bound.list.items);
     return NativeResult.borrowed(.{ .object = obj });
 }
