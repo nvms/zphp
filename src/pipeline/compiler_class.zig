@@ -1398,7 +1398,9 @@ fn checkConstDecls(self: *Compiler, class_name: []const u8, members: []const u32
     const outer_class = self.current_class;
     self.current_class = class_name;
     defer self.current_class = outer_class;
-    for (members, 0..) |m_idx, i| {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(self.allocator);
+    for (members) |m_idx| {
         const m = self.ast.nodes[m_idx];
         if (m.tag != .const_decl) continue;
         const name = self.ast.tokenSlice(m.main_token);
@@ -1406,11 +1408,8 @@ fn checkConstDecls(self: *Compiler, class_name: []const u8, members: []const u32
             return self.failFmt(m.main_token, "Private constant {s}::{s} cannot be final as it is not visible to other classes", .{ class_name, name });
         }
         // zend_declare_typed_class_constant: constant names are case-sensitive
-        for (members[0..i]) |prev_idx| {
-            const prev = self.ast.nodes[prev_idx];
-            if (prev.tag == .const_decl and std.mem.eql(u8, self.ast.tokenSlice(prev.main_token), name))
-                return self.failFmt(m.main_token, "Cannot redefine class constant {s}::{s}", .{ class_name, name });
-        }
+        if ((try seen.getOrPut(self.allocator, name)).found_existing)
+            return self.failFmt(m.main_token, "Cannot redefine class constant {s}::{s}", .{ class_name, name });
         try checkConstExpr(self, m.data.lhs, false, m.main_token);
         const type_extra = m.data.rhs >> 16;
         if (type_extra == 0) continue;
