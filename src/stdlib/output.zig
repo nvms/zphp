@@ -626,13 +626,31 @@ fn varExportString(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []
     }
 }
 
-fn varExportValue(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: Value, depth: usize, ctx: *NativeContext) !void {
+// the recursion keeps to what a nested array needs on the stack: scalars,
+// objects and the cold paths get their own frames (noinline), so a level
+// costs about what php's php_var_export_ex does
+fn varExportValue(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: Value, depth: usize, ctx: *NativeContext) RuntimeError!void {
     // php_var_export_ex checks the native stack before every value; the
     // failure ends the whole export with nothing written
-    if (stack_limit.overflowed()) {
-        try ctx.vm.raiseStackLimit();
-        return error.RuntimeError;
+    if (stack_limit.overflowed()) return varExportStackLimit(ctx);
+    switch (val) {
+        .array => |arr| try varExportArray(a, out, arr, depth, ctx),
+        .object => |obj| try varExportObject(a, out, obj, depth, ctx),
+        else => try varExportScalar(a, out, val),
     }
+}
+
+noinline fn varExportStackLimit(ctx: *NativeContext) RuntimeError!void {
+    try ctx.vm.raiseStackLimit();
+    return error.RuntimeError;
+}
+
+noinline fn varExportCircular(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), ctx: *NativeContext) RuntimeError!void {
+    try out.appendSlice(a, "NULL");
+    try ctx.vm.emitWarning("var_export does not handle circular references");
+}
+
+noinline fn varExportScalar(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: Value) RuntimeError!void {
     switch (val) {
         .null, .undef => try out.appendSlice(a, "NULL"),
         .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
@@ -662,105 +680,103 @@ fn varExportValue(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: V
         .string => |s| {
             try varExportString(a, out, s.bytes());
         },
-        .array => |arr| {
-            if (arr.recursion & Recursion.gc != 0) {
-                try out.appendSlice(a, "NULL");
-                try ctx.vm.emitWarning("var_export does not handle circular references");
-                return;
-            }
-            arr.recursion |= Recursion.gc;
-            defer arr.recursion &= ~Recursion.gc;
-            try out.appendSlice(a, "array (\n");
-            for (arr.entries.items) |entry| {
-                for (0..(depth + 1) * 2) |_| try out.append(a, ' ');
-                switch (entry.key) {
-                    .int => |ki| {
-                        var tmp: [32]u8 = undefined;
-                        const ks = std.fmt.bufPrint(&tmp, "{d}", .{ki}) catch return;
-                        try out.appendSlice(a, ks);
-                    },
-                    .string => |ks| try varExportString(a, out, ks.bytes()),
-                }
-                try out.appendSlice(a, " => ");
-                const ev_recurses = switch (entry.value) {
-                    .array => walking(entry.value, Recursion.gc),
-                    .object => |oo| walking(entry.value, objectFlag(ctx.vm, oo, Recursion.export_)),
-                    else => false,
-                };
-                if ((entry.value == .array or entry.value == .object) and !ev_recurses) {
-                    try out.append(a, '\n');
-                    for (0..(depth + 1) * 2) |_| try out.append(a, ' ');
-                }
-                try varExportValue(a, out, entry.value, depth + 1, ctx);
-                try out.appendSlice(a, ",\n");
-            }
-            for (0..depth * 2) |_| try out.append(a, ' ');
-            try out.append(a, ')');
-        },
-        .object => |obj| {
-            const flag = objectFlag(ctx.vm, obj, Recursion.export_);
-            if (obj.recursion & flag != 0) {
-                try out.appendSlice(a, "NULL");
-                try ctx.vm.emitWarning("var_export does not handle circular references");
-                return;
-            }
-            obj.recursion |= flag;
-            defer obj.recursion &= ~flag;
-            if (ctx.vm.classes.get(obj.class_name)) |cls| {
-                if (cls.is_enum) {
-                    const case_name = obj.get("name");
-                    if (case_name == .string) {
-                        try out.append(a, '\\');
-                        try out.appendSlice(a, obj.class_name);
-                        try out.appendSlice(a, "::");
-                        try out.appendSlice(a, case_name.string.bytes());
-                        return;
-                    }
-                }
-            }
-            // zend_get_properties_for(VAR_EXPORT) initializes a lazy object
-            // before anything is written
-            if (obj.lazy != null) try ctx.vm.triggerLazyInit(obj);
-            const is_std = std.mem.eql(u8, obj.class_name, "stdClass");
-            if (is_std) {
-                try out.appendSlice(a, "(object) array(\n");
-            } else {
-                try out.append(a, '\\');
-                try out.appendSlice(a, obj.class_name);
-                try out.appendSlice(a, "::__set_state(array(\n");
-            }
-            const item_indent = (depth + 1) * 2 + 1;
-            var listing = try object_properties.list(ctx.vm, obj, .var_export, a);
-            defer listing.deinit(a);
-            defer object_properties.releaseHolder(ctx.vm, listing.takeHolder());
-            for (listing.items.items) |prop| {
-                for (0..item_indent) |_| try out.append(a, ' ');
-                switch (prop.key) {
-                    .int => |ki| try out.print(a, "{d}", .{ki}),
-                    .name => |name| try varExportString(a, out, name),
-                }
-                try out.appendSlice(a, " => ");
-                const seen = switch (prop.value) {
-                    .array => walking(prop.value, Recursion.gc),
-                    .object => |oo| walking(prop.value, objectFlag(ctx.vm, oo, Recursion.export_)),
-                    else => false,
-                };
-                if ((prop.value == .array or prop.value == .object) and !seen) {
-                    try out.append(a, '\n');
-                    for (0..(depth + 1) * 2) |_| try out.append(a, ' ');
-                }
-                try varExportValue(a, out, prop.value, depth + 1, ctx);
-                try out.appendSlice(a, ",\n");
-            }
-            for (0..depth * 2) |_| try out.append(a, ' ');
-            if (is_std) {
-                try out.append(a, ')');
-            } else {
-                try out.appendSlice(a, "))");
-            }
-        },
         .generator, .fiber => try out.appendSlice(a, "(object)"),
         .resource => try out.appendSlice(a, "NULL"),
+        .array, .object => unreachable,
+    }
+}
+
+noinline fn appendDecimal(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), n: i64) RuntimeError!void {
+    var tmp: [32]u8 = undefined;
+    try out.appendSlice(a, std.fmt.bufPrint(&tmp, "{d}", .{n}) catch unreachable);
+}
+
+fn varExportArray(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), arr: *value_mod.PhpArray, depth: usize, ctx: *NativeContext) RuntimeError!void {
+    if (arr.recursion & Recursion.gc != 0) return varExportCircular(a, out, ctx);
+    arr.recursion |= Recursion.gc;
+    defer arr.recursion &= ~Recursion.gc;
+    try out.appendSlice(a, "array (\n");
+    for (arr.entries.items) |entry| {
+        for (0..(depth + 1) * 2) |_| try out.append(a, ' ');
+        switch (entry.key) {
+            .int => |ki| try appendDecimal(a, out, ki),
+            .string => |ks| try varExportString(a, out, ks.bytes()),
+        }
+        try out.appendSlice(a, " => ");
+        const ev_recurses = switch (entry.value) {
+            .array => walking(entry.value, Recursion.gc),
+            .object => |oo| walking(entry.value, objectFlag(ctx.vm, oo, Recursion.export_)),
+            else => false,
+        };
+        if ((entry.value == .array or entry.value == .object) and !ev_recurses) {
+            try out.append(a, '\n');
+            for (0..(depth + 1) * 2) |_| try out.append(a, ' ');
+        }
+        try varExportValue(a, out, entry.value, depth + 1, ctx);
+        try out.appendSlice(a, ",\n");
+    }
+    for (0..depth * 2) |_| try out.append(a, ' ');
+    try out.append(a, ')');
+}
+
+noinline fn varExportObject(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), obj: *value_mod.PhpObject, depth: usize, ctx: *NativeContext) RuntimeError!void {
+    const flag = objectFlag(ctx.vm, obj, Recursion.export_);
+    if (obj.recursion & flag != 0) {
+        return varExportCircular(a, out, ctx);
+    }
+    obj.recursion |= flag;
+    defer obj.recursion &= ~flag;
+    if (ctx.vm.classes.get(obj.class_name)) |cls| {
+        if (cls.is_enum) {
+            const case_name = obj.get("name");
+            if (case_name == .string) {
+                try out.append(a, '\\');
+                try out.appendSlice(a, obj.class_name);
+                try out.appendSlice(a, "::");
+                try out.appendSlice(a, case_name.string.bytes());
+                return;
+            }
+        }
+    }
+    // zend_get_properties_for(VAR_EXPORT) initializes a lazy object
+    // before anything is written
+    if (obj.lazy != null) try ctx.vm.triggerLazyInit(obj);
+    const is_std = std.mem.eql(u8, obj.class_name, "stdClass");
+    if (is_std) {
+        try out.appendSlice(a, "(object) array(\n");
+    } else {
+        try out.append(a, '\\');
+        try out.appendSlice(a, obj.class_name);
+        try out.appendSlice(a, "::__set_state(array(\n");
+    }
+    const item_indent = (depth + 1) * 2 + 1;
+    var listing = try object_properties.list(ctx.vm, obj, .var_export, a);
+    defer listing.deinit(a);
+    defer object_properties.releaseHolder(ctx.vm, listing.takeHolder());
+    for (listing.items.items) |prop| {
+        for (0..item_indent) |_| try out.append(a, ' ');
+        switch (prop.key) {
+            .int => |ki| try out.print(a, "{d}", .{ki}),
+            .name => |name| try varExportString(a, out, name),
+        }
+        try out.appendSlice(a, " => ");
+        const seen = switch (prop.value) {
+            .array => walking(prop.value, Recursion.gc),
+            .object => |oo| walking(prop.value, objectFlag(ctx.vm, oo, Recursion.export_)),
+            else => false,
+        };
+        if ((prop.value == .array or prop.value == .object) and !seen) {
+            try out.append(a, '\n');
+            for (0..(depth + 1) * 2) |_| try out.append(a, ' ');
+        }
+        try varExportValue(a, out, prop.value, depth + 1, ctx);
+        try out.appendSlice(a, ",\n");
+    }
+    for (0..depth * 2) |_| try out.append(a, ' ');
+    if (is_std) {
+        try out.append(a, ')');
+    } else {
+        try out.appendSlice(a, "))");
     }
 }
 
