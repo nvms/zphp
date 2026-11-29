@@ -2511,6 +2511,26 @@ pub const VM = struct {
 
     const ArgEntry = struct { array: *PhpArray, key: PhpArray.Key, source: RefSource };
 
+    // an arg_arrays entry's identity: a call carrying thousands of
+    // arguments in an array looks each one up
+    const ArgEntryKey = struct { array: *PhpArray, key: PhpArray.Key };
+    const ArgEntryContext = struct {
+        pub fn hash(_: ArgEntryContext, k: ArgEntryKey) u64 {
+            var h = std.hash.Wyhash.init(@intFromPtr(k.array));
+            switch (k.key) {
+                .int => |i| h.update(std.mem.asBytes(&i)),
+                .string => |str| {
+                    h.update("s");
+                    h.update(str.bytes());
+                },
+            }
+            return h.final();
+        }
+        pub fn eql(_: ArgEntryContext, a: ArgEntryKey, b: ArgEntryKey) bool {
+            return a.array == b.array and a.key.eql(b.key);
+        }
+    };
+
     // how the fast loop object enters this object's vm for anything beyond
     // its own hot paths. it compiles the runtime a second time, and a direct
     // call would run that copy against its own module globals (type table,
@@ -2657,6 +2677,8 @@ pub const VM = struct {
         // nested call so a native callback's own calls cannot clobber it
         saved_sources: std.ArrayListUnmanaged(RefSource) = .empty,
         arg_arrays: std.ArrayListUnmanaged(ArgEntry) = .empty,
+        // where each arg_arrays entry sits
+        arg_array_index: std.HashMapUnmanaged(ArgEntryKey, u32, ArgEntryContext, std.hash_map.default_max_load_percentage) = .empty,
         bound_arg_sources: std.ArrayListUnmanaged(struct { owner: RefIndex.OwnerId, source: RefSource }) = .empty,
         active_args: []RefSource = &.{},
         active_frame: usize = 0,
@@ -4418,6 +4440,7 @@ pub const VM = struct {
         self.handler_room.deinit();
         if (self.ic) |ic_ptr| {
             ic_ptr.arg_arrays.deinit(self.allocator);
+            ic_ptr.arg_array_index.deinit(self.allocator);
             ic_ptr.bound_arg_sources.deinit(self.allocator);
             ic_ptr.saved_sources.deinit(self.allocator);
             ic_ptr.arg_stack_room.deinit();
@@ -4706,6 +4729,7 @@ pub const VM = struct {
             ic.active_frame = 0;
             self.arg_source_end = 0;
             ic.arg_arrays.clearRetainingCapacity();
+            ic.arg_array_index.clearRetainingCapacity();
         }
         self.installHooks();
         self.releaseFrames();
@@ -28108,10 +28132,16 @@ pub const VM = struct {
 
     fn clearArgArraySources(self: *VM, array: ?*PhpArray) void {
         const ic = self.ic orelse return;
+        if (ic.arg_arrays.items.len == 0) return;
         var i: usize = 0;
         while (i < ic.arg_arrays.items.len) {
             if (array == null or ic.arg_arrays.items[i].array == array.?) {
                 var entry = ic.arg_arrays.swapRemove(i);
+                _ = ic.arg_array_index.remove(.{ .array = entry.array, .key = entry.key });
+                if (i < ic.arg_arrays.items.len) {
+                    const moved = ic.arg_arrays.items[i];
+                    if (ic.arg_array_index.getPtr(.{ .array = moved.array, .key = moved.key })) |at| at.* = @intCast(i);
+                }
                 self.releaseArgSource(&entry.source);
                 if (entry.key == .string) self.releaseValue(.{ .string = entry.key.string });
             } else i += 1;
@@ -28120,13 +28150,12 @@ pub const VM = struct {
 
     fn recordArgArraySource(self: *VM, array: *PhpArray, key: PhpArray.Key, source: RefSource) !void {
         const ic = self.ic orelse return;
-        for (ic.arg_arrays.items) |*entry| {
-            if (entry.array == array and entry.key.eql(key)) {
-                const owned = self.retainArgSource(source);
-                self.releaseArgSource(&entry.source);
-                entry.source = owned;
-                return;
-            }
+        if (ic.arg_array_index.get(.{ .array = array, .key = key })) |at| {
+            const entry = &ic.arg_arrays.items[at];
+            const owned = self.retainArgSource(source);
+            self.releaseArgSource(&entry.source);
+            entry.source = owned;
+            return;
         }
         const owned_key: PhpArray.Key = switch (key) {
             .string => |v| blk: {
@@ -28138,7 +28167,9 @@ pub const VM = struct {
         errdefer if (owned_key == .string) self.releaseValue(.{ .string = owned_key.string });
         var owned = self.retainArgSource(source);
         errdefer self.releaseArgSource(&owned);
-        try ic.arg_arrays.append(self.allocator, .{ .array = array, .key = owned_key, .source = owned });
+        try ic.arg_arrays.ensureUnusedCapacity(self.allocator, 1);
+        try ic.arg_array_index.put(self.allocator, .{ .array = array, .key = owned_key }, @intCast(ic.arg_arrays.items.len));
+        ic.arg_arrays.appendAssumeCapacity(.{ .array = array, .key = owned_key, .source = owned });
     }
 
     fn releaseBoundArgSources(self: *VM, owner: ?RefIndex.OwnerId) void {
@@ -28238,10 +28269,9 @@ pub const VM = struct {
 
     fn argArraySource(self: *VM, arr: *PhpArray, key: PhpArray.Key) RefSource {
         const ic = self.ic orelse return .none;
-        for (ic.arg_arrays.items) |entry| {
-            if (entry.array == arr and entry.key.eql(key)) return entry.source;
-        }
-        return .none;
+        if (ic.arg_arrays.items.len == 0) return .none;
+        const at = ic.arg_array_index.get(.{ .array = arr, .key = key }) orelse return .none;
+        return ic.arg_arrays.items[at].source;
     }
 
     // a call's arguments copied off the operand stack before they are
