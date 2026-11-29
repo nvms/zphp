@@ -114,6 +114,12 @@ pub const MemoryAccount = struct {
         skew: i64 = 0,
         huge_skew: i64 = 0,
         applied: bool = false,
+
+        // zphp's storage grows where php's table keeps its size: php
+        // allocates nothing, so there is nothing to check
+        pub fn unchanged(self: PhpRequest) bool {
+            return self.old != 0 and phpSize(self.old) == phpSize(self.new);
+        }
     };
 
     // the storage was allocated: it counts at php's size from now on
@@ -313,7 +319,7 @@ pub const MemoryAccount = struct {
         const self: *MemoryAccount = @ptrCast(@alignCast(ctx));
         const size = phpSize(len);
         // php's table is one block: zphp's others for it were admitted with it
-        const check: ?usize = if (self.php_request) |r| (if (r.applied) null else phpSize(r.new)) else size;
+        const check: ?usize = if (self.php_request) |r| (if (r.applied or r.unchanged()) null else phpSize(r.new)) else size;
         if (check) |c| if (!self.admit(c)) return null;
         const ptr = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
         self.applyPhpRequest();
@@ -336,7 +342,7 @@ pub const MemoryAccount = struct {
     fn admitGrowth(self: *MemoryAccount, old_len: usize, new_len: usize) bool {
         const php = self.php_request;
         if (php) |r| {
-            if (r.applied) return true;
+            if (r.applied or r.unchanged()) return true;
             if (!r.in_place) return self.admit(phpSize(r.new));
         }
         const old_size = phpSize(if (php) |r| r.old else old_len);
