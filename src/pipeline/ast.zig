@@ -1,4 +1,6 @@
 const std = @import("std");
+const line_index = @import("line_index.zig");
+const memory = @import("../runtime/memory.zig");
 const Token = @import("token.zig").Token;
 
 pub const AttrRange = struct {
@@ -50,6 +52,9 @@ pub const Ast = struct {
     // the constant arrays that name a property (`$o->{[]}`), sorted: php
     // turns them into the string "Array" while compiling (zend_compile_prop)
     const_array_prop_names: []const u32 = &.{},
+    // where the source's lines start (line_index.build, allocated outside
+    // memory_get_usage, as php has no such table); empty means count
+    line_starts: []const u32 = &.{},
     allocator: std.mem.Allocator,
     halt_offset: ?u32 = null,
     // the first error php's compiler raises for code the grammar accepts
@@ -89,6 +94,12 @@ pub const Ast = struct {
         if (self.attr_ranges.len > 0) self.allocator.free(self.attr_ranges);
         if (self.case_semicolons.len > 0) self.allocator.free(self.case_semicolons);
         if (self.const_array_prop_names.len > 0) self.allocator.free(self.const_array_prop_names);
+        if (self.line_starts.len > 0) memory.root(self.allocator).free(self.line_starts);
+    }
+
+    // the 1-based line a source offset falls on
+    pub fn lineOf(self: *const Ast, offset: u32) u32 {
+        return line_index.lineIn(self.line_starts, self.source, offset);
     }
 
     pub fn tokenSlice(self: *const Ast, index: u32) []const u8 {

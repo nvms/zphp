@@ -5732,7 +5732,8 @@ pub const VM = struct {
     }
 
     pub fn sourceLocation(self: *const VM, chunk: *const Chunk, ip: usize) ?bytecode.SourceLocation {
-        return chunk.getSourceLocation(ip, self.chunkSource(chunk));
+        const result = self.chunk_to_result.get(@intFromPtr(chunk)) orelse return chunk.getSourceLocation(ip, self.source, &.{});
+        return chunk.getSourceLocation(ip, result.source, result.line_starts);
     }
 
     // register a compile result's functions: unconditional declarations are

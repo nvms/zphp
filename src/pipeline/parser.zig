@@ -76,6 +76,8 @@ pub fn parse(allocator: Allocator, source: []const u8) Allocator.Error!Ast {
     const case_slice = try p.case_semicolons.toOwnedSlice(allocator);
     errdefer if (case_slice.len > 0) allocator.free(case_slice);
     const const_names = try constArrayPropNames(allocator, nodes_slice, extra_slice, tok_slice);
+    errdefer if (const_names.len > 0) allocator.free(const_names);
+    const line_starts = try @import("line_index.zig").build(@import("../runtime/memory.zig").root(allocator), source);
 
     return .{
         .halt_offset = if (lexer.halt_offset) |o| @intCast(o) else null,
@@ -87,6 +89,7 @@ pub fn parse(allocator: Allocator, source: []const u8) Allocator.Error!Ast {
         .attr_ranges = attr_slice,
         .case_semicolons = case_slice,
         .const_array_prop_names = const_names,
+        .line_starts = line_starts,
         .allocator = allocator,
         .compile_error = p.compile_error,
     };

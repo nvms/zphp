@@ -1831,13 +1831,7 @@ pub fn lineForToken(self: *Compiler, tok_idx: u32) u32 {
 }
 
 fn lineForOffset(self: *Compiler, off: u32) u32 {
-    const src = self.ast.source;
-    const clamped = @min(off, src.len);
-    var line: u32 = 1;
-    for (src[0..clamped]) |c| if (c == '\n') {
-        line += 1;
-    };
-    return line;
+    return self.ast.lineOf(off);
 }
 
 // scans forward from a token, balancing braces, to find the matching r_brace

@@ -208,7 +208,7 @@ fn warnOctalOverflow(self: *Compiler, token: u32, s: []const u8) (Allocator.Erro
     const tok_start = @min(self.ast.tokens[token].start, src.len);
     const in_source = @intFromPtr(s.ptr) >= @intFromPtr(src.ptr) and @intFromPtr(s.ptr) + s.len <= @intFromPtr(src.ptr) + src.len;
     const body_start: usize = if (in_source) @intFromPtr(s.ptr) - @intFromPtr(src.ptr) else if (std.mem.indexOfScalarPos(u8, src, tok_start, '\n')) |nl| nl + 1 else tok_start;
-    const first_line: u32 = 1 + @as(u32, @intCast(std.mem.count(u8, src[0..body_start], "\n")));
+    const first_line = self.ast.lineOf(@intCast(body_start));
     var i: usize = 0;
     while (i + 1 < s.len) {
         if (s[i] != '\\') {

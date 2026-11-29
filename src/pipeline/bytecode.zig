@@ -1,4 +1,5 @@
 const std = @import("std");
+const line_index = @import("line_index.zig");
 const Value = @import("../runtime/value.zig").Value;
 
 pub const OpCode = enum(u16) {
@@ -1203,12 +1204,22 @@ pub const Chunk = struct {
         return self.code.items.len;
     }
 
-    pub fn getSourceLocation(self: *const Chunk, ip: usize, source: []const u8) ?SourceLocation {
+    // line_starts is the source's line index (line_index.build), or empty
+    // to count newlines
+    pub fn getSourceLocation(self: *const Chunk, ip: usize, source: []const u8, line_starts: []const u32) ?SourceLocation {
         if (ip >= self.lines.items.len) return null;
         const byte_offset = self.lines.items[ip];
         if (source.len == 0) {
             // bytecode mode: lines store pre-converted line numbers
             return .{ .line = byte_offset, .column = 0, .line_start = 0, .line_end = 0 };
+        }
+        if (line_starts.len > 0) {
+            const clamped = @min(byte_offset, source.len);
+            const line = line_index.lineAt(line_starts, @intCast(clamped));
+            const line_start: usize = line_starts[line - 1];
+            var line_end: usize = clamped;
+            while (line_end < source.len and source[line_end] != '\n') line_end += 1;
+            return .{ .line = line, .column = @intCast(clamped - line_start + 1), .line_start = line_start, .line_end = line_end };
         }
         return locationFromOffset(source, byte_offset);
     }

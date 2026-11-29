@@ -32,7 +32,7 @@ pub const SyntaxError = php_syntax.SyntaxError;
 pub fn syntaxError(alloc: std.mem.Allocator, ast: *const Ast) !SyntaxError {
     const err = if (ast.errors.len > 0) ast.errors[0] else return .{ .message = try alloc.dupe(u8, "syntax error"), .line = 0 };
     const tok = ast.tokens[err.token];
-    const line = Chunk.locationFromOffset(ast.source, tok.start).line + err.line_delta;
+    const line = ast.lineOf(tok.start) + err.line_delta;
     switch (err.tag) {
         .heredoc_mixed_indentation => return .{ .message = try alloc.dupe(u8, "Invalid indentation - tabs and spaces cannot be mixed"), .line = line },
         .heredoc_body_indentation => return .{ .message = try std.fmt.allocPrint(alloc, "Invalid body indentation level (expecting an indentation level of at least {d})", .{err.detail}), .line = line },
@@ -60,7 +60,7 @@ pub fn compileFailureLog(alloc: std.mem.Allocator, ast: *const Ast, diag: ?Diagn
 }
 
 pub fn compileErrorLine(ast: *const Ast, diag: Diagnostic) i64 {
-    return @intCast(Chunk.locationFromOffset(ast.source, ast.tokens[diag.token].start).line);
+    return ast.lineOf(ast.tokens[diag.token].start);
 }
 
 // an error_msg that carries php's own prefix and is printed as it is

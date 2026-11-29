@@ -11,6 +11,7 @@ const vm_mod = @import("../runtime/vm.zig");
 const stack_grow = @import("../runtime/stack_grow.zig");
 const stack_limit = @import("../runtime/stack_limit.zig");
 const class_names = @import("../runtime/class_names.zig");
+const memory = @import("../runtime/memory.zig");
 
 const compiler_strings = @import("compiler_strings.zig");
 const multibyte = @import("multibyte.zig");
@@ -110,10 +111,14 @@ pub const CompileResult = struct {
     deferred_exprs: std.ArrayListUnmanaged(*bytecode.DeferredExpr) = .empty,
     warnings: std.ArrayListUnmanaged(CompileWarning) = .empty,
     source: []const u8 = "",
+    // where source's lines start (line_index.build), outside
+    // memory_get_usage; empty when there is no source or none was built
+    line_starts: []const u32 = &.{},
     file_path: []const u8 = "",
     strict_types: bool = false,
 
     pub fn deinit(self: *CompileResult) void {
+        if (self.line_starts.len > 0) memory.root(self.allocator).free(self.line_starts);
         self.chunk.deinit(self.allocator);
         for (self.functions.items) |*f| freeFunction(self.allocator, f);
         self.functions.deinit(self.allocator);
@@ -365,6 +370,7 @@ pub fn compileWithOrigin(ast: *const Ast, allocator: Allocator, origin: Origin) 
     result.local_count = c.next_slot;
     result.slot_names = slot_names;
     result.source = ast.source;
+    if (ast.line_starts.len > 0) result.line_starts = try memory.root(result.allocator).dupe(u32, ast.line_starts);
     result.file_path = file_path;
     result.strict_types = strict;
     // attributes a constructor call would come from
@@ -914,11 +920,7 @@ pub const Compiler = struct {
         try self.string_allocs.ensureUnusedCapacity(self.allocator, 1);
         const message = try std.fmt.allocPrint(self.allocator, fmt, args);
         self.string_allocs.appendAssumeCapacity(message);
-        var line: u32 = 1;
-        if (token < self.ast.tokens.len) {
-            const end = @min(self.ast.tokens[token].start, self.ast.source.len);
-            line += @intCast(std.mem.count(u8, self.ast.source[0..end], "\n"));
-        }
+        const line: u32 = if (token < self.ast.tokens.len) self.ast.lineOf(self.ast.tokens[token].start) else 1;
         self.warnings.appendAssumeCapacity(.{ .level = level, .message = message, .line = line });
     }
 
@@ -939,8 +941,7 @@ pub const Compiler = struct {
         try self.string_allocs.ensureUnusedCapacity(self.allocator, 1);
         const message = try std.fmt.allocPrint(self.allocator, fmt, args);
         self.string_allocs.appendAssumeCapacity(message);
-        const end = @min(offset, self.ast.source.len);
-        const line: u32 = 1 + @as(u32, @intCast(std.mem.count(u8, self.ast.source[0..end], "\n")));
+        const line = self.ast.lineOf(@intCast(@min(offset, self.ast.source.len)));
         self.warnings.appendAssumeCapacity(.{ .level = level, .message = message, .line = line });
     }
 
@@ -1668,12 +1669,7 @@ pub const Compiler = struct {
     }
 
     fn getLineNumber(self: *Compiler) u32 {
-        var line: u32 = 1;
-        const clamped = @min(self.current_source_offset, self.ast.source.len);
-        for (self.ast.source[0..clamped]) |c| {
-            if (c == '\n') line += 1;
-        }
-        return line;
+        return self.ast.lineOf(@intCast(@min(self.current_source_offset, self.ast.source.len)));
     }
 
     fn getFileDir(self: *Compiler) []const u8 {
