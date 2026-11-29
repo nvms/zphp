@@ -2664,43 +2664,53 @@ pub fn visibleConstants(ctx: *NativeContext, class_name: []const u8, out: *std.A
         try chain.append(ctx.allocator, name);
         current = cls.parent;
     }
+    // the names already listed, so a class with many constants isn't
+    // compared against all of them for each one
+    var listing: ConstantListing = .{ .out = out };
+    defer listing.seen.deinit(ctx.allocator);
     // a user class's table has its own constants before what it inherits;
     // an internal class declares its own after inheriting its parent's, so
     // the built-in part of the chain reads from the root down
     var user_end: usize = 0;
     while (user_end < chain.items.len and !ctx.vm.classes.get(chain.items[user_end]).?.is_internal) user_end += 1;
-    for (chain.items[0..user_end], 0..) |name, depth| try appendOwnConstants(ctx, name, depth == 0, out);
+    for (chain.items[0..user_end], 0..) |name, depth| try appendOwnConstants(ctx, name, depth == 0, &listing);
     var i = chain.items.len;
     while (i > user_end) {
         i -= 1;
-        try appendOwnConstants(ctx, chain.items[i], i == 0, out);
+        try appendOwnConstants(ctx, chain.items[i], i == 0, &listing);
     }
-    for (chain.items) |name| try appendInterfaceConstants(ctx, name, out, 0);
+    for (chain.items) |name| try appendInterfaceConstants(ctx, name, &listing, 0);
 }
 
-fn appendOwnConstants(ctx: *NativeContext, name: []const u8, is_own: bool, out: *std.ArrayListUnmanaged(VisibleConstant)) RuntimeError!void {
+const ConstantListing = struct {
+    out: *std.ArrayListUnmanaged(VisibleConstant),
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+};
+
+fn appendOwnConstants(ctx: *NativeContext, name: []const u8, is_own: bool, listing: *ConstantListing) RuntimeError!void {
     const cls = ctx.vm.classes.get(name) orelse return;
-    for (cls.constant_order.items) |cname| try appendConstant(ctx, cls, name, cname, is_own, out);
+    for (cls.constant_order.items) |cname| try appendConstant(ctx, cls, name, cname, is_own, listing);
     var it = cls.constants.keyIterator();
-    while (it.next()) |cname| try appendConstant(ctx, cls, name, cname.*, is_own, out);
+    while (it.next()) |cname| try appendConstant(ctx, cls, name, cname.*, is_own, listing);
 }
 
-fn appendInterfaceConstants(ctx: *NativeContext, name: []const u8, out: *std.ArrayListUnmanaged(VisibleConstant), depth: usize) RuntimeError!void {
+fn appendInterfaceConstants(ctx: *NativeContext, name: []const u8, listing: *ConstantListing, depth: usize) RuntimeError!void {
     if (depth > 64) return;
     const cls = ctx.vm.classes.get(name) orelse return;
     for (cls.interfaces.items) |iface| {
-        try appendOwnConstants(ctx, iface, false, out);
-        try appendInterfaceConstants(ctx, iface, out, depth + 1);
+        try appendOwnConstants(ctx, iface, false, listing);
+        try appendInterfaceConstants(ctx, iface, listing, depth + 1);
     }
 }
 
-fn appendConstant(ctx: *NativeContext, cls: ClassDef, declaring: []const u8, cname: []const u8, is_own: bool, out: *std.ArrayListUnmanaged(VisibleConstant)) RuntimeError!void {
+fn appendConstant(ctx: *NativeContext, cls: ClassDef, declaring: []const u8, cname: []const u8, is_own: bool, listing: *ConstantListing) RuntimeError!void {
     const stored = cls.constants.get(cname) orelse return;
     // an interface's constant still waiting for its expression
     const value = if (stored == .undef) try ctx.vm.evaluateClassConstant(declaring, cname) else ctx.vm.enumCase(stored);
     if (!is_own and (cls.const_visibility.get(cname) orelse .public) == .private) return;
-    for (out.items) |seen| if (std.mem.eql(u8, seen.name, cname)) return;
-    try out.append(ctx.allocator, .{ .declaring = declaring, .name = cname, .value = value });
+    if (listing.seen.contains(cname)) return;
+    try listing.seen.put(ctx.allocator, cname, {});
+    try listing.out.append(ctx.allocator, .{ .declaring = declaring, .name = cname, .value = value });
 }
 
 // a class constant's modifier bits as ReflectionClassConstant names them
