@@ -30,9 +30,12 @@ const grow_in_chunks = @import("builtin").os.tag == .windows;
 const chunk_size = @import("memory.zig").chunk_size;
 const page_size = 4096;
 
-fn blockCapacity(length: usize) usize {
-    if (!grow_in_chunks or length <= chunk_size - page_size) return length;
-    return std.mem.alignForward(usize, length, chunk_size);
+// the chunks are php's: a zend_string's whole size (phpLen) decides them, so
+// a block moves exactly when php's would
+fn blockCapacity(length: usize, alignment: Alignment) usize {
+    const counted = phpLen(length, alignment);
+    if (!grow_in_chunks or counted <= chunk_size - page_size) return length;
+    return std.mem.alignForward(usize, counted, chunk_size);
 }
 
 pub fn allocator(self: *StringPool) Allocator {
@@ -68,7 +71,7 @@ fn alloc(ctx: *anyopaque, length: usize, alignment: Alignment, ra: usize) ?[*]u8
 }
 
 fn take(self: *StringPool, length: usize, alignment: Alignment, ra: usize) ?[*]u8 {
-    const index = sizeClass(length, alignment) orelse return self.backing.rawAlloc(blockCapacity(length), alignment, ra);
+    const index = sizeClass(length, alignment) orelse return self.backing.rawAlloc(blockCapacity(length, alignment), alignment, ra);
     if (self.counts[index] > 0) {
         self.counts[index] -= 1;
         return self.free_lists[index][self.counts[index]];
@@ -91,8 +94,8 @@ fn resizeBlock(self: *StringPool, bytes: []u8, alignment: Alignment, length: usi
     const old = sizeClass(bytes.len, alignment);
     const new = sizeClass(length, alignment);
     if (old != null or new != null) return old == new;
-    const old_capacity = blockCapacity(bytes.len);
-    const new_capacity = blockCapacity(length);
+    const old_capacity = blockCapacity(bytes.len, alignment);
+    const new_capacity = blockCapacity(length, alignment);
     if (old_capacity == new_capacity) return true;
     return self.backing.rawResize(bytes.ptr[0..old_capacity], alignment, new_capacity, ra);
 }
@@ -114,8 +117,8 @@ fn remap(ctx: *anyopaque, bytes: []u8, alignment: Alignment, length: usize, ra: 
 }
 
 fn remapBlock(self: *StringPool, bytes: []u8, alignment: Alignment, length: usize, ra: usize) ?[*]u8 {
-    const old_capacity = blockCapacity(bytes.len);
-    const new_capacity = blockCapacity(length);
+    const old_capacity = blockCapacity(bytes.len, alignment);
+    const new_capacity = blockCapacity(length, alignment);
     if (old_capacity == new_capacity) return bytes.ptr;
     return self.backing.rawRemap(bytes.ptr[0..old_capacity], alignment, new_capacity, ra);
 }
@@ -124,7 +127,7 @@ fn free(ctx: *anyopaque, bytes: []u8, alignment: Alignment, ra: usize) void {
     const self: *StringPool = @ptrCast(@alignCast(ctx));
     if (self.account) |account| account.dischargeLen(phpLen(bytes.len, alignment));
     const index = sizeClass(bytes.len, alignment) orelse {
-        self.backing.rawFree(bytes.ptr[0..blockCapacity(bytes.len)], alignment, ra);
+        self.backing.rawFree(bytes.ptr[0..blockCapacity(bytes.len, alignment)], alignment, ra);
         return;
     };
     if (self.counts[index] < self.free_lists[index].len) {
