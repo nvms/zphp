@@ -264,7 +264,7 @@ pub fn compileWithOrigin(ast: *const Ast, allocator: Allocator, origin: Origin) 
     errdefer c.discardOutput();
     // runs before discardOutput frees the messages
     errdefer if (origin.diagnostic) |slot| if (slot.*) |*d| {
-        std.sort.insertion(CompileWarning, c.warnings.items, {}, CompileWarning.before);
+        std.sort.block(CompileWarning, c.warnings.items, {}, CompileWarning.before);
         for (c.warnings.items) |w| {
             if (d.note_count == d.notes.len) break;
             var note: Diagnostic.Note = .{ .level = w.level, .line = w.line };
@@ -365,7 +365,7 @@ pub fn compileWithOrigin(ast: *const Ast, allocator: Allocator, origin: Origin) 
 
     // php compiles a file top to bottom; zphp compiles early-bound classes
     // first, so its warnings are put back in source order
-    std.sort.insertion(CompileWarning, c.warnings.items, {}, CompileWarning.before);
+    std.sort.block(CompileWarning, c.warnings.items, {}, CompileWarning.before);
     var result = c.takeOutput();
     result.local_count = c.next_slot;
     result.slot_names = slot_names;
