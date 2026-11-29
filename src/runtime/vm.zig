@@ -850,7 +850,7 @@ pub const ClassDef = struct {
 
     pub const MethodInfo = struct {
         name: []const u8,
-        arity: u8,
+        arity: u16,
         is_static: bool = false,
         is_abstract: bool = false,
         is_final: bool = false,
@@ -2855,7 +2855,7 @@ pub const VM = struct {
         ref_owner: RefIndex.OwnerId = 0,
         // Parameter slots whose vars entries already own an array edge. Fixed
         // storage avoids lifecycle coupling to fast-pop frame-slot reuse.
-        owned_array_args: [4]u64 = @splat(0),
+        owned_array_args: [owned_arg_bits / 64]u64 = @splat(0),
         called_class: ?[]const u8 = null,
         // name the function was looked up by - distinguishes closure instances
         // (which all share the same ObjFunction) for per-instance static state.
@@ -23941,7 +23941,7 @@ pub const VM = struct {
     fn readMethodInfo(self: *VM) struct { []const u8, ClassDef.MethodInfo } {
         const mname_idx = self.readU16();
         const method_name = self.currentChunk().constants.items[mname_idx].string.bytes();
-        const arity = self.readByte();
+        const arity = self.readU16();
         const is_static = self.readByte() == 1;
         const vis: ClassDef.Visibility = @enumFromInt(self.readByte());
         const flags = self.readByte();
@@ -26454,7 +26454,7 @@ pub const VM = struct {
                 if (entry.value_ptr.* == .array) if (frame.func) |func| {
                     for (func.params, 0..) |param, i| {
                         if (std.mem.eql(u8, entry.key_ptr.*, param)) {
-                            owned = (frame.owned_array_args[i / 64] & (@as(u64, 1) << @intCast(i % 64))) != 0;
+                            owned = i < owned_arg_bits and (frame.owned_array_args[i / 64] & (@as(u64, 1) << @intCast(i % 64))) != 0;
                             break;
                         }
                     }
@@ -31772,6 +31772,9 @@ pub const VM = struct {
         return val;
     }
 
+    // the parameters CallFrame.owned_array_args has a bit for
+    const owned_arg_bits = 256;
+
     fn markOwnedArrayArgs(self: *VM, frame_idx: usize, frame: *CallFrame) RuntimeError!void {
         const func = frame.func orelse return;
         // arguments living only in slots have no named entry to own
@@ -31780,7 +31783,9 @@ pub const VM = struct {
             const raw = ic.arg_counts[frame_idx];
             break :blk if (raw == unknown_arg_count) func.arity else @min(@as(usize, raw), func.arity);
         } else func.arity;
-        for (func.params[0..@min(count, func.params.len)], 0..) |param, i| {
+        // past the bitmap a parameter's array is retained with the frame's
+        // other variables, which comes to the same count
+        for (func.params[0..@min(count, func.params.len, owned_arg_bits)], 0..) |param, i| {
             const val = frame.vars.get(param) orelse continue;
             if (val != .array) continue;
             arrayRetain(val.array);

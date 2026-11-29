@@ -1594,17 +1594,18 @@ fn asLong(v: LiteralOperand) i64 {
     };
 }
 
-// a function's parameter count is a u8 (ObjFunction.arity): past it the
-// declaration fails to compile rather than wrap
-fn paramCount(self: *Compiler, param_nodes: []const u32) Error!u8 {
-    if (param_nodes.len > std.math.maxInt(u8)) return self.fail(self.ast.nodes[param_nodes[std.math.maxInt(u8)]].main_token, "Cannot declare a function with more than 255 parameters");
+// a function's parameter count is a u16 (ObjFunction.arity): past it the
+// declaration fails to compile rather than wrap (php takes a u32, but a
+// declaration that long is far past any source zphp reads)
+fn paramCount(self: *Compiler, param_nodes: []const u32) Error!u16 {
+    if (param_nodes.len > std.math.maxInt(u16)) return self.fail(self.ast.nodes[param_nodes[std.math.maxInt(u16)]].main_token, "Cannot declare a function with more than 65535 parameters");
     return @intCast(param_nodes.len);
 }
 
 // php counts every parameter up to the last one without a default as
 // required: an optional parameter before a required one becomes required
-fn requiredParamCount(ast: *const Ast, param_nodes: []const u32) u8 {
-    var count: u8 = 0;
+fn requiredParamCount(ast: *const Ast, param_nodes: []const u32) u16 {
+    var count: u16 = 0;
     for (param_nodes, 0..) |p, i| {
         const node = ast.nodes[p];
         if (node.data.lhs == 0 and (node.data.rhs & 1) == 0) count = @intCast(i + 1);
@@ -3756,7 +3757,7 @@ fn compileClass(self: *Compiler, shape: ClassShape) Error!void {
             const mname_idx = try self.addConstant(.{ .string = Value.String.borrowed(method_name_str) });
             try self.emitU16(mname_idx);
             const param_nodes = self.ast.extraSlice(member.data.lhs);
-            try self.emitByte(try paramCount(self, param_nodes));
+            try self.emitU16(try paramCount(self, param_nodes));
             try self.emitByte(if (member.tag == .static_class_method) @as(u8, 1) else @as(u8, 0));
             const vis: u8 = @intCast(member.data.rhs >> 30);
             try self.emitByte(vis);
@@ -3774,7 +3775,7 @@ fn compileClass(self: *Compiler, shape: ClassShape) Error!void {
                 try self.string_allocs.append(self.allocator, hk_name);
                 const mname_idx = try self.addConstant(.{ .string = Value.String.borrowed(hk_name) });
                 try self.emitU16(mname_idx);
-                try self.emitByte(0); // arity
+                try self.emitU16(0); // arity
                 try self.emitByte(0); // not static
                 try self.emitByte(2); // private vis
                 try self.emitByte(@intCast((self.ast.extra_data[ext + 4] >> 3) & 3)); // abstract/final
@@ -3784,7 +3785,7 @@ fn compileClass(self: *Compiler, shape: ClassShape) Error!void {
                 try self.string_allocs.append(self.allocator, hk_name);
                 const mname_idx = try self.addConstant(.{ .string = Value.String.borrowed(hk_name) });
                 try self.emitU16(mname_idx);
-                try self.emitByte(1); // arity
+                try self.emitU16(1); // arity
                 try self.emitByte(0); // not static
                 try self.emitByte(2); // private vis
                 try self.emitByte(@intCast((self.ast.extra_data[ext + 5] >> 3) & 3)); // abstract/final
@@ -3794,7 +3795,7 @@ fn compileClass(self: *Compiler, shape: ClassShape) Error!void {
             const mname_idx = try self.addConstant(.{ .string = Value.String.borrowed(method_name_str) });
             try self.emitU16(mname_idx);
             const param_nodes = self.ast.extraSlice(member.data.lhs);
-            try self.emitByte(try paramCount(self, param_nodes));
+            try self.emitU16(try paramCount(self, param_nodes));
             try self.emitByte(@intCast((member.data.rhs >> 30) & 1));
             const i_vis: u8 = @intCast((member.data.rhs >> 28) & 0x3);
             try self.emitByte(i_vis);
@@ -3813,7 +3814,7 @@ fn compileClass(self: *Compiler, shape: ClassShape) Error!void {
         try self.string_allocs.append(self.allocator, hk_name);
         const mname_idx = try self.addConstant(.{ .string = Value.String.borrowed(hk_name) });
         try self.emitU16(mname_idx);
-        try self.emitByte(if (is_set) @as(u8, 1) else @as(u8, 0));
+        try self.emitU16(if (is_set) 1 else 0); // arity
         try self.emitByte(0); // not static
         try self.emitByte(2); // private vis
         try self.emitByte(@intCast((self.ast.extra_data[tmember.data.lhs + @as(u32, if (is_set) 5 else 4)] >> 3) & 3));
@@ -4972,7 +4973,7 @@ pub fn compileEnumDecl(self: *Compiler, node: Ast.Node) Error!void {
             const mname_idx = try self.addConstant(.{ .string = Value.String.borrowed(method_name_str) });
             try self.emitU16(mname_idx);
             const param_nodes = self.ast.extraSlice(member.data.lhs);
-            try self.emitByte(try paramCount(self, param_nodes));
+            try self.emitU16(try paramCount(self, param_nodes));
             try self.emitByte(if (member.tag == .static_class_method) @as(u8, 1) else @as(u8, 0));
             const vis: u8 = @intCast(member.data.rhs >> 30);
             try self.emitByte(vis);

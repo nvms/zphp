@@ -18,7 +18,7 @@ const MAGIC = "ZPHPC\x00";
 // v18 adds defer_prop_defaults; v19 gives interface, trait and enum
 // declarations their start line, end line and doc comment. v20 gives class
 // constants their own opcodes.
-pub const FORMAT_VERSION: u16 = 115;
+pub const FORMAT_VERSION: u16 = 116;
 
 // tag bytes for serialized values
 const TAG_NULL: u8 = 0;
@@ -270,8 +270,8 @@ fn serializeChunk(buf: *std.ArrayListUnmanaged(u8), allocator: Allocator, strtab
 
 fn serializeFunction(buf: *std.ArrayListUnmanaged(u8), allocator: Allocator, strtab: *StringTable, func: *const ObjFunction, lines: *const LineIndex) !void {
     try writeU32(buf, allocator, try strtab.intern(allocator, func.name));
-    try buf.append(allocator, func.arity);
-    try buf.append(allocator, func.required_params);
+    try writeU16(buf, allocator, func.arity);
+    try writeU16(buf, allocator, func.required_params);
 
     var flags: u8 = 0;
     if (func.is_variadic) flags |= 1;
@@ -294,22 +294,22 @@ fn serializeFunction(buf: *std.ArrayListUnmanaged(u8), allocator: Allocator, str
     try writeU32(buf, allocator, if (func.no_discard) |msg| try strtab.intern(allocator, msg) else 0xFFFFFFFF);
     try writeU32(buf, allocator, if (func.deprecated) |msg| try strtab.intern(allocator, msg) else 0xFFFFFFFF);
 
-    try buf.append(allocator, @intCast(func.params.len));
+    try writeU16(buf, allocator, @intCast(func.params.len));
     for (func.params) |p| {
         try writeU32(buf, allocator, try strtab.intern(allocator, p));
     }
 
-    try buf.append(allocator, @intCast(func.defaults.len));
+    try writeU16(buf, allocator, @intCast(func.defaults.len));
     for (func.defaults) |d| {
         try serializeValue(buf, allocator, strtab, d);
     }
 
-    try buf.append(allocator, @intCast(func.ref_params.len));
+    try writeU16(buf, allocator, @intCast(func.ref_params.len));
     for (func.ref_params) |r| {
         try buf.append(allocator, if (r) @as(u8, 1) else @as(u8, 0));
     }
 
-    try buf.append(allocator, @intCast(func.param_docs.len));
+    try writeU16(buf, allocator, @intCast(func.param_docs.len));
     for (func.param_docs) |d| {
         try writeU32(buf, allocator, if (d.len > 0) try strtab.intern(allocator, d) else 0xFFFFFFFF);
     }
@@ -708,8 +708,8 @@ fn deserializeFunction(r: *Reader, ctx: *DeserCtx) !ObjFunction {
     const allocator = ctx.allocator;
     const strings = ctx.strings;
     const name_idx = try r.readU32();
-    const arity = try r.readByte();
-    const required = try r.readByte();
+    const arity = try r.readU16();
+    const required = try r.readU16();
     const flags = try r.readByte();
     const method_flags = try r.readByte();
     const cond_id = try r.readU16();
@@ -722,26 +722,26 @@ fn deserializeFunction(r: *Reader, ctx: *DeserCtx) !ObjFunction {
     const no_discard_idx = try r.readU32();
     const deprecated_idx = try r.readU32();
 
-    const param_count = try r.readByte();
+    const param_count = try r.readU16();
     const params = try allocator.alloc([]const u8, param_count);
     for (0..param_count) |i| {
         const pidx = try r.readU32();
         params[i] = strings[pidx];
     }
 
-    const default_count = try r.readByte();
+    const default_count = try r.readU16();
     const defaults = try allocator.alloc(Value, default_count);
     for (0..default_count) |i| {
         defaults[i] = try deserializeValue(r, ctx);
     }
 
-    const ref_count = try r.readByte();
+    const ref_count = try r.readU16();
     const ref_params = try allocator.alloc(bool, ref_count);
     for (0..ref_count) |i| {
         ref_params[i] = (try r.readByte()) != 0;
     }
 
-    const doc_count = try r.readByte();
+    const doc_count = try r.readU16();
     const param_docs: []const []const u8 = if (doc_count == 0) &.{} else blk: {
         const docs = try allocator.alloc([]const u8, doc_count);
         for (0..doc_count) |i| {

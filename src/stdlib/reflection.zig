@@ -5114,7 +5114,7 @@ fn callableClosureTable(ctx: *NativeContext, table: *PhpArray, callable: Value) 
     }
 }
 
-fn parameterTable(ctx: *NativeContext, table: *PhpArray, params: []const []const u8, ref_params: []const bool, required: u8, variadic: bool) RuntimeError!void {
+fn parameterTable(ctx: *NativeContext, table: *PhpArray, params: []const []const u8, ref_params: []const bool, required: usize, variadic: bool) RuntimeError!void {
     if (params.len == 0) return;
     const out = try ctx.vm.allocArray();
     for (params, 0..) |param, i| {

@@ -106,8 +106,8 @@ pub const OpCode = enum(u16) {
 
     // classes
     // declarations: every count of members, parents, traits, rules and
-    // attributes is a u16 (Compiler.emitCount); a method's arity is a u8
-    class_decl, // u8 modifiers, u16: class name, u32 lines, u16 doc, u16: method count, then method_count * (u16 name, u8 arity, flags)
+    // attributes is a u16 (Compiler.emitCount); a method's arity is a u16
+    class_decl, // u8 modifiers, u16: class name, u32 lines, u16 doc, u16: method count, then method_count * (u16 name, u16 arity, flags)
     new_obj, // u16: class name constant, u8: arg count
     new_obj_dynamic, // class name on stack, u8: arg count
     get_prop, // u16: property name constant
@@ -1458,8 +1458,8 @@ pub const StaticVar = struct { name: []const u8, initial: Value };
 
 pub const ObjFunction = struct {
     name: []const u8,
-    arity: u8,
-    required_params: u8 = 0,
+    arity: u16,
+    required_params: u16 = 0,
     is_variadic: bool = false,
     is_generator: bool = false,
     is_arrow: bool = false,
