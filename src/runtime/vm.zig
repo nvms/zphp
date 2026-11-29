@@ -17467,9 +17467,23 @@ pub const VM = struct {
         return null;
     }
 
+    // a class's interface names copied out of its entry: into buf, or the
+    // heap for a class implementing more (freed with releaseInterfaceNames)
+    fn copyInterfaceNames(self: *VM, buf: [][]const u8, names: []const []const u8) ?[]const []const u8 {
+        if (names.len <= buf.len) {
+            @memcpy(buf[0..names.len], names);
+            return buf[0..names.len];
+        }
+        return memory.root(self.allocator).dupe([]const u8, names) catch null;
+    }
+
+    fn releaseInterfaceNames(self: *VM, buf: [][]const u8, names: []const []const u8) void {
+        if (names.ptr != buf.ptr) memory.root(self.allocator).free(names);
+    }
+
     fn classConstStep(self: *VM, cn: []const u8, const_name: []const u8) ?StaticPropStep {
-        var ifaces: [64][]const u8 = undefined;
-        var n: usize = 0;
+        var buf: [8][]const u8 = undefined;
+        var ifaces: []const []const u8 = &.{};
         var parent: ?[]const u8 = null;
         {
             var cls = self.classes.getPtr(cn) orelse return null;
@@ -17490,11 +17504,11 @@ pub const VM = struct {
                 }
                 return .{ .found = self.enumCase(val), .parent = null };
             }
-            n = @min(cls.interfaces.items.len, ifaces.len);
-            @memcpy(ifaces[0..n], cls.interfaces.items[0..n]);
+            ifaces = self.copyInterfaceNames(&buf, cls.interfaces.items) orelse return null;
             parent = cls.parent;
         }
-        for (ifaces[0..n]) |iface| {
+        defer self.releaseInterfaceNames(&buf, ifaces);
+        for (ifaces) |iface| {
             if (self.getClassConstant(iface, const_name)) |val| return .{ .found = val, .parent = null };
         }
         return .{ .found = null, .parent = parent };
@@ -17644,17 +17658,17 @@ pub const VM = struct {
     // rehashes `classes`, so the class entry is never held across that
     // recursion: names are copied out first and only they are used after
     fn staticPropStep(self: *VM, cn: []const u8, prop_name: []const u8) ?StaticPropStep {
-        var ifaces: [64][]const u8 = undefined;
-        var n: usize = 0;
+        var buf: [8][]const u8 = undefined;
+        var ifaces: []const []const u8 = &.{};
         var parent: ?[]const u8 = null;
         {
             const cls = self.classes.getPtr(cn) orelse return null;
             if (cls.static_props.get(prop_name)) |val| return .{ .found = val, .parent = null };
-            n = @min(cls.interfaces.items.len, ifaces.len);
-            @memcpy(ifaces[0..n], cls.interfaces.items[0..n]);
+            ifaces = self.copyInterfaceNames(&buf, cls.interfaces.items) orelse return null;
             parent = cls.parent;
         }
-        for (ifaces[0..n]) |iface| {
+        defer self.releaseInterfaceNames(&buf, ifaces);
+        for (ifaces) |iface| {
             if (self.getStaticProp(iface, prop_name)) |val| return .{ .found = val, .parent = null };
         }
         return .{ .found = null, .parent = parent };
