@@ -3621,41 +3621,67 @@ fn delayedLinkKey(self: *Compiler, link: Ast.Node) ?u32 {
 // the first nearest it: [kn .. k1, base], and each fetch swaps its key up
 fn compileDelayedReadChain(self: *Compiler, top: Ast.Node) Error!bool {
     if (self.const_expr) return false;
-    var links: [32]Ast.Node = undefined;
+    if (!isReadLink(top)) return false;
+    // a link of a long chain already found to keep the plain order
+    if (self.plain_read_links.contains(top.data.lhs)) return false;
     var count: usize = 0;
     var delayed = false;
+    var last = top;
     var cur = top;
-    while (true) {
-        const link_ok = (cur.tag == .array_access and cur.data.rhs != 0) or cur.tag == .property_access;
-        if (!link_ok) break;
-        if (count == links.len) return false;
-        links[count] = cur;
+    while (isReadLink(cur)) : (cur = self.ast.nodes[cur.data.lhs]) {
         count += 1;
+        last = cur;
         if (delayedLinkKey(self, cur) != null) delayed = true;
-        cur = self.ast.nodes[cur.data.lhs];
     }
-    if (!delayed) return false;
-    const base_idx = links[count - 1].data.lhs;
+    const base_idx = last.data.lhs;
     const base = self.ast.nodes[base_idx];
     // a base on a method or nullsafe chain keeps the chain's own order
-    switch (base.tag) {
-        .method_call, .nullsafe_method_call, .nullsafe_property_access => return false,
-        else => {},
+    const keeps_order = switch (base.tag) {
+        .method_call, .nullsafe_method_call, .nullsafe_property_access => true,
+        else => false,
+    };
+    if (!delayed or keeps_order) {
+        // every inner link would scan the rest of the chain again and give
+        // the same answer: remember them, so a long chain stays linear
+        if (count > plain_chain_scan) {
+            var link = top;
+            while (isReadLink(link)) : (link = self.ast.nodes[link.data.lhs]) try self.plain_read_links.put(self.allocator, link.data.lhs, {});
+        }
+        return false;
+    }
+    var buf: [32]Ast.Node = undefined;
+    const links = if (count <= buf.len) buf[0..count] else try self.allocator.alloc(Ast.Node, count);
+    defer if (links.ptr != &buf) self.allocator.free(links);
+    cur = top;
+    for (links) |*link| {
+        link.* = cur;
+        cur = self.ast.nodes[cur.data.lhs];
     }
     const late_base = base.tag == .variable;
-    if (!late_base) try self.compileNode(base_idx);
-    var waiting: u8 = 0;
+    var waiting: usize = 0;
     var i = count;
+    while (i > 0) {
+        i -= 1;
+        if (delayedLinkKey(self, links[i]) != null) waiting += 1;
+    }
+    // the keys and the base wait on the operand stack together
+    if (waiting + 1 >= 1024) {
+        try self.emitOp(.reserve_stack);
+        try self.emitU32(@intCast(waiting + 1));
+    }
+    if (!late_base) try self.compileNode(base_idx);
+    i = count;
     while (i > 0) {
         i -= 1;
         const key = delayedLinkKey(self, links[i]) orelse continue;
         try compileOutsideChain(self, key);
-        const depth = if (late_base) waiting else waiting + 1;
-        if (depth > 0) {
-            try self.emitOp(.bury);
-            try self.emitByte(depth);
-        }
-        waiting += 1;
+    }
+    // the keys ran first to last, so the first sits deepest: turned over
+    // (with the base below them) they wait as [kn .. k1, base]
+    const turned = if (late_base) waiting else waiting + 1;
+    if (turned > 1) {
+        try self.emitOp(.reverse);
+        try self.emitU32(@intCast(turned));
     }
     if (late_base) try self.compileNode(base_idx);
     i = count;
@@ -3684,6 +3710,13 @@ fn compileDelayedReadChain(self: *Compiler, top: Ast.Node) Error!bool {
         try self.emitOp(.get_prop_dynamic);
     }
     return true;
+}
+
+// chains up to this long are scanned again for each inner link
+const plain_chain_scan = 32;
+
+fn isReadLink(node: Ast.Node) bool {
+    return (node.tag == .array_access and node.data.rhs != 0) or node.tag == .property_access;
 }
 
 fn compilePropertyFetch(self: *Compiler, node: Ast.Node, guard: ?ArgGuard) Error!void {

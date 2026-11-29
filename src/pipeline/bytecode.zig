@@ -741,6 +741,9 @@ pub const OpCode = enum(u16) {
     arg_call_result_far,
     arg_guard_prop_dynamic_far,
     arg_guard_dim_far,
+    // u32 n: turns the top n values over (the keys of a delayed read chain,
+    // compileDelayedReadChain)
+    reverse,
 
     // the far form of an opcode whose distance may go to Chunk.far
     pub fn farForm(self: OpCode) ?OpCode {
@@ -799,7 +802,7 @@ pub const OpCode = enum(u16) {
             .jump_if_class_declared, .bind_const_attributes => 6,
             .early_bind_end => 3,
             .make_var_var_ref => 4,
-            .constant_w, .reserve_stack => 6,
+            .constant_w, .reserve_stack, .reverse => 6,
             .late_bind => 7,
             // the class names follow
             .early_bind => 8,

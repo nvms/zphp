@@ -577,6 +577,20 @@ fn fastLoopImpl(self: *VM) RuntimeError!void {
                     ip += op_bytes;
                     continue :dispatch _next;
                 },
+                .reverse => {
+                    const n = std.mem.readInt(u32, code[ip..][0..4], .big);
+                    ip += 4;
+                    // VM.reverseTop's work on the loop's own stack view
+                    const from = sp - n;
+                    std.mem.reverse(Value, stack[from..sp]);
+                    std.mem.reverse(bool, fetch_marks[from..sp]);
+                    for (stack[from..sp], from..) |v, at| {
+                        if (v == .array and !fetch_marks[at]) VM.markStackValue(v.array, at);
+                    }
+                    const _next = readOp(code, ip);
+                    ip += op_bytes;
+                    continue :dispatch _next;
+                },
                 .bury => {
                     const n = code[ip];
                     ip += 1;

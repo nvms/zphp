@@ -6415,6 +6415,7 @@ pub const VM = struct {
                     self.stack[self.sp - 2] = tmp;
                     self.buryMarks(self.sp - 2);
                 },
+                .reverse => self.reverseTop(self.readU32()),
 
                 .get_var, .get_var_quiet => {
                     const idx = self.readU16();
@@ -39505,6 +39506,18 @@ pub const VM = struct {
     pub inline fn stackHoldsArray(self: *VM, arr: *PhpArray) bool {
         if (!arr.stack_held or arr.byref_pins != 0) return false;
         return self.stackHoldsArraySlow(arr);
+    }
+
+    // turn the top n operands over, their fetch marks with them: an array
+    // value now below where it was pushed is marked there
+    pub fn reverseTop(self: *VM, n: usize) void {
+        const from = self.sp - n;
+        const marks = self.ic.?.stack_fetch;
+        std.mem.reverse(Value, self.stack[from..self.sp]);
+        std.mem.reverse(bool, marks[from..self.sp]);
+        for (self.stack[from..self.sp], from..) |v, at| {
+            if (v == .array and !marks[at]) markStackValue(v.array, at);
+        }
     }
 
     // the top operand moved down to `dest` (bury, swap) and the ones from

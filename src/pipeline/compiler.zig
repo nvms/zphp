@@ -558,6 +558,9 @@ pub const Compiler = struct {
     // compiling a constant expression (an initializer or a global constant's
     // value): property reads follow zend_ast_evaluate's rules
     const_expr: bool = false,
+    // links of long read chains that keep the plain order (by the node their
+    // lhs names), so compileDelayedReadChain scans each chain once
+    plain_read_links: std.AutoHashMapUnmanaged(u32, void) = .empty,
     // the token constant expression errors are reported at (the declaration)
     const_expr_at: u32 = 0,
     // compiling a trait's constant and property defaults, which php leaves
@@ -2749,6 +2752,7 @@ pub const Compiler = struct {
     // shared by value with sub-compilers, so only the root releases them
     pub fn deinitScratch(self: *Compiler) void {
         const a = self.allocator;
+        self.plain_read_links.deinit(a);
         self.type_warned.deinit(a);
         self.break_jumps.deinit(a);
         self.continue_jumps.deinit(a);
