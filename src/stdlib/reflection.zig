@@ -1688,6 +1688,11 @@ const BoundArgs = struct {
     by_ref: std.ArrayListUnmanaged(bool) = .empty,
     // named arguments matching no parameter, for the variadic
     extras: ?*PhpArray = null,
+    // a user function's named arguments in the order given: the position
+    // each binds (the variadic's for one it collects) and whether it came
+    // as a reference, after the first `positional` arguments
+    named: std.ArrayListUnmanaged(struct { position: usize, is_ref: bool }) = .empty,
+    positional: usize = 0,
 
     // the call that follows hands extras to the callee's variadic (as
     // callables.invokeArgArray does); reset it after the call
@@ -1698,6 +1703,7 @@ const BoundArgs = struct {
     fn deinit(self: *BoundArgs, allocator: Allocator) void {
         self.list.deinit(allocator);
         self.by_ref.deinit(allocator);
+        self.named.deinit(allocator);
     }
 
     fn append(self: *BoundArgs, allocator: Allocator, v: Value, is_ref: bool) !void {
@@ -1708,7 +1714,17 @@ const BoundArgs = struct {
     // zend_call_function's warning for a by-reference parameter given a
     // value, before the call
     fn warnValues(self: *const BoundArgs, ctx: *NativeContext, func_key: []const u8) RuntimeError!void {
-        try ctx.warnValuesForReferencesMask(.{ .function = func_key }, self.list.items.len, self.by_ref.items);
+        const func = ctx.vm.functions.get(func_key) orelse
+            return ctx.warnValuesForReferencesMask(.{ .function = func_key }, self.list.items.len, self.by_ref.items);
+        if (self.named.items.len == 0)
+            return ctx.warnValuesForReferencesMask(.{ .function = func_key }, self.list.items.len, self.by_ref.items);
+        // the positional arguments, then the named ones as they were given
+        // (a default filled in between was not passed)
+        try ctx.warnValuesForReferencesMask(.{ .function = func_key }, self.positional, self.by_ref.items[0..self.positional]);
+        for (self.named.items) |arg| {
+            if (arg.is_ref or !VM.paramTakesRef(func, arg.position)) continue;
+            try ctx.vm.warnRefParamValue(try ctx.vm.callableDisplayName(func_key, func), func, arg.position);
+        }
     }
 };
 
@@ -1738,6 +1754,7 @@ fn bindArguments(ctx: *NativeContext, func_key: []const u8, display: []const u8,
     if (ctx.vm.functions.get(func_key)) |func| {
         const fixed: usize = if (func.is_variadic and func.arity > 0) func.arity - 1 else func.params.len;
         const given = bound.list.items.len;
+        bound.positional = given;
         for (arr.entries.items) |entry| {
             if (entry.key != .string) continue;
             const name = entry.key.string.bytes();
@@ -1749,8 +1766,10 @@ fn bindArguments(ctx: *NativeContext, func_key: []const u8, display: []const u8,
                 const ev = try callables.variadicExtraValue(ctx.vm, func_key, func, name, v) orelse return error.RuntimeError;
                 if (bound.extras == null) bound.extras = try ctx.vm.allocArray();
                 try bound.extras.?.set(ctx.allocator, entry.key, ev);
+                try bound.named.append(ctx.allocator, .{ .position = fixed, .is_ref = entry.ref != null });
                 continue;
             };
+            try bound.named.append(ctx.allocator, .{ .position = index, .is_ref = entry.ref != null });
             if (index < given or (index < bound.list.items.len and bound.list.items[index] != .undef))
                 return raiseError(ctx, "Error", "Named parameter ${s} overwrites previous argument", .{name});
             while (bound.list.items.len <= index) try bound.append(ctx.allocator, .undef, false);

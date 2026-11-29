@@ -603,15 +603,25 @@ pub fn invokeArgArrayFrom(vm: *VM, callee: Callee, arr: *PhpArray, from_native: 
     if (vm.functions.get(name)) |func| {
         const bound = try bindNamed(vm, name, func, arr) orelse return error.RuntimeError;
         defer bound.deinit(vm.allocator);
-        if (from_native) for (bound.origins[0..bound.count], 0..) |origin, i| {
-            if (i >= func.ref_params.len or !func.ref_params[i] or i >= func.params.len) continue;
-            if (origin) |ei| if (arr.entries.items[ei].ref != null) continue;
-            const shown = try vm.callableDisplayName(name, func);
-            const param = func.params[i];
-            const msg = try std.fmt.allocPrint(vm.allocator, "{s}(): Argument #{d} (${s}) must be passed by reference, value given", .{ shown, i + 1, if (param.len > 0 and param[0] == '$') param[1..] else param });
-            defer vm.allocator.free(msg);
-            try vm.emitWarning(msg);
-        };
+        // in the array's order; a name the variadic collects is at its
+        // position (zend_handle_named_arg)
+        if (from_native) {
+            const fixed = func.params.len - @intFromBool(func.is_variadic);
+            var position: usize = 0;
+            for (arr.entries.items) |entry| {
+                const i = switch (entry.key) {
+                    .int => blk: {
+                        defer position += 1;
+                        break :blk position;
+                    },
+                    .string => |key| for (func.params[0..fixed], 0..) |p, pi| {
+                        if (std.mem.eql(u8, if (p.len > 0 and p[0] == '$') p[1..] else p, key.bytes())) break pi;
+                    } else fixed,
+                };
+                if (entry.ref != null or !VM.paramTakesRef(func, i)) continue;
+                try vm.warnRefParamValue(try vm.callableDisplayName(name, func), func, i);
+            }
+        }
         // names a variadic collects, for the frame to add to it
         vm.pending_named_extras = bound.extras;
         defer vm.pending_named_extras = null;

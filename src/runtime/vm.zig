@@ -461,15 +461,11 @@ pub const NativeContext = struct {
         };
         const func = self.vm.functions.get(name) orelse return;
         if (func.ref_params.len == 0) return;
-        for (0..@min(count, func.ref_params.len)) |i| {
+        for (0..count) |i| {
             if (i < is_ref.len and is_ref[i]) continue;
-            if (!func.ref_params[i] or i >= func.params.len) continue;
+            if (!VM.paramTakesRef(func, i)) continue;
             const shown = invoke_shown orelse try self.vm.callableDisplayName(name, func);
-            const param = func.params[i];
-            const param_name = if (param.len > 0 and param[0] == '$') param[1..] else param;
-            const msg = try std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} (${s}) must be passed by reference, value given", .{ shown, i + 1, param_name });
-            defer self.allocator.free(msg);
-            try self.vm.emitWarning(msg);
+            try self.vm.warnRefParamValue(shown, func, i);
         }
     }
 
@@ -27633,6 +27629,21 @@ pub const VM = struct {
     }
 
     // zend_cannot_pass_by_reference's message for argument pos of a callee
+    // zend_call_function's warning for a value given to a user function's
+    // by-reference parameter: a variadic's positions go unnamed
+    // (get_function_arg_name)
+    pub fn warnRefParamValue(self: *VM, shown: []const u8, func: *const ObjFunction, i: usize) RuntimeError!void {
+        const named = func.params.len - @intFromBool(func.is_variadic);
+        const param = if (i < named) func.params[i] else "";
+        const param_name = if (param.len > 0 and param[0] == '$') param[1..] else param;
+        const msg = if (param_name.len > 0)
+            try std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} (${s}) must be passed by reference, value given", .{ shown, i + 1, param_name })
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} must be passed by reference, value given", .{ shown, i + 1 });
+        defer self.allocator.free(msg);
+        try self.emitWarning(msg);
+    }
+
     pub fn cannotPassByReference(self: *VM, callee: []const u8, pos: usize) ![]u8 {
         var param: []const u8 = "";
         var shown: []const u8 = callee;
@@ -28326,7 +28337,7 @@ pub const VM = struct {
 
     // whether argument position i binds by reference: a variadic's flag
     // covers every position from its own on
-    fn paramTakesRef(func: *const ObjFunction, i: usize) bool {
+    pub fn paramTakesRef(func: *const ObjFunction, i: usize) bool {
         if (func.is_variadic and func.ref_params.len > 0 and i >= func.ref_params.len - 1) return func.ref_params[func.ref_params.len - 1];
         return i < func.ref_params.len and func.ref_params[i];
     }
