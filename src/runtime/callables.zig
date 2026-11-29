@@ -634,9 +634,10 @@ pub fn invokeArgArrayFrom(vm: *VM, callee: Callee, arr: *PhpArray, from_native: 
         for (arr.entries.items, args) |entry, *arg| arg.* = if (entry.ref) |cell| cell.* else entry.value;
         return invoke(vm, callee, args);
     };
-    var resolved: [256]Value = undefined;
-    var sources: [256]vm_mod.RefSource = undefined;
-    const placed = try vm.placeNativeNamedArgs(arr, signature.params, &resolved, &sources, @import("natives.zig").acceptsNamedExtras(name));
+    var native_buf: VM.NativeArgBuf = .{};
+    const placed = try vm.placeNativeNamedArgs(arr, signature.params, &native_buf, @import("natives.zig").acceptsNamedExtras(name));
+    defer vm.freeNativeArgs(placed, &native_buf);
+    const resolved = placed.values;
     if (placed.problem) |problem| {
         // an internal function's closure called through __invoke has its
         // missing arguments checked on the trampoline, which is named
@@ -651,7 +652,7 @@ pub fn invokeArgArrayFrom(vm: *VM, callee: Callee, arr: *PhpArray, from_native: 
         for (0..placed.count) |i| {
             if (!byref.isByRef(name, i)) continue;
             if (std.ascii.eqlIgnoreCase(name, "array_multisort") or std.ascii.eqlIgnoreCase(name, "extract")) continue;
-            const text = try vm.cannotPassByReference(name, @intCast(@min(i, 255)));
+            const text = try vm.cannotPassByReference(name, i);
             defer vm.allocator.free(text);
             const suffix = " could not be passed by reference";
             const head = if (std.mem.endsWith(u8, text, suffix)) text[0 .. text.len - suffix.len] else text;

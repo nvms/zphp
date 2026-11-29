@@ -428,7 +428,7 @@ pub const NativeContext = struct {
                 if (!byref.isByRef(name, i)) continue;
                 // array_multisort and extract take values quietly
                 if (std.ascii.eqlIgnoreCase(name, "array_multisort") or std.ascii.eqlIgnoreCase(name, "extract")) continue;
-                const msg = try self.vm.cannotPassByReference(name, @intCast(@min(i, 255)));
+                const msg = try self.vm.cannotPassByReference(name, i);
                 defer self.allocator.free(msg);
                 // the same parameter naming as "could not be passed by reference"
                 const suffix = " could not be passed by reference";
@@ -15284,8 +15284,6 @@ pub const VM = struct {
                         }
                     }
 
-                    var resolved_buf: [256]Value = undefined;
-                    var resolved_sources: [256]RefSource = undefined;
                     var ac = arr.entries.items.len;
 
                     if (has_named) {
@@ -15328,6 +15326,7 @@ pub const VM = struct {
                                     };
                                     defer bound.deinit(self.allocator);
                                     ac = bound.count;
+                                    try self.argRoom(bound.count);
                                     for (bound.args(), bound.origins[0..ac]) |v, origin| {
                                         self.push(v);
                                         self.setArgSource(self.sp - 1, if (origin) |ei| self.namedArgSource(arr, ei) else .none);
@@ -15336,17 +15335,16 @@ pub const VM = struct {
                                     self.pending_named_extras = bound.extras;
                                 } else if (native_params.get(fn_name)) |signature| {
                                     const params = signature.params;
-                                    const placed = try self.placeNativeNamedArgs(arr, params, &resolved_buf, &resolved_sources, natives_mod.acceptsNamedExtras(fn_name));
+                                    var native_buf: NativeArgBuf = .{};
+                                    const placed = try self.placeNativeNamedArgs(arr, params, &native_buf, natives_mod.acceptsNamedExtras(fn_name));
+                                    defer self.freeNativeArgs(placed, &native_buf);
                                     if (placed.problem) |problem| {
                                         self.dropN(1);
-                                        if (try self.throwNamedArgProblem(fn_name, params, problem, resolved_buf[0..placed.count])) continue;
+                                        if (try self.throwNamedArgProblem(fn_name, params, problem, placed.values[0..placed.count])) continue;
                                         return error.RuntimeError;
                                     }
                                     ac = placed.count;
-                                    for (0..ac) |i| {
-                                        self.push(resolved_buf[i]);
-                                        self.setArgSource(self.sp - 1, resolved_sources[i]);
-                                    }
+                                    try self.pushPlacedArgs(placed);
                                 } else {
                                     try self.pushArgEntries(arr, arr.entries.items);
                                 }
@@ -17070,6 +17068,7 @@ pub const VM = struct {
                         return error.RuntimeError;
                     };
                     defer bound.deinit(self.allocator);
+                    try self.argRoom(bound.count);
                     for (bound.args(), bound.origins[0..bound.count]) |v, origin| {
                         self.push(v);
                         self.setArgSource(self.sp - 1, if (origin) |ei| self.namedArgSource(arr, ei) else .none);
@@ -17079,17 +17078,14 @@ pub const VM = struct {
                 }
                 if (native_params.get(name)) |signature| {
                     const params = signature.params;
-                    var resolved: [256]Value = undefined;
-                    var resolved_sources: [256]RefSource = undefined;
-                    const placed = try self.placeNativeNamedArgs(arr, params, &resolved, &resolved_sources, natives_mod.acceptsNamedExtras(name));
+                    var native_buf: NativeArgBuf = .{};
+                    const placed = try self.placeNativeNamedArgs(arr, params, &native_buf, natives_mod.acceptsNamedExtras(name));
+                    defer self.freeNativeArgs(placed, &native_buf);
                     if (placed.problem) |problem| {
-                        if (try self.throwNamedArgProblem(name, params, problem, resolved[0..placed.count])) return;
+                        if (try self.throwNamedArgProblem(name, params, problem, placed.values[0..placed.count])) return;
                         return error.RuntimeError;
                     }
-                    for (0..placed.count) |i| {
-                        self.push(resolved[i]);
-                        self.setArgSource(self.sp - 1, resolved_sources[i]);
-                    }
+                    try self.pushPlacedArgs(placed);
                     return self.callStaticMethod(class_name, method_name, @intCast(placed.count), called_class, null, null);
                 }
             }
@@ -19085,6 +19081,7 @@ pub const VM = struct {
                 return error.RuntimeError;
             };
             defer bound.deinit(self.allocator);
+            try self.argRoom(bound.count);
             for (bound.args(), bound.origins[0..bound.count]) |v, origin| {
                 self.push(v);
                 self.setArgSource(self.sp - 1, if (origin) |ei| self.namedArgSource(arr, ei) else .none);
@@ -19094,17 +19091,14 @@ pub const VM = struct {
         }
         if (native_params.get(ctn)) |signature| {
             const params = signature.params;
-            var resolved: [256]Value = undefined;
-            var resolved_sources: [256]RefSource = undefined;
-            const placed = try self.placeNativeNamedArgs(arr, params, &resolved, &resolved_sources, natives_mod.acceptsNamedExtras(ctn));
+            var native_buf: NativeArgBuf = .{};
+            const placed = try self.placeNativeNamedArgs(arr, params, &native_buf, natives_mod.acceptsNamedExtras(ctn));
+            defer self.freeNativeArgs(placed, &native_buf);
             if (placed.problem) |problem| {
-                if (try self.throwNamedArgProblem(ctn, params, problem, resolved[0..placed.count])) return .thrown;
+                if (try self.throwNamedArgProblem(ctn, params, problem, placed.values[0..placed.count])) return .thrown;
                 return error.RuntimeError;
             }
-            for (0..placed.count) |i| {
-                self.push(resolved[i]);
-                self.setArgSource(self.sp - 1, resolved_sources[i]);
-            }
+            try self.pushPlacedArgs(placed);
             return .{ .args = .{ .count = placed.count } };
         }
         try self.pushArgEntries(arr, entries);
@@ -27639,7 +27633,7 @@ pub const VM = struct {
     }
 
     // zend_cannot_pass_by_reference's message for argument pos of a callee
-    pub fn cannotPassByReference(self: *VM, callee: []const u8, pos: u8) ![]u8 {
+    pub fn cannotPassByReference(self: *VM, callee: []const u8, pos: usize) ![]u8 {
         var param: []const u8 = "";
         var shown: []const u8 = callee;
         // get_function_arg_name: a variadic parameter has no name here
@@ -27658,8 +27652,8 @@ pub const VM = struct {
                 };
             }
         }
-        if (param.len == 0) return std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} could not be passed by reference", .{ shown, @as(usize, pos) + 1 });
-        return std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} (${s}) could not be passed by reference", .{ shown, @as(usize, pos) + 1, param });
+        if (param.len == 0) return std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} could not be passed by reference", .{ shown, pos + 1 });
+        return std.fmt.allocPrint(self.allocator, "{s}(): Argument #{d} (${s}) could not be passed by reference", .{ shown, pos + 1, param });
     }
 
     // whether the call that just returned to the instruction at ip was to
@@ -28297,10 +28291,24 @@ pub const VM = struct {
 
     // an unpacked argument list can hold more values than a frame's headroom
     fn pushArgEntries(self: *VM, arr: *PhpArray, entries: []const PhpArray.Entry) RuntimeError!void {
-        try self.ensureStackSlots(entries.len);
-        // and func_get_args keeps them (saveFrameArgs does not grow its room)
-        _ = self.fgaRoomFor(entries.len);
+        try self.argRoom(entries.len);
         for (entries) |entry| self.pushArgEntry(arr, entry);
+    }
+
+    // room to push count arguments, and for func_get_args to keep them
+    // (saveFrameArgs does not grow its room)
+    fn argRoom(self: *VM, count: usize) RuntimeError!void {
+        try self.ensureStackSlots(count);
+        _ = self.fgaRoomFor(count);
+    }
+
+    // arguments placed for a built-in (placeNativeNamedArgs)
+    fn pushPlacedArgs(self: *VM, placed: NativeNamedArgs) RuntimeError!void {
+        try self.argRoom(placed.count);
+        for (placed.values[0..placed.count], placed.sources[0..placed.count]) |v, source| {
+            self.push(v);
+            self.setArgSource(self.sp - 1, source);
+        }
     }
 
     // Binding runs below call setup, not in the dispatch loop. Queue an
@@ -33921,6 +33929,7 @@ pub const VM = struct {
                 return error.RuntimeError;
             };
             defer bound.deinit(self.allocator);
+            try self.argRoom(bound.count);
             for (bound.args(), bound.origins[0..bound.count]) |v, origin| {
                 self.push(v);
                 self.setArgSource(self.sp - 1, if (origin) |ei| self.namedArgSource(arr, ei) else .none);
@@ -33932,18 +33941,15 @@ pub const VM = struct {
             };
         } else if (native_params.get(name)) |signature| {
             const params = signature.params;
-            var resolved: [256]Value = undefined;
-            var resolved_sources: [256]RefSource = undefined;
-            const placed = try self.placeNativeNamedArgs(arr, params, &resolved, &resolved_sources, natives_mod.acceptsNamedExtras(name));
+            var native_buf: NativeArgBuf = .{};
+            const placed = try self.placeNativeNamedArgs(arr, params, &native_buf, natives_mod.acceptsNamedExtras(name));
+            defer self.freeNativeArgs(placed, &native_buf);
             if (placed.problem) |problem| {
-                if (try self.throwNamedArgProblem(name, params, problem, resolved[0..placed.count])) return;
+                if (try self.throwNamedArgProblem(name, params, problem, placed.values[0..placed.count])) return;
                 return error.RuntimeError;
             }
             const pos = placed.count;
-            for (0..pos) |i| {
-                self.push(resolved[i]);
-                self.setArgSource(self.sp - 1, resolved_sources[i]);
-            }
+            try self.pushPlacedArgs(placed);
             self.callNamedFunction(name, @intCast(pos)) catch {
                 if (self.pending_exception != null and self.dispatchPendingException(base_frame)) return;
                 return error.RuntimeError;
@@ -34169,7 +34175,17 @@ pub const VM = struct {
         not_passed: usize,
         default_unknown: usize,
     };
-    pub const NativeNamedArgs = struct { count: usize = 0, problem: ?NamedArgProblem = null };
+    // values and sources: the arguments in parameter order (count of them
+    // used), in the caller's NativeArgBuf or the heap for a call passing more
+    pub const NativeNamedArgs = struct { count: usize = 0, problem: ?NamedArgProblem = null, values: []Value = &.{}, sources: []RefSource = &.{} };
+
+    pub const NativeArgBuf = struct { values: [256]Value = undefined, sources: [256]RefSource = undefined, assigned: [256]bool = undefined };
+
+    pub fn freeNativeArgs(self: *VM, placed: NativeNamedArgs, buf: *NativeArgBuf) void {
+        if (placed.values.len == 0 or placed.values.ptr == &buf.values) return;
+        self.allocator.free(placed.values);
+        self.allocator.free(placed.sources);
+    }
 
     // natives declare no parameter list; native_params supplies it, so a named
     // argument lands in its position and a skipped optional parameter gets
@@ -34212,18 +34228,22 @@ pub const VM = struct {
     }
 
     // accept_extras: names no parameter has go to native_named_args, for a
-    // native that passes them on (call_user_func)
-    pub fn placeNativeNamedArgs(self: *VM, arr: *PhpArray, params: []const native_params.Param, resolved: *[256]Value, sources: *[256]RefSource, accept_extras: bool) RuntimeError!NativeNamedArgs {
-        return self.placeNativeNamedArgsAfter(&.{}, arr, params, resolved, sources, accept_extras);
+    // native that passes them on (call_user_func). free the result with
+    // freeNativeArgs
+    pub fn placeNativeNamedArgs(self: *VM, arr: *PhpArray, params: []const native_params.Param, buf: *NativeArgBuf, accept_extras: bool) RuntimeError!NativeNamedArgs {
+        return self.placeNativeNamedArgsAfter(&.{}, arr, params, buf, accept_extras);
     }
 
     // as placeNativeNamedArgs, the arguments in arr following the positional
     // ones in prefix (ReflectionFunction::invoke's own variadic)
-    pub fn placeNativeNamedArgsAfter(self: *VM, prefix: []const Value, arr: *PhpArray, params: []const native_params.Param, resolved: *[256]Value, sources: *[256]RefSource, accept_extras: bool) RuntimeError!NativeNamedArgs {
-        @memset(resolved, .null);
-        @memset(sources, .none);
-        var assigned: [256]bool = @splat(false);
-        if (prefix.len > resolved.len) return error.RuntimeError;
+    pub fn placeNativeNamedArgsAfter(self: *VM, prefix: []const Value, arr: *PhpArray, params: []const native_params.Param, buf: *NativeArgBuf, accept_extras: bool) RuntimeError!NativeNamedArgs {
+        const slots = try self.argSlots(&buf.values, &buf.sources, &buf.assigned, @max(prefix.len + arr.entries.items.len, params.len));
+        defer if (slots.assigned.ptr != &buf.assigned) self.allocator.free(slots.assigned);
+        var placed: NativeNamedArgs = .{ .values = slots.values, .sources = slots.sources };
+        errdefer self.freeNativeArgs(placed, buf);
+        const resolved = slots.values;
+        const sources = slots.sources;
+        const assigned = slots.assigned;
         @memcpy(resolved[0..prefix.len], prefix);
         @memset(assigned[0..prefix.len], true);
         var positional: usize = prefix.len;
@@ -34240,7 +34260,10 @@ pub const VM = struct {
                 .string => |k| blk: {
                     const name = k.bytes();
                     for (params, 0..) |p, pi| if (!p.variadic and std.mem.eql(u8, p.name, name)) {
-                        if (assigned[pi]) return .{ .problem = .{ .overwrites = name } };
+                        if (assigned[pi]) {
+                            placed.problem = .{ .overwrites = name };
+                            return placed;
+                        }
                         break :blk pi;
                     };
                     for (params) |p| if (p.variadic) {
@@ -34249,10 +34272,10 @@ pub const VM = struct {
                         try self.native_named_args.?.set(self.allocator, entry.key, entry.value);
                         continue :entries;
                     };
-                    return .{ .problem = .{ .unknown = name } };
+                    placed.problem = .{ .unknown = name };
+                    return placed;
                 },
             };
-            if (index >= resolved.len) return error.RuntimeError;
             resolved[index] = entry.value;
             sources[index] = self.argArraySource(arr, entry.key);
             assigned[index] = true;
@@ -34261,13 +34284,18 @@ pub const VM = struct {
         for (0..@min(count, params.len)) |i| {
             if (assigned[i]) continue;
             switch (params[i].default) {
-                .required => return .{ .problem = .{ .not_passed = i } },
-                .unknown => return .{ .problem = .{ .default_unknown = i } },
-                else => |d| resolved[i] = try self.nativeDefault(d),
+                .required => placed.problem = .{ .not_passed = i },
+                .unknown => placed.problem = .{ .default_unknown = i },
+                else => |d| {
+                    resolved[i] = try self.nativeDefault(d);
+                    continue;
+                },
             }
+            return placed;
         }
-        if (rejected) return .{ .count = count, .problem = .variadic_named };
-        return .{ .count = count };
+        placed.count = count;
+        if (rejected) placed.problem = .variadic_named;
+        return placed;
     }
 
     pub fn nativeDefault(self: *VM, d: native_params.Default) RuntimeError!Value {

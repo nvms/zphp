@@ -706,7 +706,7 @@ pub fn create(vm: *VM, req: Request) RuntimeError!Value {
     // a value named for a by-reference variadic
     if (t.variadic) |v| if (v.by_ref) for (extra.items) |e| {
         if (e.source != .none) continue;
-        const msg = try vm.cannotPassByReference(t.registered, @intCast(@min(slots.items.len, 0xFD)));
+        const msg = try vm.cannotPassByReference(t.registered, slots.items.len);
         defer vm.allocator.free(msg);
         try vm.setPendingException("Error", msg);
         return error.RuntimeError;
@@ -875,7 +875,7 @@ pub fn create(vm: *VM, req: Request) RuntimeError!Value {
         if (mustBeByRef(&t, off)) {
             cell = try vm.argSourceCell(slot.bound.source);
             if (cell) |c| value = c.* else {
-                const msg = try vm.cannotPassByReference(t.registered, @intCast(@min(off, 0xFD)));
+                const msg = try vm.cannotPassByReference(t.registered, off);
                 defer vm.allocator.free(msg);
                 try vm.setPendingException("Error", msg);
                 return error.RuntimeError;

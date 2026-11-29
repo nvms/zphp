@@ -1768,16 +1768,16 @@ fn bindArguments(ctx: *NativeContext, func_key: []const u8, display: []const u8,
         return bound;
     }
     if (native_params.get(func_key)) |sig| {
-        var resolved: [256]Value = undefined;
-        var sources: [256]vm_mod.RefSource = undefined;
-        const placed = try ctx.vm.placeNativeNamedArgsAfter(positional, arr, sig.params, &resolved, &sources, @import("../runtime/natives.zig").acceptsNamedExtras(func_key));
+        var native_buf: VM.NativeArgBuf = .{};
+        const placed = try ctx.vm.placeNativeNamedArgsAfter(positional, arr, sig.params, &native_buf, @import("../runtime/natives.zig").acceptsNamedExtras(func_key));
+        defer ctx.vm.freeNativeArgs(placed, &native_buf);
         if (placed.problem) |problem| {
-            _ = try ctx.vm.throwNamedArgProblem(display, sig.params, problem, resolved[0..placed.count]);
+            _ = try ctx.vm.throwNamedArgProblem(display, sig.params, problem, placed.values[0..placed.count]);
             return error.RuntimeError;
         }
         bound.list.clearRetainingCapacity();
         bound.by_ref.clearRetainingCapacity();
-        for (resolved[0..placed.count], sources[0..placed.count]) |v, source| try bound.append(ctx.allocator, v, source != .none);
+        for (placed.values[0..placed.count], placed.sources[0..placed.count]) |v, source| try bound.append(ctx.allocator, v, source != .none);
         return bound;
     }
     for (arr.entries.items) |entry| if (entry.key == .string)
