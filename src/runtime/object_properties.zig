@@ -413,15 +413,13 @@ pub fn unmangle(key: []const u8, value: Value) Property {
 // every slot of the name is some class's private, so a property stored by
 // name beside them is a separate one
 pub fn shadowsPrivate(layout: *const PhpObject.SlotLayout, name: []const u8) bool {
-    for (layout.names, 0..) |slot_name, i| {
-        if (std.mem.eql(u8, slot_name, name) and !layout.is_private[i]) return false;
-    }
+    var slots = layout.named(name);
+    while (slots.next()) |i| if (!layout.is_private[i]) return false;
     return true;
 }
 
 pub fn inSlots(layout: *const PhpObject.SlotLayout, name: []const u8) bool {
-    for (layout.names) |slot_name| if (std.mem.eql(u8, slot_name, name)) return true;
-    return false;
+    return layout.firstNamed(name) != null;
 }
 
 // a property zphp keeps a built-in class's state in: named "__x", on an

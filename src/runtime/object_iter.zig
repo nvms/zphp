@@ -191,8 +191,8 @@ fn slotValue(vm: *VM, obj: *PhpObject, index: usize, name: []const u8, declaring
 
 fn slotIndex(obj: *PhpObject, name: []const u8, declaring: []const u8) ?usize {
     const layout = obj.slot_layout orelse return null;
-    for (layout.names, 0..) |slot_name, i| {
-        if (!std.mem.eql(u8, slot_name, name)) continue;
+    var slots = layout.named(name);
+    while (slots.next()) |i| {
         if (layout.is_private[i] and !std.mem.eql(u8, layout.declaring_classes[i], declaring)) continue;
         return i;
     }

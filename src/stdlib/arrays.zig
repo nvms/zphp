@@ -1477,10 +1477,7 @@ fn objectIap(ctx: *NativeContext, comptime func: []const u8, obj: *PhpObject) Ru
         const name = entry.key_ptr.*;
         if (object_properties.isInternalState(ctx.vm, obj, name)) continue;
         if (obj.slot_layout) |layout| {
-            const in_slots = for (layout.names) |n| {
-                if (std.mem.eql(u8, n, name)) break true;
-            } else false;
-            if (in_slots) continue;
+            if (layout.firstNamed(name) != null) continue;
         }
         try table.entries.append(a, .{ .key = try a.dupe(u8, name), .value = entry.value_ptr.* });
     }

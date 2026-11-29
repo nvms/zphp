@@ -669,6 +669,10 @@ pub const ClassDef = struct {
     methods: class_names.MethodMap(MethodInfo) = .{},
     method_order: std.ArrayListUnmanaged([]const u8) = .empty,
     properties: std.ArrayListUnmanaged(PropertyDef) = .empty,
+    // `properties` by name for a class with many (indexProperties), valid
+    // while the list keeps the length it was built at; findProperty scans
+    // otherwise. allocated outside memory_get_usage
+    property_index: ?*PropertyIndex = null,
     static_props: std.StringArrayHashMapUnmanaged(Value) = .{},
     // the declared defaults of the static properties, which writes to
     // static_props leave alone (ReflectionProperty::getDefaultValue)
@@ -878,6 +882,74 @@ pub const ClassDef = struct {
         allocator.free(attrs);
     }
 
+    pub const PropertyIndex = struct {
+        positions: std.StringHashMapUnmanaged(u32) = .empty,
+        len: usize = 0,
+    };
+
+    // a linear scan is quicker below this many properties
+    const indexed_properties = 8;
+
+    // index of the declared property named `name` (the first, as a scan
+    // finds it)
+    pub fn findProperty(self: *const ClassDef, name: []const u8) ?usize {
+        if (self.propertiesIndexed()) return self.property_index.?.positions.get(name) orelse null;
+        for (self.properties.items, 0..) |prop, i| if (std.mem.eql(u8, prop.name, name)) return i;
+        return null;
+    }
+
+    // whether findProperty answers from the index, which also means no
+    // name is declared twice
+    pub fn propertiesIndexed(self: *const ClassDef) bool {
+        const index = self.property_index orelse return false;
+        return index.len == self.properties.items.len;
+    }
+
+    // whether a private property named `name` is declared here
+    pub fn declaresPrivateProperty(self: *const ClassDef, name: []const u8) ?*const PropertyDef {
+        if (self.propertiesIndexed()) {
+            const at = self.property_index.?.positions.get(name) orelse return null;
+            const prop = &self.properties.items[at];
+            return if (prop.visibility == .private) prop else null;
+        }
+        for (self.properties.items) |*prop| if (prop.visibility == .private and std.mem.eql(u8, prop.name, name)) return prop;
+        return null;
+    }
+
+    // build property_index for a class with many properties. a list that
+    // names one property twice gets none, so findProperty's scan decides
+    pub fn indexProperties(self: *ClassDef, allocator: Allocator) Allocator.Error!void {
+        const untracked = memory.root(allocator);
+        self.dropPropertyIndex(allocator);
+        const items = self.properties.items;
+        if (items.len <= indexed_properties) return;
+        const index = try untracked.create(PropertyIndex);
+        index.* = .{ .len = items.len };
+        errdefer {
+            index.positions.deinit(untracked);
+            untracked.destroy(index);
+        }
+        try index.positions.ensureTotalCapacity(untracked, @intCast(items.len));
+        for (items, 0..) |prop, i| {
+            const slot = index.positions.getOrPutAssumeCapacity(prop.name);
+            if (slot.found_existing) {
+                index.positions.deinit(untracked);
+                untracked.destroy(index);
+                return;
+            }
+            slot.value_ptr.* = @intCast(i);
+        }
+        self.property_index = index;
+    }
+
+    fn dropPropertyIndex(self: *ClassDef, allocator: Allocator) void {
+        const index = self.property_index orelse return;
+        const untracked = memory.root(allocator);
+        index.positions.deinit(untracked);
+        untracked.destroy(index);
+        self.property_index = null;
+    }
+
     pub fn clearBackedEnumTable(self: *ClassDef, allocator: Allocator) void {
         const untracked = memory.root(allocator);
         var keys = self.backed_string_cases.keyIterator();
@@ -905,6 +977,7 @@ pub const ClassDef = struct {
         self.const_final.deinit(allocator);
         self.trait_const_inits.deinit(allocator);
         self.properties.deinit(allocator);
+        self.dropPropertyIndex(allocator);
         self.static_props.deinit(allocator);
         self.static_prop_defaults.deinit(allocator);
         self.static_prop_types.deinit(allocator);
@@ -946,6 +1019,7 @@ pub const ClassDef = struct {
         self.static_prop_final.deinit(allocator);
         self.static_prop_positions.deinit(allocator);
         if (self.slot_layout) |layout| {
+            layout.freeIndex(allocator);
             allocator.free(layout.names);
             allocator.free(layout.defaults);
             allocator.free(layout.declaring_classes);
@@ -16644,21 +16718,19 @@ pub const VM = struct {
                     const prop_name = self.currentChunk().constants.items[prop_idx].string.bytes();
                     var val = try self.copyValue(self.peek());
                     if (self.classes.getPtr(class_name)) |cls| {
-                        for (cls.properties.items) |*p| {
-                            if (std.mem.eql(u8, p.name, prop_name)) {
-                                val = self.widenIntDefault(val, p.type_str, class_name, prop_name) catch |err| {
-                                    self.releaseValue(val);
-                                    return err;
-                                };
-                                // a run of the defaults again (an instantiation
-                                // during the first one) replaces what it set
-                                const old = p.default;
-                                p.default = val;
-                                p.has_default = true;
-                                self.releaseValue(old);
-                                try self.settleTraitPropertyChecks(class_name, prop_name, val);
-                                break;
-                            }
+                        if (cls.findProperty(prop_name)) |at| {
+                            const p = &cls.properties.items[at];
+                            val = self.widenIntDefault(val, p.type_str, class_name, prop_name) catch |err| {
+                                self.releaseValue(val);
+                                return err;
+                            };
+                            // a run of the defaults again (an instantiation
+                            // during the first one) replaces what it set
+                            const old = p.default;
+                            p.default = val;
+                            p.has_default = true;
+                            self.releaseValue(old);
+                            try self.settleTraitPropertyChecks(class_name, prop_name, val);
                         }
                         // the slot layout snapshots prop defaults at class_decl
                         // time (still null placeholders here) - keep it in sync.
@@ -16667,8 +16739,9 @@ pub const VM = struct {
                         // classes - match on (name AND declaring_class) so the
                         // correct one is patched
                         if (cls.slot_layout) |layout| {
-                            for (layout.names, 0..) |n, i| {
-                                if (std.mem.eql(u8, n, prop_name) and std.mem.eql(u8, layout.declaring_classes[i], class_name)) {
+                            var slots = layout.named(prop_name);
+                            while (slots.next()) |i| {
+                                if (std.mem.eql(u8, layout.declaring_classes[i], class_name)) {
                                     layout.defaults[i] = val;
                                     break;
                                 }
@@ -23265,6 +23338,7 @@ pub const VM = struct {
                 if (inherited.info.visibility == .private or inherited.info.changed) me.value_ptr.changed = true;
             }
         };
+        try def.indexProperties(self.allocator);
         try self.classes.put(self.allocator, class_name, def);
         registered = true;
         if (classHasTraitDefaults(&def)) if (self.classes.getPtr(class_name)) |cls| {
@@ -28895,11 +28969,9 @@ pub const VM = struct {
         var current = if (self.classes.getPtr(defining)) |d| d.parent else null;
         while (current) |cn| {
             const cls = self.classes.getPtr(cn) orelse break;
-            for (cls.properties.items) |p| {
-                if (!std.mem.eql(u8, p.name, name)) continue;
-                if (p.visibility == .private) return root;
+            if (cls.findProperty(name)) |at| {
+                if (cls.properties.items[at].visibility == .private) return root;
                 root = cls.name;
-                break;
             }
             current = cls.parent;
         }
@@ -29146,7 +29218,7 @@ pub const VM = struct {
         var current: ?[]const u8 = class_name;
         while (current) |cn| {
             const cls = self.classes.getPtr(cn) orelse return false;
-            for (cls.properties.items) |prop| if (std.mem.eql(u8, prop.name, name)) return true;
+            if (cls.findProperty(name) != null) return true;
             current = cls.parent;
         }
         return false;
@@ -29172,7 +29244,7 @@ pub const VM = struct {
         const cls = while (current) |cn| {
             const c = self.classes.getPtr(cn) orelse return .none;
             if (c.static_props.count() > 0 and c.static_props.contains(name)) break c;
-            for (c.properties.items) |prop| if (std.mem.eql(u8, prop.name, name)) return .none;
+            if (c.findProperty(name) != null) return .none;
             current = c.parent;
         } else return .none;
         const declaring = cls.name;
@@ -29523,13 +29595,9 @@ pub const VM = struct {
             // an AsCommand attribute's public ?string $help resolved to
             // Command's private string $help and falsely threw "uninitialized"
             if (self.isInstanceOf(class_name, sc)) {
-                if (self.classes.get(sc)) |scls| {
-                    for (scls.properties.items) |prop| {
-                        if (std.mem.eql(u8, prop.name, prop_name) and prop.visibility == .private) {
-                            return .{ .visibility = prop.visibility, .defining_class = sc, .is_readonly = prop.is_readonly, .set_visibility = if (prop.is_readonly and !prop.has_set_visibility and prop.visibility == .public) .protected else prop.set_visibility, .type_str = prop.type_str };
-                        }
-                    }
-                }
+                if (self.classes.getPtr(sc)) |scls| if (scls.declaresPrivateProperty(prop_name)) |prop| {
+                    return .{ .visibility = prop.visibility, .defining_class = sc, .is_readonly = prop.is_readonly, .set_visibility = if (prop.is_readonly and !prop.has_set_visibility and prop.visibility == .public) .protected else prop.set_visibility, .type_str = prop.type_str };
+                };
             }
         }
         const declared = self.propertyDeclaration(class_name, prop_name);
@@ -29548,9 +29616,10 @@ pub const VM = struct {
     pub fn propertyDeclaration(self: *VM, class_name: []const u8, prop_name: []const u8) VisResult {
         var current: ?[]const u8 = class_name;
         while (current) |cn| {
-            if (self.classes.get(cn)) |cls| {
-                for (cls.properties.items) |prop| {
-                    if (std.mem.eql(u8, prop.name, prop_name)) return .{ .visibility = prop.visibility, .defining_class = cn, .is_readonly = prop.is_readonly, .set_visibility = if (prop.is_readonly and !prop.has_set_visibility and prop.visibility == .public) .protected else prop.set_visibility, .type_str = prop.type_str };
+            if (self.classes.getPtr(cn)) |cls| {
+                if (cls.findProperty(prop_name)) |at| {
+                    const prop = cls.properties.items[at];
+                    return .{ .visibility = prop.visibility, .defining_class = cn, .is_readonly = prop.is_readonly, .set_visibility = if (prop.is_readonly and !prop.has_set_visibility and prop.visibility == .public) .protected else prop.set_visibility, .type_str = prop.type_str };
                 }
                 current = cls.parent;
             } else break;
@@ -29561,10 +29630,8 @@ pub const VM = struct {
     fn chainDeclaresPrivateProp(self: *VM, class_name: []const u8, prop_name: []const u8) bool {
         var current: ?[]const u8 = if (class_name.len > 0 and class_name[0] == '\\') class_name[1..] else class_name;
         while (current) |cn| {
-            const cls = self.classes.get(cn) orelse return false;
-            for (cls.properties.items) |prop| {
-                if (prop.visibility == .private and std.mem.eql(u8, prop.name, prop_name)) return true;
-            }
+            const cls = self.classes.getPtr(cn) orelse return false;
+            if (cls.declaresPrivateProperty(prop_name) != null) return true;
             current = cls.parent;
         }
         return false;
@@ -30238,10 +30305,10 @@ pub const VM = struct {
         const scope = self.currentDefiningClass() orelse return obj.class_name;
         if (std.mem.eql(u8, scope, obj.class_name)) return obj.class_name;
         const def = self.classes.getPtr(scope) orelse return obj.class_name;
-        for (def.properties.items) |p| if (std.mem.eql(u8, p.name, prop_name)) {
-            if (p.visibility != .private or !self.isInstanceOf(obj.class_name, scope)) break;
-            return self.classes.getKey(scope) orelse obj.class_name;
-        };
+        if (def.findProperty(prop_name)) |at| {
+            if (def.properties.items[at].visibility == .private and self.isInstanceOf(obj.class_name, scope))
+                return self.classes.getKey(scope) orelse obj.class_name;
+        }
         return obj.class_name;
     }
 
@@ -30320,7 +30387,7 @@ pub const VM = struct {
         var current: ?[]const u8 = class_name;
         while (current) |cn| {
             const cls = self.classes.getPtr(cn) orelse return null;
-            for (cls.properties.items) |*p| if (std.mem.eql(u8, p.name, prop_name)) return p;
+            if (cls.findProperty(prop_name)) |at| return &cls.properties.items[at];
             current = cls.parent;
         }
         return null;
@@ -30365,12 +30432,13 @@ pub const VM = struct {
         var current: ?[]const u8 = class_name;
         while (current) |cn| {
             const cls = self.classes.getPtr(cn) orelse break;
-            for (cls.properties.items) |*p| if (std.mem.eql(u8, p.name, prop_name)) {
-                if (found and p.visibility == .private) break;
-                if (!p.is_virtual) return false;
-                found = true;
-                break;
-            };
+            if (cls.findProperty(prop_name)) |at| {
+                const p = &cls.properties.items[at];
+                if (!(found and p.visibility == .private)) {
+                    if (!p.is_virtual) return false;
+                    found = true;
+                }
+            }
             current = cls.parent;
         }
         return found;
@@ -30704,27 +30772,32 @@ pub const VM = struct {
             walk_name = pcls.parent;
         }
 
+        // the first public or protected slot of each name
+        var shared: std.StringHashMapUnmanaged(usize) = .empty;
+        defer shared.deinit(self.allocator);
+        for (all_names.items, 0..) |n, i| {
+            if (all_priv.items[i]) continue;
+            const slot = try shared.getOrPut(self.allocator, n);
+            if (!slot.found_existing) slot.value_ptr.* = i;
+        }
         for (def.properties.items) |prop| {
             const is_priv = prop.visibility == .private;
             var found = false;
             if (!is_priv) {
                 // public/protected: merge with same-name parent slot (override the default)
-                for (all_names.items, 0..) |n, i| {
-                    if (all_priv.items[i]) continue;
-                    if (std.mem.eql(u8, n, prop.name)) {
-                        all_defaults.items[i] = slotDefault(def, prop);
-                        // a public/protected child overrides any visibility:
-                        // record the child as the new declaring class
-                        all_decl.items[i] = def.name;
-                        found = true;
-                        break;
-                    }
+                if (shared.get(prop.name)) |i| {
+                    all_defaults.items[i] = slotDefault(def, prop);
+                    // a public/protected child overrides any visibility:
+                    // record the child as the new declaring class
+                    all_decl.items[i] = def.name;
+                    found = true;
                 }
             }
             // a virtual property has no storage, unless a parent declares it
             // with storage (php keeps the parent's slot)
             if (!found and prop.is_virtual) continue;
             if (!found) {
+                if (!is_priv) try shared.put(self.allocator, prop.name, all_names.items.len);
                 try all_names.append(self.allocator, prop.name);
                 try all_defaults.append(self.allocator, slotDefault(def, prop));
                 try all_decl.append(self.allocator, def.name);
@@ -30744,6 +30817,7 @@ pub const VM = struct {
         @memcpy(decl, all_decl.items);
         @memcpy(priv, all_priv.items);
         layout.* = .{ .names = names, .defaults = defaults, .declaring_classes = decl, .is_private = priv, .throwable = self.definesThrowable(def), .defaults_ready = self.ancestorDefaultsReady(def) };
+        try layout.indexNames(self.allocator);
         return layout;
     }
 
@@ -30892,8 +30966,9 @@ pub const VM = struct {
             p.has_default = true;
             try self.settleTraitPropertyChecks(class_name, prop_name, val);
             if (after.slot_layout) |layout| {
-                for (layout.names, 0..) |n, li| {
-                    if (std.mem.eql(u8, n, prop_name) and std.mem.eql(u8, layout.declaring_classes[li], class_name)) {
+                var slots = layout.named(prop_name);
+                while (slots.next()) |li| {
+                    if (std.mem.eql(u8, layout.declaring_classes[li], class_name)) {
                         layout.defaults[li] = val;
                         break;
                     }

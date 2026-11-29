@@ -681,9 +681,7 @@ fn rawTableAt(vm: *VM, o: *PhpObject, pos: usize) ?TableProp {
     const name = o.properties.keys()[index];
     if (object_properties.isInternalState(vm, o, name)) return null;
     // an entry beside a non-private slot of the name is not a property of its own
-    if (o.slot_layout) |layout| for (layout.names, 0..) |slot_name, i| {
-        if (!layout.is_private[i] and std.mem.eql(u8, slot_name, name)) return null;
-    };
+    if (o.slot_layout) |layout| if (!object_properties.shadowsPrivate(layout, name)) return null;
     return .{ .name = name, .value = o.properties.values()[index], .slot = false, .visibility = .public, .declaring = "", .hole = false };
 }
 

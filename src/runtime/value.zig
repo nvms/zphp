@@ -1574,6 +1574,87 @@ pub const PhpObject = struct {
         // false until this class's and its ancestors' deferred defaults ran
         // (see VM.resolveClassDefaults)
         defaults_ready: bool = true,
+        // the slots by name for a layout with many (indexNames); null means
+        // named() scans
+        index: ?*NameIndex = null,
+
+        // a name's first slot, and for each slot the next one of the same
+        // name (names repeat for privates of different classes)
+        pub const NameIndex = struct {
+            first: std.StringHashMapUnmanaged(u32) = .empty,
+            next: []u32 = &.{},
+        };
+
+        const no_slot = std.math.maxInt(u32);
+        const indexed_slots = 8;
+
+        // the slots named `name`, in slot order
+        pub const Named = struct {
+            layout: *const SlotLayout,
+            name: []const u8,
+            at: u32,
+
+            pub fn next(self: *Named) ?usize {
+                const names = self.layout.names;
+                if (self.layout.index) |index| {
+                    if (self.at == no_slot) return null;
+                    const found = self.at;
+                    self.at = index.next[found];
+                    return found;
+                }
+                while (self.at < names.len) {
+                    const i = self.at;
+                    self.at += 1;
+                    if (names[i].ptr == self.name.ptr or std.mem.eql(u8, names[i], self.name)) return i;
+                }
+                return null;
+            }
+        };
+
+        pub fn named(self: *const SlotLayout, name: []const u8) Named {
+            const start: u32 = if (self.index) |index| index.first.get(name) orelse no_slot else 0;
+            return .{ .layout = self, .name = name, .at = start };
+        }
+
+        pub fn firstNamed(self: *const SlotLayout, name: []const u8) ?usize {
+            var it = self.named(name);
+            return it.next();
+        }
+
+        // build the index for a layout with many slots (allocated outside
+        // memory_get_usage)
+        pub fn indexNames(self: *SlotLayout, allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
+            if (self.names.len <= indexed_slots or self.index != null) return;
+            const untracked = memory.root(allocator);
+            const index = try untracked.create(NameIndex);
+            index.* = .{};
+            errdefer {
+                index.first.deinit(untracked);
+                untracked.destroy(index);
+            }
+            index.next = try untracked.alloc(u32, self.names.len);
+            errdefer untracked.free(index.next);
+            try index.first.ensureTotalCapacity(untracked, @intCast(self.names.len));
+            @memset(index.next, no_slot);
+            // walking backwards, each slot links to the later one of its name
+            var i = self.names.len;
+            while (i > 0) {
+                i -= 1;
+                const slot = index.first.getOrPutAssumeCapacity(self.names[i]);
+                if (slot.found_existing) index.next[i] = slot.value_ptr.*;
+                slot.value_ptr.* = @intCast(i);
+            }
+            self.index = index;
+        }
+
+        pub fn freeIndex(self: *SlotLayout, allocator: std.mem.Allocator) void {
+            const index = self.index orelse return;
+            const untracked = memory.root(allocator);
+            untracked.free(index.next);
+            index.first.deinit(untracked);
+            untracked.destroy(index);
+            self.index = null;
+        }
     };
 
     pub fn deinit(self: *PhpObject, allocator: std.mem.Allocator) void {
@@ -1784,8 +1865,8 @@ pub const PhpObject = struct {
     pub fn getSlotIndexForScope(self: *const PhpObject, name: []const u8, scope: ?[]const u8) ?u16 {
         const layout = self.slot_layout orelse return null;
         // first pass: exact match with scope-restricted privates
-        for (layout.names, 0..) |n, i| {
-            if (!(n.ptr == name.ptr or std.mem.eql(u8, n, name))) continue;
+        var slots = layout.named(name);
+        while (slots.next()) |i| {
             if (layout.is_private[i]) {
                 if (scope) |sc| {
                     if (std.mem.eql(u8, sc, layout.declaring_classes[i])) return @intCast(i);
@@ -1798,9 +1879,7 @@ pub const PhpObject = struct {
         // matching private (e.g. natives, reflection-like access from
         // outside a class hierarchy)
         if (scope == null) {
-            for (layout.names, 0..) |n, i| {
-                if (n.ptr == name.ptr or std.mem.eql(u8, n, name)) return @intCast(i);
-            }
+            if (layout.firstNamed(name)) |i| return @intCast(i);
         }
         return null;
     }
@@ -1859,8 +1938,9 @@ pub const PhpObject = struct {
         const sep = 1 + (std.mem.lastIndexOfScalar(u8, mangled[1..], 0) orelse return null);
         const class = mangled[1..sep];
         const prop = mangled[sep + 1 ..];
-        for (layout.names, 0..) |n, i| {
-            if (layout.is_private[i] and std.mem.eql(u8, n, prop) and std.mem.eql(u8, layout.declaring_classes[i], class)) return @intCast(i);
+        var slots = layout.named(prop);
+        while (slots.next()) |i| {
+            if (layout.is_private[i] and std.mem.eql(u8, layout.declaring_classes[i], class)) return @intCast(i);
         }
         return null;
     }
