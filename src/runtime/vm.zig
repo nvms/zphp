@@ -13676,6 +13676,8 @@ pub const VM = struct {
                     defer self.leaveCallFamily(cf_scope);
                     const name_idx = self.readU16();
                     var arg_count: u32 = self.readByte();
+                    // names a variadic constructor collects
+                    var ctor_extras: ?*PhpArray = null;
                     // 0xFF signals spread args: top of stack is an array to unpack
                     if (arg_count == 0xFF) {
                         const arr_val = self.pop();
@@ -13707,8 +13709,11 @@ pub const VM = struct {
                                         }
                                     }
                                 }
-                                switch (try self.pushConstructorArgs(cn, arr_val.array)) {
-                                    .count => |n| arg_count = @intCast(n),
+                                switch (try self.pushConstructorArgs(cn, arr_val.array, base_frame)) {
+                                    .args => |pushed| {
+                                        arg_count = @intCast(pushed.count);
+                                        ctor_extras = pushed.extras;
+                                    },
                                     .thrown => continue,
                                 }
                             } else {
@@ -13977,6 +13982,7 @@ pub const VM = struct {
                                             try rest_arr.append(self.allocator, try self.bindFrameArg(self.stack[self.sp - ac + i]));
                                         }
                                     }
+                                    if (ctor_extras) |extras| for (extras.entries.items) |entry| try self.addVariadicExtra(rest_arr, entry);
                                     ctor_locals[fixed + 1] = .{ .array = rest_arr };
                                 } else {
                                     for (0..@min(ac, func.arity)) |i| {
@@ -14016,6 +14022,7 @@ pub const VM = struct {
                                             try rest_arr.append(self.allocator, try self.bindFrameArg(self.stack[self.sp - ac + i]));
                                         }
                                     }
+                                    if (ctor_extras) |extras| for (extras.entries.items) |entry| try self.addVariadicExtra(rest_arr, entry);
                                     try new_vars.put(self.allocator, func.params[func.arity - 1], .{ .array = rest_arr });
                                 } else {
                                     const copy_count = @min(ac, func.params.len);
@@ -14070,6 +14077,8 @@ pub const VM = struct {
                     const cf_scope = try self.enterCallFamily(op);
                     defer self.leaveCallFamily(cf_scope);
                     var arg_count: u32 = self.readByte();
+                    // names a variadic constructor collects
+                    var ctor_extras: ?*PhpArray = null;
                     // 0xFF signals spread args: top of stack is an array to unpack
                     if (arg_count == 0xFF) {
                         const arr_val = self.pop();
@@ -14082,8 +14091,11 @@ pub const VM = struct {
                             const class_val = self.stack[self.sp - 1];
                             const raw = if (class_val == .string) class_val.string.bytes() else if (class_val == .object) class_val.object.class_name else "";
                             const target = if (raw.len > 0 and raw[0] == '\\') raw[1..] else raw;
-                            switch (try self.pushConstructorArgs(target, arr_val.array)) {
-                                .count => |n| arg_count = @intCast(n),
+                            switch (try self.pushConstructorArgs(target, arr_val.array, base_frame)) {
+                                .args => |pushed| {
+                                    arg_count = @intCast(pushed.count);
+                                    ctor_extras = pushed.extras;
+                                },
                                 .thrown => continue,
                             }
                         } else {
@@ -14210,6 +14222,7 @@ pub const VM = struct {
                                 if (ac > fixed) for (fixed..ac) |i| {
                                     try rest_arr.append(self.allocator, try self.bindFrameArg(self.stack[self.sp - ac + i]));
                                 };
+                                if (ctor_extras) |extras| for (extras.entries.items) |entry| try self.addVariadicExtra(rest_arr, entry);
                                 try new_vars.put(self.allocator, func.params[fixed], .{ .array = rest_arr });
                             }
                             var ctor_refs: std.StringHashMapUnmanaged(*Value) = .{};
@@ -15920,7 +15933,7 @@ pub const VM = struct {
                     const sc_ic_key = self.currentFrame().ip - 5 - bytecode.op_bytes;
                     const sc_chunk_key = @intFromPtr(self.currentChunk());
                     const sc_ic: ?StaticCallSite = if (self.ic) |ic| .{ .entry = &ic.method[InlineCache.methodIndex(sc_chunk_key, sc_ic_key)], .key = sc_ic_key, .chunk_key = sc_chunk_key } else null;
-                    try self.callStaticMethod(target.class_name, method_name, arg_count, target.called_class, sc_ic);
+                    try self.callStaticMethod(target.class_name, method_name, arg_count, target.called_class, sc_ic, null);
                 },
 
                 .static_call_spread => {
@@ -15945,88 +15958,7 @@ pub const VM = struct {
                         if (arr.refcount == 0) self.queueArrayRelease(arr);
                     }
                     const target = self.dynamicStaticTarget(class_const);
-                    const class_name = target.class_name;
-
-                    const full_name = self.resolveMethod(class_name, method_name) catch {
-                        if (self.hasMethod(class_name, "__callStatic")) {
-                            const cs_name = try self.resolveMethod(class_name, "__callStatic");
-                            self.push(.{ .string = Value.String.borrowed(method_name) });
-                            self.push(.{ .array = arr });
-                            try self.callStaticTrampoline(cs_name, target.called_class);
-                            continue;
-                        }
-                        const msg = try std.fmt.allocPrint(self.allocator, "Call to undefined method {s}::{s}()", .{ self.declaredClassName(class_name), method_name });
-                        defer self.allocator.free(msg);
-                        if (try self.throwBuiltinException("Error", msg)) continue;
-                        return error.RuntimeError;
-                    };
-                    // resolve named args to positional order
-                    var has_named_sc = false;
-                    for (arr.entries.items) |entry| {
-                        if (entry.key == .string) {
-                            has_named_sc = true;
-                            break;
-                        }
-                    }
-                    var resolved_ac = arr.entries.items.len;
-                    if (has_named_sc) {
-                        if (self.functions.get(full_name)) |func2| {
-                            var resolved_buf: [256]Value = undefined;
-                            var sources_buf: [256]RefSource = undefined;
-                            var assigned_buf: [256]bool = undefined;
-                            const slots = try self.argSlots(&resolved_buf, &sources_buf, &assigned_buf, func2.params.len + arr.entries.items.len);
-                            defer self.freeArgSlots(slots, &resolved_buf);
-                            const resolved = slots.values;
-                            const resolved_sources = slots.sources;
-                            var pos: usize = 0;
-                            for (arr.entries.items) |entry| {
-                                if (entry.key == .string) {
-                                    for (func2.params, 0..) |p, pi| {
-                                        const pn = if (p.len > 0 and p[0] == '$') p[1..] else p;
-                                        if (std.mem.eql(u8, pn, entry.key.string.bytes())) {
-                                            resolved[pi] = entry.value;
-                                            resolved_sources[pi] = self.argArraySource(arr, entry.key);
-                                            slots.assigned[pi] = true;
-                                            if (pi >= pos) pos = pi + 1;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    resolved[pos] = entry.value;
-                                    resolved_sources[pos] = self.argArraySource(arr, entry.key);
-                                    slots.assigned[pos] = true;
-                                    pos += 1;
-                                }
-                            }
-                            // a parameter the named arguments skipped takes its default
-                            try self.fillSkippedDefaults(func2, resolved[0..pos], slots.assigned[0..pos]);
-                            for (0..pos) |i| {
-                                self.push(resolved[i]);
-                                self.setArgSource(self.sp - 1, resolved_sources[i]);
-                            }
-                            resolved_ac = pos;
-                        } else if (native_params.get(full_name)) |signature| {
-                            const params = signature.params;
-                            var resolved: [256]Value = undefined;
-                            var resolved_sources: [256]RefSource = undefined;
-                            const placed = try self.placeNativeNamedArgs(arr, params, &resolved, &resolved_sources, natives_mod.acceptsNamedExtras(full_name));
-                            if (placed.problem) |problem| {
-                                if (try self.throwNamedArgProblem(full_name, params, problem, resolved[0..placed.count])) continue;
-                                return error.RuntimeError;
-                            }
-                            resolved_ac = placed.count;
-                            for (0..resolved_ac) |i| {
-                                self.push(resolved[i]);
-                                self.setArgSource(self.sp - 1, resolved_sources[i]);
-                            }
-                        } else {
-                            try self.pushArgEntries(arr, arr.entries.items);
-                        }
-                    } else {
-                        try self.pushArgEntries(arr, arr.entries.items);
-                    }
-
-                    try self.callStaticMethod(class_name, method_name, @intCast(resolved_ac), target.called_class, null);
+                    try self.staticCallFromArray(target.class_name, method_name, target.called_class, arr, base_frame);
                 },
 
                 .static_call_dynamic => {
@@ -16079,7 +16011,7 @@ pub const VM = struct {
                     self.clearArgStackFrom(self.sp - 1);
                     self.sp -= 1;
                     self.stackRelease(class_val);
-                    try self.callStaticMethod(declared_class, method_name, arg_count, declared_class, null);
+                    try self.callStaticMethod(declared_class, method_name, arg_count, declared_class, null, null);
                 },
 
                 .static_call_dyn_method => {
@@ -16213,7 +16145,7 @@ pub const VM = struct {
                     self.sp -= 2;
                     self.stackRelease(class_val);
                     self.stackRelease(method_val);
-                    try self.callStaticMethod(class_name, method_name, arg_count, effective_called, null);
+                    try self.callStaticMethod(class_name, method_name, arg_count, effective_called, null, null);
                 },
 
                 .static_call_dyn_both_spread => {
@@ -16265,23 +16197,7 @@ pub const VM = struct {
                         arrayUnpin(arr);
                         if (arr.refcount == 0) self.queueArrayRelease(arr);
                     }
-                    const full_name = self.resolveMethod(class_name, method_name) catch {
-                        if (self.hasMethod(class_name, "__callStatic")) {
-                            const cs_name = try self.resolveMethod(class_name, "__callStatic");
-                            self.push(.{ .string = Value.String.borrowed(method_name) });
-                            self.push(args_val);
-                            try self.callStaticTrampoline(cs_name, target.called_class);
-                            continue;
-                        }
-                        const msg = std.fmt.allocPrint(self.allocator, "Call to undefined method {s}::{s}()", .{ self.declaredClassName(class_name), method_name }) catch return error.OutOfMemory;
-                        defer self.allocator.free(msg);
-                        if (try self.throwBuiltinException("Error", msg)) continue;
-                        self.setErrorMsg("Fatal error: Uncaught Error: {s}", .{msg});
-                        return error.RuntimeError;
-                    };
-                    try self.pushArgEntries(arr, arr.entries.items);
-                    const ac: u32 = @intCast(arr.entries.items.len);
-                    try self.callStaticFunction(full_name, ac, target.called_class);
+                    try self.staticCallFromArray(class_name, method_name, target.called_class, arr, base_frame);
                 },
 
                 .class_name_const_expr => {
@@ -16887,7 +16803,7 @@ pub const VM = struct {
     // Class::method() with its arguments on the stack and the class resolved
     // (dynamicStaticTarget). a site's resolution is fixed per target class;
     // static targets never forward $this, so a cache hit enters directly
-    fn callStaticMethod(self: *VM, class_name: []const u8, method_name: []const u8, arg_count: u32, effective_called: []const u8, site: ?StaticCallSite) RuntimeError!void {
+    fn callStaticMethod(self: *VM, class_name: []const u8, method_name: []const u8, arg_count: u32, effective_called: []const u8, site: ?StaticCallSite, named_extras: ?*PhpArray) RuntimeError!void {
         // self::, parent:: or static:: with no class scope to name
         if (class_name.len >= 4 and class_name.len <= 6) {
             inline for (.{ "self", "parent", "static" }) |word| {
@@ -16912,7 +16828,7 @@ pub const VM = struct {
             if (entry.key == st.key and entry.chunk_key == st.chunk_key and entry.class_ptr == @intFromPtr(class_name.ptr)) {
                 if (entry.func) |func| {
                     if (!self.dbg_profile_enabled) {
-                        try self.callStaticUserFunction(func, entry.full_name, arg_count, effective_called);
+                        try self.callStaticUserFunction(func, entry.full_name, arg_count, effective_called, named_extras);
                         return;
                     }
                 }
@@ -16923,7 +16839,7 @@ pub const VM = struct {
             if (try self.refuseInterfaceStaticCall(class_name, method_name, arg_count)) return;
             // vm.classes may hold a trait too (attributes, static storage)
             if (self.traits.contains(class_name)) {
-                if (try self.callTraitStatic(class_name, method_name, arg_count)) return;
+                if (try self.callTraitStatic(class_name, method_name, arg_count, named_extras)) return;
             }
             // a class that isn't there (after the autoloaders) is "not found"
             if (!self.classes.contains(class_name) and !self.interfaces.contains(class_name)) {
@@ -16946,7 +16862,7 @@ pub const VM = struct {
         const found = self.methodInfoOf(full_name, class_name, method_name);
         // a static method of a trait called on the trait itself
         if (found == null and self.traits.contains(class_name)) {
-            if (try self.callTraitStatic(class_name, method_name, arg_count)) return;
+            if (try self.callTraitStatic(class_name, method_name, arg_count, named_extras)) return;
         }
         // an interface's method resolves to no class's declaration
         if (found == null and try self.refuseInterfaceStaticCall(class_name, method_name, arg_count)) return;
@@ -17022,7 +16938,7 @@ pub const VM = struct {
                 const this_called: []const u8 = if (this_fits) tv.object.class_name else effective_called;
                 if (self.functions.get(full_name)) |func| {
                     if (func.is_generator) {
-                        try self.callStaticFunction(full_name, arg_count, this_called);
+                        try self.callStaticFunctionV(full_name, arg_count, this_called, named_extras);
                     } else {
                         const ac: usize = arg_count;
                         var new_vars = self.acquireFrameVars();
@@ -17039,6 +16955,9 @@ pub const VM = struct {
                                 for (fixed..ac) |i| {
                                     try rest_arr.append(self.allocator, try self.bindFrameArg(self.stack[self.sp - ac + i]));
                                 }
+                            }
+                            if (named_extras) |extras| {
+                                for (extras.entries.items) |entry| try self.addVariadicExtra(rest_arr, entry);
                             }
                             try new_vars.put(self.allocator, func.params[fixed], .{ .array = rest_arr });
                         } else {
@@ -17117,11 +17036,82 @@ pub const VM = struct {
                     return error.RuntimeError;
                 }
             } else {
-                try self.callStaticFunction(full_name, arg_count, effective_called);
+                try self.callStaticFunctionV(full_name, arg_count, effective_called, named_extras);
             }
         } else {
-            try self.callStaticFunction(full_name, arg_count, effective_called);
+            try self.callStaticFunctionV(full_name, arg_count, effective_called, named_extras);
         }
+    }
+
+    // a static call whose arguments travel in an array (unpacked or named).
+    // ZEND_INIT_STATIC_METHOD_CALL picks the method, or the trampoline for a
+    // method the class lacks or the scope can't see, before any argument is
+    // sent: names land on the method's parameters (callables.bindNamed), in
+    // its variadic, or as keys of the array __call or __callStatic gets
+    fn staticCallFromArray(self: *VM, class_name: []const u8, method_name: []const u8, called_class: []const u8, arr: *PhpArray, base_frame: usize) RuntimeError!void {
+        const has_named = for (arr.entries.items) |entry| {
+            if (entry.key == .string) break true;
+        } else false;
+        if (has_named) {
+            const full_name = self.resolveMethod(class_name, method_name) catch null;
+            if (self.staticMagicCallee(class_name, method_name, full_name, called_class)) |callee| {
+                const handlers_before = self.handler_count;
+                const result = callables.invokeArgArray(self, callee, arr) catch {
+                    if (self.resumeAfterThrow(base_frame, handlers_before)) return;
+                    return error.RuntimeError;
+                };
+                self.pushCallResult(result);
+                return;
+            }
+            if (full_name) |name| {
+                if (self.functions.get(name)) |func| {
+                    const bound = (try callables.bindNamed(self, name, func, arr)) orelse {
+                        if (self.dispatchPendingException(base_frame)) return;
+                        return error.RuntimeError;
+                    };
+                    defer bound.deinit(self.allocator);
+                    for (bound.args(), bound.origins[0..bound.count]) |v, origin| {
+                        self.push(v);
+                        self.setArgSource(self.sp - 1, if (origin) |ei| self.namedArgSource(arr, ei) else .none);
+                    }
+                    try self.bindNamedExtrasByRef(func, arr, bound.extras);
+                    return self.callStaticMethod(class_name, method_name, @intCast(bound.count), called_class, null, bound.extras);
+                }
+                if (native_params.get(name)) |signature| {
+                    const params = signature.params;
+                    var resolved: [256]Value = undefined;
+                    var resolved_sources: [256]RefSource = undefined;
+                    const placed = try self.placeNativeNamedArgs(arr, params, &resolved, &resolved_sources, natives_mod.acceptsNamedExtras(name));
+                    if (placed.problem) |problem| {
+                        if (try self.throwNamedArgProblem(name, params, problem, resolved[0..placed.count])) return;
+                        return error.RuntimeError;
+                    }
+                    for (0..placed.count) |i| {
+                        self.push(resolved[i]);
+                        self.setArgSource(self.sp - 1, resolved_sources[i]);
+                    }
+                    return self.callStaticMethod(class_name, method_name, @intCast(placed.count), called_class, null, null);
+                }
+            }
+        }
+        try self.pushArgEntries(arr, arr.entries.items);
+        return self.callStaticMethod(class_name, method_name, @intCast(arr.entries.items.len), called_class, null, null);
+    }
+
+    // the trampoline a static call takes instead of a method the class lacks
+    // or the scope can't see: $this's __call when $this is an instance of the
+    // class, else the class's __callStatic (null: the method itself, or an
+    // Error callStaticMethod raises)
+    fn staticMagicCallee(self: *VM, class_name: []const u8, method_name: []const u8, full_name: ?[]const u8, called_class: []const u8) ?callables.Callee {
+        if (full_name) |name| {
+            const found = self.methodInfoOf(name, class_name, method_name) orelse return null;
+            const vis = found.info.visibility;
+            if (vis == .public or self.checkVisibility(found.defining, vis) or self.protectedRootVisible(found.defining, method_name, vis)) return null;
+        } else if (!self.classes.contains(class_name)) return null;
+        if (self.currentThis()) |tv| if (tv == .object and self.hasMethod(class_name, "__call") and self.isInstanceOf(tv.object.class_name, class_name))
+            return .{ .magic = .{ .object = tv.object, .class = class_name, .name = method_name } };
+        if (self.hasMethod(class_name, "__callStatic")) return .{ .magic = .{ .object = null, .class = class_name, .name = method_name, .called = called_class } };
+        return null;
     }
 
     // zend_fetch_class: self, parent and static with no class scope are
@@ -17247,7 +17237,7 @@ pub const VM = struct {
     // T::m() on a trait itself (zend_std_get_static_method): deprecated, and
     // run with the trait as its class; a missing method goes to the trait's
     // __callStatic. false when neither is there
-    fn callTraitStatic(self: *VM, class_name: []const u8, method_name: []const u8, arg_count: u32) RuntimeError!bool {
+    fn callTraitStatic(self: *VM, class_name: []const u8, method_name: []const u8, arg_count: u32, named_extras: ?*PhpArray) RuntimeError!bool {
         const trait = self.traits.getKey(class_name) orelse return false;
         var found: ?TraitMethodEntry = null;
         var call_static: ?TraitMethodEntry = null;
@@ -17268,7 +17258,7 @@ pub const VM = struct {
         defer self.allocator.free(full);
         const name = try self.internName(full);
         if (found) |f| {
-            try self.callStaticUserFunction(f.func, name, arg_count, trait);
+            try self.callStaticUserFunction(f.func, name, arg_count, trait, named_extras);
             return true;
         }
         const ac: usize = arg_count;
@@ -19061,19 +19051,20 @@ pub const VM = struct {
     /// PHP 8 rejects non-numeric strings, arrays (except for +), and objects
     /// without __toString as arithmetic operands with TypeError. returns true
     /// when the throw was caught in-frame and the caller should `continue`
-    const PushedArgs = union(enum) { count: usize, thrown };
+    // extras: the names a variadic constructor collects
+    const PushedArgs = union(enum) { args: struct { count: usize, extras: ?*PhpArray = null }, thrown };
 
     // a `new` whose arguments arrived as one array (named or spread): pushes
     // them in the constructor's parameter order, with defaults for skipped
     // user parameters; `thrown` when a misplaced name raised in this frame
-    fn pushConstructorArgs(self: *VM, class_name: []const u8, arr: *PhpArray) RuntimeError!PushedArgs {
+    fn pushConstructorArgs(self: *VM, class_name: []const u8, arr: *PhpArray, base_frame: usize) RuntimeError!PushedArgs {
         const entries = arr.entries.items;
         const has_named = for (entries) |entry| {
             if (entry.key == .string) break true;
         } else false;
         if (!has_named) {
             try self.pushArgEntries(arr, entries);
-            return .{ .count = entries.len };
+            return .{ .args = .{ .count = entries.len } };
         }
         if (!self.classes.contains(class_name)) try self.tryAutoload(class_name);
         const ctn = (self.resolveMethod(class_name, "__construct") catch null) orelse {
@@ -19086,49 +19077,20 @@ pub const VM = struct {
                 return error.RuntimeError;
             };
             try self.pushArgEntries(arr, entries);
-            return .{ .count = entries.len };
+            return .{ .args = .{ .count = entries.len } };
         };
         if (self.functions.get(ctn)) |func| {
-            var resolved_buf: [256]Value = undefined;
-            var sources_buf: [256]RefSource = undefined;
-            var assigned_buf: [256]bool = undefined;
-            const slots = try self.argSlots(&resolved_buf, &sources_buf, &assigned_buf, func.params.len + entries.len);
-            defer self.freeArgSlots(slots, &resolved_buf);
-            const resolved = slots.values;
-            const resolved_sources = slots.sources;
-            var pos: usize = 0;
-            for (entries) |entry| {
-                if (entry.key == .string) {
-                    const matched = for (func.params, 0..) |p, pi| {
-                        const pname = if (p.len > 0 and p[0] == '$') p[1..] else p;
-                        if (std.mem.eql(u8, pname, entry.key.string.bytes()) or std.mem.eql(u8, p, entry.key.string.bytes())) {
-                            resolved[pi] = entry.value;
-                            resolved_sources[pi] = self.argArraySource(arr, entry.key);
-                            slots.assigned[pi] = true;
-                            if (pi >= pos) pos = pi + 1;
-                            break true;
-                        }
-                    } else false;
-                    if (!matched and !func.is_variadic) {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Unknown named parameter ${s}", .{entry.key.string.bytes()});
-                        defer self.allocator.free(msg);
-                        if (try self.throwBuiltinException("Error", msg)) return .thrown;
-                        return error.RuntimeError;
-                    }
-                } else {
-                    resolved[pos] = entry.value;
-                    resolved_sources[pos] = self.argArraySource(arr, entry.key);
-                    slots.assigned[pos] = true;
-                    pos += 1;
-                }
+            const bound = (try callables.bindNamed(self, ctn, func, arr)) orelse {
+                if (self.dispatchPendingException(base_frame)) return .thrown;
+                return error.RuntimeError;
+            };
+            defer bound.deinit(self.allocator);
+            for (bound.args(), bound.origins[0..bound.count]) |v, origin| {
+                self.push(v);
+                self.setArgSource(self.sp - 1, if (origin) |ei| self.namedArgSource(arr, ei) else .none);
             }
-            const count = @max(pos, func.required_params);
-            try self.fillSkippedDefaults(func, resolved[0..count], slots.assigned[0..count]);
-            for (0..count) |i| {
-                self.push(resolved[i]);
-                self.setArgSource(self.sp - 1, resolved_sources[i]);
-            }
-            return .{ .count = count };
+            try self.bindNamedExtrasByRef(func, arr, bound.extras);
+            return .{ .args = .{ .count = bound.count, .extras = bound.extras } };
         }
         if (native_params.get(ctn)) |signature| {
             const params = signature.params;
@@ -19143,10 +19105,10 @@ pub const VM = struct {
                 self.push(resolved[i]);
                 self.setArgSource(self.sp - 1, resolved_sources[i]);
             }
-            return .{ .count = placed.count };
+            return .{ .args = .{ .count = placed.count } };
         }
         try self.pushArgEntries(arr, entries);
-        return .{ .count = entries.len };
+        return .{ .args = .{ .count = entries.len } };
     }
 
     // an operator on an instance of a native class that overloads it
@@ -33870,6 +33832,11 @@ pub const VM = struct {
     }
 
     fn callStaticFunction(self: *VM, name: []const u8, arg_count: u32, class_name: []const u8) RuntimeError!void {
+        return self.callStaticFunctionV(name, arg_count, class_name, null);
+    }
+
+    // named_extras: the names a variadic collects, as callNamedFunctionV
+    fn callStaticFunctionV(self: *VM, name: []const u8, arg_count: u32, class_name: []const u8, named_extras: ?*PhpArray) RuntimeError!void {
         const fc_before = self.frame_count;
         const prev_cc = self.currentFrame().called_class;
         // set called_class on current frame so both native fns and localsOnly
@@ -33880,7 +33847,7 @@ pub const VM = struct {
         const outer_called = self.static_native_outer_called;
         self.static_native_outer_called = prev_cc;
         defer self.static_native_outer_called = outer_called;
-        try self.callNamedFunction(name, arg_count);
+        try self.callNamedFunctionV(name, arg_count, named_extras);
         // the callee's frame, not the top one: a callee that already ran in
         // the fast loop may have pushed frames of its own above it
         if (self.frame_count > fc_before)
@@ -33896,13 +33863,13 @@ pub const VM = struct {
         if (top == .generator and top.generator.state == .created and top.generator.called_class == null) top.generator.called_class = class_name;
     }
 
-    fn callStaticUserFunction(self: *VM, func: *const ObjFunction, name: []const u8, arg_count: u32, class_name: []const u8) RuntimeError!void {
+    fn callStaticUserFunction(self: *VM, func: *const ObjFunction, name: []const u8, arg_count: u32, class_name: []const u8, named_extras: ?*PhpArray) RuntimeError!void {
         const fc_before = self.frame_count;
         const prev_cc = self.currentFrame().called_class;
         self.currentFrame().called_class = class_name;
         defer self.frames[fc_before - 1].called_class = prev_cc;
         self.captureArgSources(arg_count);
-        try self.enterUserFunction(func, name, arg_count, null);
+        try self.enterUserFunction(func, name, arg_count, named_extras);
         // the callee's frame, not the top one: a callee that already ran in
         // the fast loop may have pushed frames of its own above it
         if (self.frame_count > fc_before)
