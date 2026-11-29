@@ -435,7 +435,7 @@ pub const Compiler = struct {
     // the loop levels that are switch statements
     loop_is_switch: [32]bool = @as([32]bool, @splat(false)),
     // declare(ticks=N) in effect: a tick follows each statement
-    ticks: u16 = 0,
+    ticks: i64 = 0,
     // where the last tick emitted ends
     tick_end: usize = std.math.maxInt(usize),
     // per-foreach: true when the iterable is anonymous (e.g. `gen()`) and
@@ -983,7 +983,8 @@ pub const Compiler = struct {
         // (zend_emit_tick: never two ticks in a row)
         if (self.ticks != 0 and self.ticksAfter(idx) and self.chunk.offset() != self.tick_end and !self.endsInTick(idx)) {
             try self.emitOp(.tick);
-            try self.emitU16(self.ticks);
+            // ZEND_TICKS' extended_value: the declared long cut to 32 bits
+            try self.emitU32(@truncate(@as(u64, @bitCast(self.ticks))));
             self.tick_end = self.chunk.offset();
         }
     }
@@ -1028,7 +1029,7 @@ pub const Compiler = struct {
     }
 
     // declare(ticks=N): N from a literal, as zend_compile_declare requires
-    pub fn declaredTicks(self: *Compiler, node: Ast.Node) Error!?u16 {
+    pub fn declaredTicks(self: *Compiler, node: Ast.Node) Error!?i64 {
         var t = node.main_token + 1;
         while (t + 2 < node.data.lhs) : (t += 1) {
             if (self.ast.tokens[t].tag != .identifier or !std.ascii.eqlIgnoreCase(self.ast.tokenSlice(t), "ticks")) continue;
@@ -1041,10 +1042,10 @@ pub const Compiler = struct {
             if (!literal) return self.fail(node.main_token, "declare(ticks) value must be a literal");
             const n: i64 = switch (self.ast.tokens[value].tag) {
                 .integer => parsePhpInt(self.ast.tokenSlice(value)),
-                .float => @intFromFloat(std.fmt.parseFloat(f64, self.ast.tokenSlice(value)) catch 0),
+                .float => Value.dvalToLval(std.fmt.parseFloat(f64, self.ast.tokenSlice(value)) catch 0),
                 else => std.fmt.parseInt(i64, std.mem.trim(u8, self.ast.tokenSlice(value), "'\""), 10) catch 0,
             };
-            return @intCast(std.math.clamp(n, 0, std.math.maxInt(u16)));
+            return n;
         }
         return null;
     }

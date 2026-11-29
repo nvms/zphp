@@ -14376,7 +14376,7 @@ pub const VM = struct {
                     return error.RuntimeError;
                 },
                 .tick => {
-                    const every = self.readU16();
+                    const every = self.readU32();
                     self.ticks_count += 1;
                     if (self.ticks_count >= every) {
                         self.ticks_count = 0;

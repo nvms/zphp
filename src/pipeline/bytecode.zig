@@ -484,7 +484,8 @@ pub const OpCode = enum(u16) {
     // the returned value on the stack, 1 at the implicit return at the end
     // of the body, 2 for a `return;`
     return_ref_value,
-    // declare(ticks=N): u16 N. every Nth runs the tick functions
+    // declare(ticks=N): u32 N (the long cut to 32 bits, as ZEND_TICKS has
+    // it). every Nth runs the tick functions
     tick,
     // u16 property: php's fetch of a property for writing ($a->p->q = v,
     // $a->p[k] = v) on the object on top, left in place: a non-object is
@@ -798,7 +799,8 @@ pub const OpCode = enum(u16) {
             .arg_unpack => 6,
             .return_ref_value, .array_get_w, .const_expr_fcc_check, .array_spread, .class_ref_check, .pick, .array_add_below => 3,
             .type_assert_array => 5,
-            .tick, .separate_live_iterable => 4,
+            .separate_live_iterable => 4,
+            .tick => 6,
             .jump_if_class_declared, .bind_const_attributes => 6,
             .early_bind_end => 3,
             .make_var_var_ref => 4,
