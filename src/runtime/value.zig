@@ -1791,6 +1791,11 @@ pub const PhpObject = struct {
         const capacity = self.properties.capacity();
         const count = self.properties.count();
         defer if (self.properties.capacity() != capacity or (count > 8 and count & (count - 1) == 0)) self.skewProperties(allocator, self.properties.count(), self.properties.capacity());
+        // php's table doubles at its own sizes, which zphp's storage may
+        // have room for: memory_limit checks that growth here
+        if (count != capacity and phpPropertyTable(count) != phpPropertyTable(count + 1) and !self.properties.contains(name)) {
+            if (memory.accountOf(allocator)) |account| if (!account.admitTableGrowth(phpPropertyTable(count), phpPropertyTable(count + 1), false)) return error.OutOfMemory;
+        }
         const growth = self.beginPropertyGrowth(allocator, count, capacity);
         defer self.endPropertyGrowth(growth);
         const gop = try self.properties.getOrPut(allocator, name);
