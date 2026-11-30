@@ -1475,6 +1475,9 @@ pub const PhpObject = struct {
     mem_adj: i64 = 0,
     // its part in huge blocks, as PhpArray.huge_adj
     huge_adj: i64 = 0,
+    // entries of `properties` that are zphp's own state (`__` names), which
+    // php's property table doesn't hold
+    hidden_props: u32 = 0,
     // declared slots being unset whose old value is still being released
     // while the table exists: var_dump's count still includes them
     // (zend_std_unset_property sets HASH_FLAG_HAS_EMPTY_IND after the dtor)
@@ -1748,10 +1751,10 @@ pub const PhpObject = struct {
 
     // the table is about to grow: memory_limit checks php's table for it,
     // and the count moves to php's size with the allocation
-    fn beginPropertyGrowth(self: *PhpObject, allocator: std.mem.Allocator, count: usize, capacity: usize) PropertyGrowth {
-        if (count != capacity) return .{};
+    fn beginPropertyGrowth(self: *PhpObject, allocator: std.mem.Allocator, entries: usize, capacity: usize, count: usize) PropertyGrowth {
+        if (entries != capacity) return .{};
         const account = memory.accountOf(allocator) orelse return .{};
-        const want = propertyTableAdjust(count + 1, (count + 1) + (count + 1) / 2 + 8);
+        const want = propertyTableAdjust(count + 1, (entries + 1) + (entries + 1) / 2 + 8);
         const growth: PropertyGrowth = .{ .account = account, .outer = account.php_request, .all = want.all, .huge = want.huge };
         account.php_request = .{
             .old = if (capacity == 0) 0 else phpPropertyTable(count),
@@ -1783,20 +1786,31 @@ pub const PhpObject = struct {
         }
     }
 
+    // a name zphp keeps its own state under (object_properties.isInternalState
+    // without the class check): php's table never has it
+    fn isHiddenName(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "__");
+    }
+
+    // how many entries php's property table holds
+    fn phpPropertyCount(self: *const PhpObject) usize {
+        return self.properties.count() - self.hidden_props;
+    }
+
     pub fn putProperty(self: *PhpObject, allocator: std.mem.Allocator, name: []const u8, value: Value) !void {
         if (self.lazy) |state| if (state.table_shared) self.separateTable();
         self.table_built = true;
         // the table is counted at php's size for what it will hold before
         // it grows, so memory_limit checks that size
         const capacity = self.properties.capacity();
-        const count = self.properties.count();
-        defer if (self.properties.capacity() != capacity or (count > 8 and count & (count - 1) == 0)) self.skewProperties(allocator, self.properties.count(), self.properties.capacity());
+        const count = self.phpPropertyCount();
+        defer if (self.properties.capacity() != capacity or (count > 8 and count & (count - 1) == 0)) self.skewProperties(allocator, self.phpPropertyCount(), self.properties.capacity());
         // php's table doubles at its own sizes, which zphp's storage may
         // have room for: memory_limit checks that growth here
-        if (count != capacity and phpPropertyTable(count) != phpPropertyTable(count + 1) and !self.properties.contains(name)) {
+        if (self.properties.count() != capacity and !isHiddenName(name) and phpPropertyTable(count) != phpPropertyTable(count + 1) and !self.properties.contains(name)) {
             if (memory.accountOf(allocator)) |account| if (!account.admitTableGrowth(phpPropertyTable(count), phpPropertyTable(count + 1), false)) return error.OutOfMemory;
         }
-        const growth = self.beginPropertyGrowth(allocator, count, capacity);
+        const growth = self.beginPropertyGrowth(allocator, self.properties.count(), capacity, count);
         defer self.endPropertyGrowth(growth);
         const gop = try self.properties.getOrPut(allocator, name);
         if (gop.found_existing) {
@@ -1810,6 +1824,7 @@ pub const PhpObject = struct {
             return err;
         };
         gop.value_ptr.* = value;
+        if (isHiddenName(name)) self.hidden_props += 1;
     }
 
     // a property stored under exactly this name, never in a declared slot
@@ -1824,6 +1839,7 @@ pub const PhpObject = struct {
         // unsetting a declared property empties its slot, not the table
         if (self.lazy) |state| if (state.table_shared and (self.properties.contains(name) or self.getSlotIndex(name) == null)) self.separateTable();
         const removed = self.properties.fetchOrderedRemove(name) orelse return null;
+        if (isHiddenName(removed.key)) self.hidden_props -= 1;
         allocator.free(removed.key);
         return removed.value;
     }
@@ -1845,7 +1861,11 @@ pub const PhpObject = struct {
         for (self.properties.keys()) |name| if (!kept.contains(name)) allocator.free(name);
         self.properties.deinit(allocator);
         self.properties = kept;
-        self.skewProperties(allocator, self.properties.count(), self.properties.capacity());
+        self.hidden_props = 0;
+        for (self.properties.keys()) |name| if (isHiddenName(name)) {
+            self.hidden_props += 1;
+        };
+        self.skewProperties(allocator, self.phpPropertyCount(), self.properties.capacity());
     }
 
     // drops every property without releasing the values, which the caller
@@ -1853,6 +1873,7 @@ pub const PhpObject = struct {
     pub fn clearProperties(self: *PhpObject, allocator: std.mem.Allocator) void {
         for (self.properties.keys()) |name| allocator.free(name);
         self.properties.clearRetainingCapacity();
+        self.hidden_props = 0;
         var unset_names = self.unset_slots.keyIterator();
         while (unset_names.next()) |name| allocator.free(name.*);
         self.unset_slots.clearRetainingCapacity();
