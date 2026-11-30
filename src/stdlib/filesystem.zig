@@ -5918,11 +5918,19 @@ fn native_proc_get_status(ctx: *NativeContext, args: []const Value) RuntimeError
     return NativeResult.borrowed(.{ .array = result });
 }
 
+// kill(2) with any int signal, as php passes the caller's
+extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
+const c_kill = kill;
+
 fn native_proc_terminate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const proc = try processArg(ctx, args, "proc_terminate");
-    const sig: std.posix.SIG = if (args.len >= 2 and args[1] == .int) @enumFromInt(args[1].int) else .TERM;
+    // the signal narrows as C's int parameter does, as in php
+    const sig: c_int = if (args.len >= 2 and args[1] == .int) @truncate(args[1].int) else @intFromEnum(std.posix.SIG.TERM);
     if (ctx.vm.lookupProcChild(proc)) |pc| {
-        std.posix.kill(pc.pid, sig) catch return NativeResult.scalar(.{ .bool = false });
+        // a child always has a positive pid: never let 0 or -1 through to
+        // kill(), which would signal the process group or every process
+        if (pc.pid <= 0) return NativeResult.scalar(.{ .bool = false });
+        if (c_kill(pc.pid, sig) != 0) return NativeResult.scalar(.{ .bool = false });
     }
     return NativeResult.scalar(.{ .bool = true });
 }

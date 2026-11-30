@@ -170,9 +170,24 @@ fn native_posix_getppid(_: *NativeContext, _: []const Value) RuntimeError!Native
     return NativeResult.scalar(.{ .int = @intCast(getppid()) });
 }
 
-fn native_posix_kill(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+// PHP_POSIX_CHECK_PID: a pid outside pid_t's range is refused before the
+// call. narrowing it instead turns PHP_INT_MAX into -1, and kill(-1, ...)
+// signals every process the user owns
+fn checkPid(ctx: *NativeContext, func: []const u8, value: i64, arg: u8, lower: i64) RuntimeError!std.c.pid_t {
+    if (value >= lower and value <= std.math.maxInt(c_int)) return @intCast(value);
+    // php formats INT_MIN through ZEND_LONG_FMT, which shows it unsigned
+    const shown_lower: i64 = if (lower == std.math.minInt(c_int)) @as(i64, @as(u32, @bitCast(@as(i32, @intCast(lower))))) else lower;
+    const msg = try std.fmt.allocPrint(ctx.allocator, "{s}(): Argument #{d} ($process{s}) must be between {d} and {d}", .{ func, arg, if (arg == 1) "_id" else "_group_id", shown_lower, std.math.maxInt(c_int) });
+    defer ctx.allocator.free(msg);
+    try ctx.vm.setPendingException("ValueError", msg);
+    return error.RuntimeError;
+}
+
+fn native_posix_kill(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 2 or args[0] != .int or args[1] != .int) return NativeResult.scalar(.{ .bool = false });
-    const rc = kill(@intCast(args[0].int), @intCast(args[1].int));
+    const pid = try checkPid(ctx, "posix_kill", args[0].int, 1, std.math.minInt(c_int));
+    // the signal narrows as C's int parameter does
+    const rc = kill(pid, @truncate(args[1].int));
     if (rc != 0) {
         last_posix_errno = std.c._errno().*;
         return NativeResult.scalar(.{ .bool = false });
@@ -280,9 +295,11 @@ fn native_posix_setsid(_: *NativeContext, _: []const Value) RuntimeError!NativeR
     return NativeResult.scalar(.{ .int = @intCast(r) });
 }
 
-fn native_posix_setpgid(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+fn native_posix_setpgid(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 2 or args[0] != .int or args[1] != .int) return NativeResult.scalar(.{ .bool = false });
-    const rc = setpgid(@intCast(args[0].int), @intCast(args[1].int));
+    const pid = try checkPid(ctx, "posix_setpgid", args[0].int, 1, 0);
+    const pgid = try checkPid(ctx, "posix_setpgid", args[1].int, 2, 0);
+    const rc = setpgid(pid, pgid);
     if (rc != 0) {
         last_posix_errno = std.c._errno().*;
         return NativeResult.scalar(.{ .bool = false });
@@ -292,7 +309,8 @@ fn native_posix_setpgid(_: *NativeContext, args: []const Value) RuntimeError!Nat
 
 fn native_posix_getpgid(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const r = getpgid(@intCast(args[0].int));
+    // the pid narrows as C's pid_t parameter does (php checks no range here)
+    const r = getpgid(@truncate(args[0].int));
     if (r == -1) {
         last_posix_errno = std.c._errno().*;
         return NativeResult.scalar(.{ .bool = false });

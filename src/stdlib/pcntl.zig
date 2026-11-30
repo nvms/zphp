@@ -33,7 +33,8 @@ extern "c" fn strerror(errnum: c_int) ?[*:0]const u8;
 extern "c" fn alarm(seconds: c_uint) c_uint;
 extern "c" fn execve(path: [*:0]const u8, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
 
-const MAX_SIG: usize = 64;
+// NSIG on linux (SIGRTMAX + 1), php's num_signals
+const MAX_SIG: usize = 65;
 
 var pending_signals: [MAX_SIG]std.atomic.Value(u32) = blk: {
     var arr: [MAX_SIG]std.atomic.Value(u32) = undefined;
@@ -86,8 +87,9 @@ fn native_pcntl_wait(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
 fn native_pcntl_waitpid(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .int = -1 });
     var status: c_int = 0;
-    const options: c_int = if (args.len > 2 and args[2] == .int) @intCast(args[2].int) else 0;
-    const rc = std.c.waitpid(@intCast(args[0].int), &status, options);
+    // pid and options narrow as C's parameters do, as in php
+    const options: c_int = if (args.len > 2 and args[2] == .int) @truncate(args[2].int) else 0;
+    const rc = std.c.waitpid(@truncate(args[0].int), &status, options);
     if (args.len > 1) {
         ctx.setCallerVar(1, args.len, .{ .int = @intCast(status) });
     }
@@ -150,7 +152,7 @@ fn native_pcntl_exec(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
 
 fn native_pcntl_alarm(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .int = 0 });
-    const prev = alarm(@intCast(args[0].int));
+    const prev = alarm(@truncate(@as(u64, @bitCast(args[0].int))));
     return NativeResult.scalar(.{ .int = @intCast(prev) });
 }
 
@@ -161,10 +163,18 @@ pub fn releaseHandlers(vm: *VM) void {
     }
 }
 
+fn signalValueError(ctx: *NativeContext, comptime fmt: []const u8, args: anytype) RuntimeError {
+    const msg = try std.fmt.allocPrint(ctx.allocator, fmt, args);
+    defer ctx.allocator.free(msg);
+    try ctx.vm.setPendingException("ValueError", msg);
+    return error.RuntimeError;
+}
+
 fn native_pcntl_signal(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 2 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
+    if (args[0].int < 1) return signalValueError(ctx, "pcntl_signal(): Argument #1 ($signal) must be greater than or equal to 1", .{});
+    if (args[0].int >= MAX_SIG) return signalValueError(ctx, "pcntl_signal(): Argument #1 ($signal) must be less than {d}", .{MAX_SIG});
     const sig: usize = @intCast(args[0].int);
-    if (sig == 0 or sig >= MAX_SIG) return NativeResult.scalar(.{ .bool = false });
 
     // SIG_DFL (0), SIG_IGN (1) are the only special int values PHP uses
     if (args[1] == .int and (args[1].int == 0 or args[1].int == 1)) {
@@ -198,10 +208,10 @@ fn native_pcntl_signal(ctx: *NativeContext, args: []const Value) RuntimeError!Na
     return NativeResult.scalar(.{ .bool = true });
 }
 
-fn native_pcntl_signal_get_handler(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+fn native_pcntl_signal_get_handler(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .int = 0 });
+    if (args[0].int < 1 or args[0].int >= MAX_SIG) return signalValueError(ctx, "pcntl_signal_get_handler(): Argument #1 ($signal) must be between 1 and {d}", .{MAX_SIG - 1});
     const sig: usize = @intCast(args[0].int);
-    if (sig >= MAX_SIG) return NativeResult.scalar(.{ .int = 0 });
     if (signal_handlers[sig] == .null) return NativeResult.scalar(.{ .int = 0 }); // SIG_DFL
     return NativeResult.share(signal_handlers[sig]);
 }
