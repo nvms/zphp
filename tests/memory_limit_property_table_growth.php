@@ -3,6 +3,7 @@
 // storage has room, and memory_limit checks each doubling: decoding an
 // object of 128K keys runs out under 10M as in php
 ini_set('memory_limit', '10M');
+ini_set('log_errors', '0');
 register_shutdown_function(function () {
     // the exact request depends on what else the script holds
     $e = error_get_last();
