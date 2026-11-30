@@ -1,0 +1,29 @@
+#!/bin/bash
+# runs a command inside the php-src test sandbox: a container with no
+# network but loopback, capped memory and process count, as the calling
+# user, with the given directories mounted at their own paths. php-src's
+# tests signal and kill processes; run outside a container, a zphp bug in
+# that path reached the desktop session and logged the user out
+#
+#   tests/phpt/sandbox [--mount dir]... -- command args...
+#   MEMORY_MAX=size (4G), PIDS_MAX=n (4096), --build to rebuild the image
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+image=zphp-phpt-sandbox
+mounts=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --build) docker build -q -t "$image" "$here/sandbox.d" >/dev/null; shift ;;
+        --mount) mounts+=(-v "$(realpath "$2"):$(realpath "$2")"); shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || exit 0
+docker image inspect "$image" >/dev/null 2>&1 || docker build -q -t "$image" "$here/sandbox.d" >/dev/null
+exec docker run --rm --init --network none \
+    --memory "${MEMORY_MAX:-4G}" --memory-swap "${MEMORY_MAX:-4G}" --pids-limit "${PIDS_MAX:-4096}" \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp -e ZPHP_PHPT_SANDBOX=1 -e CI=1 \
+    ${JOBS:+-e JOBS="$JOBS"} ${ZPHP:+-e ZPHP="$ZPHP"} \
+    ${PDOTEST_DSN:+-e PDOTEST_DSN="$PDOTEST_DSN"} ${PDOTEST_USER:+-e PDOTEST_USER="$PDOTEST_USER"} ${PDOTEST_PASS:+-e PDOTEST_PASS="$PDOTEST_PASS"} \
+    "${mounts[@]}" -w "$PWD" "$image" "$@"
