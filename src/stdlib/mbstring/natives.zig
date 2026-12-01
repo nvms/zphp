@@ -2561,7 +2561,20 @@ fn mb_output_handler(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
     const encoding = gl.current_http_output_encoding;
     if (encoding == enc.pass) return NativeResult.share(args[0]);
     if (status & PHP_OUTPUT_HANDLER_START != 0) {
-        const send_default = vm.sapi_send_default_content_type and !vm.headers_sent;
+        // sapi_send_headers ran with the first output: the default content
+        // type went out and became the mimetype
+        if (vm.headers_sent and vm.sapi_send_default_content_type) {
+            vm.sapi_send_default_content_type = false;
+            if (vm.sapi_mimetype == null) {
+                const mimetype = globals.iniValue(vm, "default_mimetype") orelse "text/html";
+                const charset = globals.iniValue(vm, "default_charset") orelse "UTF-8";
+                vm.sapi_mimetype = if (charset.len > 0 and std.ascii.startsWithIgnoreCase(mimetype, "text/"))
+                    try std.mem.concat(vm.allocator, u8, &.{ mimetype, "; charset=", charset })
+                else
+                    try vm.allocator.dupe(u8, mimetype);
+            }
+        }
+        const send_default = vm.sapi_send_default_content_type;
         var matched = false;
         if (vm.sapi_mimetype) |m| if (gl.http_output_conv_mimetypes) |pattern| {
             matched = @import("../pcre.zig").simpleMatch(ctx, pattern, m, true) catch false;

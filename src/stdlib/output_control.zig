@@ -423,7 +423,7 @@ pub fn endAll(vm: *VM) RuntimeError!void {
 }
 
 fn internalAlias(name: []const u8) bool {
-    inline for (.{ "ob_gzhandler", "ob_iconv_handler", "mb_output_handler" }) |alias| {
+    inline for (.{ "ob_gzhandler", "ob_iconv_handler" }) |alias| {
         if (std.mem.eql(u8, name, alias)) return true;
     }
     return false;
@@ -470,7 +470,7 @@ fn native_ob_start(ctx: *NativeContext, args: []const Value) RuntimeError!Native
     level.buffer_size = initialSize(level.chunk_size);
     if (handler == .string and internalAlias(handler.string.bytes())) {
         // a name an extension registered as an internal handler: zlib's
-        // compression, and the charset conversions of iconv and mbstring,
+        // compression and the charset conversion of iconv,
         // which pass the output through unchanged here
         level.name = try vm.allocator.dupe(u8, handler.string.bytes());
         if (std.mem.eql(u8, level.name, "ob_gzhandler")) try zlibHandlerInit(vm, &level);
@@ -565,6 +565,25 @@ pub fn startZlib(vm: *VM, name: []const u8, chunk: usize, flags: u32) RuntimeErr
     }
     try push(vm, &level);
     return true;
+}
+
+// php_request_startup: output_handler starts the named handler, otherwise
+// output_buffering a default buffer of that many bytes (1 meaning unlimited)
+pub fn requestStartup(vm: *VM) RuntimeError!void {
+    const handler = vm.iniText("output_handler");
+    const buffering = std.fmt.parseInt(i64, std.mem.trim(u8, vm.iniText("output_buffering"), " \t"), 10) catch blk: {
+        // OnUpdateLong reads "On" and "Off" as numbers too
+        const t = vm.iniText("output_buffering");
+        break :blk if (std.ascii.eqlIgnoreCase(t, "on")) @as(i64, 1) else 0;
+    };
+    var ctx = vm.makeContext(null);
+    if (handler.len > 0) {
+        const name = try Value.String.create(vm.allocator, handler);
+        defer name.release();
+        try startUser(&ctx, .{ .string = name }, 0, std_flags);
+    } else if (buffering != 0) {
+        try startUser(&ctx, .null, if (buffering > 1) @intCast(buffering) else 0, std_flags);
+    }
 }
 
 // php_output_start_user for a handler named in the ini (zlib.output_handler)
