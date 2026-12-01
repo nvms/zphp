@@ -61,8 +61,17 @@ echo 1000 > /proc/self/oom_score_adj 2>/dev/null
 # 8 MB (a few memory-limit tests print 4 MB) a test has failed anyway, and
 # the pipe closing stops it. a test blocked on a socket uses no cpu, so wall
 # time is capped too
-timeout -k 5 120 "$ZPHP" "\$@" | head -c 8388608
-exit \${PIPESTATUS[0]}
+# a test that stops a zphp it started (a -S server) signals this wrapper:
+# the signal is passed on, or the server outlives the test holding its pipes
+# until the wall-time cap. an explicit stdin, since a background job's
+# defaults to /dev/null
+timeout -k 5 120 "$ZPHP" "\$@" 0<&0 > >(head -c 8388608) &
+child=\$!
+trap 'kill -TERM \$child 2>/dev/null' TERM INT HUP
+wait \$child; status=\$?
+# a trapped signal interrupts wait: wait again for the real status
+while kill -0 \$child 2>/dev/null; do wait \$child; status=\$?; done
+exit \$status
 WRAP
 chmod +x "$work/zphp"
 

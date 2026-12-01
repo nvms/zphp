@@ -4,7 +4,7 @@
 # the container they reach only the run itself
 FROM ubuntu:26.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        php-cli git ca-certificates procps locales tzdata tzdata-legacy netbase file \
+        php-cli python3 git ca-certificates procps locales tzdata tzdata-legacy netbase file \
         libpcre2-dev libsqlite3-dev zlib1g-dev libmysqlclient-dev libpq-dev libssl-dev \
         libnghttp2-dev libcurl4-openssl-dev libxml2-dev libicu-dev libgmp-dev libgd-dev \
         libsodium-dev libldap2-dev libjitterentropy3-dev libzstd-dev \
