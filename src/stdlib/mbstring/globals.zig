@@ -481,6 +481,12 @@ pub fn moduleStartup(vm: *VM, stage: Stage) RuntimeError!void {
     g.started = true;
     for (ini_entries) |entry| {
         if (ini_config.get(entry[0])) |value| {
+            // the encoding settings are deprecated whenever given, even empty
+            if (std.mem.eql(u8, entry[0], "mbstring.http_input") or std.mem.eql(u8, entry[0], "mbstring.http_output") or std.mem.eql(u8, entry[0], "mbstring.internal_encoding")) {
+                const msg = try std.fmt.allocPrint(vm.allocator, "PHP Startup: Use of {s} is deprecated", .{entry[0]});
+                defer vm.allocator.free(msg);
+                try vm.raiseErrorAt(8192, msg, .{ .file = "Unknown", .line = 0 });
+            }
             if (try iniUpdate(vm, stage, entry[0], value)) continue;
         }
         _ = try iniUpdate(vm, stage, entry[0], entry[1]);
