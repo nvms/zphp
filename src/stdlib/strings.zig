@@ -83,82 +83,11 @@ fn substr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 
 const ReplaceResult = struct { str: Value.String, count: i64 };
 
-fn replaceOne(ctx: *NativeContext, subject: []const u8, search: []const u8, replace: []const u8) !ReplaceResult {
-    if (search.len == 0) return .{ .str = try Value.String.create(ctx.allocator, subject), .count = 0 };
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    errdefer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    var cnt: i64 = 0;
-    while (i < subject.len) {
-        if (i + search.len <= subject.len and std.mem.eql(u8, subject[i .. i + search.len], search)) {
-            try buf.appendSlice(ctx.allocator, replace);
-            i += search.len;
-            cnt += 1;
-        } else {
-            try buf.append(ctx.allocator, subject[i]);
-            i += 1;
-        }
-    }
-    const s = try buf.toOwnedSlice(ctx.allocator);
-    return .{ .str = try Value.String.adopt(ctx.allocator, s), .count = cnt };
-}
 
-fn strReplaceOnSingle(ctx: *NativeContext, search: Value, replace: Value, subject: []const u8, total_count: *i64) !Value.String {
-    if (search == .array) {
-        var result = try Value.String.create(ctx.allocator, subject);
-        errdefer result.release();
-        for (search.array.entries.items, 0..) |entry, idx| {
-            const needle = if (entry.value == .string) entry.value.string.bytes() else continue;
-            const replacement = if (replace == .array) blk: {
-                break :blk if (idx < replace.array.entries.items.len)
-                    (if (replace.array.entries.items[idx].value == .string) replace.array.entries.items[idx].value.string.bytes() else "")
-                else
-                    "";
-            } else if (replace == .string) replace.string.bytes() else "";
-            const r = try replaceOne(ctx, result.bytes(), needle, replacement);
-            result.release();
-            result = r.str;
-            total_count.* += r.count;
-        }
-        return result;
-    }
-    const s = if (search == .string) search.string.bytes() else return try Value.String.create(ctx.allocator, subject);
-    const rep = if (replace == .string) replace.string.bytes() else "";
-    const r = try replaceOne(ctx, subject, s, rep);
-    total_count.* += r.count;
-    return r.str;
-}
 
 const default_trim_chars = " \x0c\t\n\r\x0b\x00";
 
-// build the trim char set, expanding `a..b` ranges
-fn buildTrimSet(chars: []const u8) [256]bool {
-    var set: [256]bool = @splat(false);
-    var i: usize = 0;
-    while (i < chars.len) {
-        if (i + 3 < chars.len and chars[i + 1] == '.' and chars[i + 2] == '.') {
-            const lo = chars[i];
-            const hi = chars[i + 3];
-            if (lo <= hi) {
-                var c: usize = lo;
-                while (c <= hi) : (c += 1) set[c] = true;
-                i += 4;
-                continue;
-            }
-        }
-        set[chars[i]] = true;
-        i += 1;
-    }
-    return set;
-}
 
-fn trimWithSet(s: []const u8, set: [256]bool, left: bool, right: bool) []const u8 {
-    var lo: usize = 0;
-    var hi: usize = s.len;
-    if (left) while (lo < hi and set[s[lo]]) : (lo += 1) {};
-    if (right) while (hi > lo and set[s[hi - 1]]) : (hi -= 1) {};
-    return s[lo..hi];
-}
 
 fn strtolower(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.literal("");
@@ -281,31 +210,6 @@ fn native_str_split(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
     return NativeResult.borrowed(.{ .array = arr });
 }
 
-fn substrReplaceOne(ctx: *NativeContext, s: []const u8, replacement: []const u8, start_in: i64, len_opt: ?i64) !Value.String {
-    const slen: i64 = @intCast(s.len);
-    var start = start_in;
-    if (start < 0) start = @max(0, slen + start);
-    if (start > slen) start = slen;
-    const ustart: usize = @intCast(start);
-
-    var end: usize = s.len;
-    if (len_opt) |length| {
-        if (length < 0) {
-            end = @intCast(@max(0, slen + length));
-            if (end < ustart) end = ustart;
-        } else {
-            end = @min(s.len, ustart + @as(usize, @intCast(@max(0, length))));
-        }
-    }
-
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    try buf.appendSlice(ctx.allocator, s[0..ustart]);
-    try buf.appendSlice(ctx.allocator, replacement);
-    if (end < s.len) try buf.appendSlice(ctx.allocator, s[end..]);
-    const result = try buf.toOwnedSlice(ctx.allocator);
-    return Value.String.adopt(ctx.allocator, result);
-}
 
 fn native_addslashes(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.literal("");
@@ -328,23 +232,6 @@ fn native_addslashes(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, result));
 }
 
-fn appendCodepoint(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, code: u32) !void {
-    if (code < 0x80) {
-        try buf.append(allocator, @intCast(code));
-    } else if (code < 0x800) {
-        try buf.append(allocator, @intCast(0xC0 | (code >> 6)));
-        try buf.append(allocator, @intCast(0x80 | (code & 0x3F)));
-    } else if (code < 0x10000) {
-        try buf.append(allocator, @intCast(0xE0 | (code >> 12)));
-        try buf.append(allocator, @intCast(0x80 | ((code >> 6) & 0x3F)));
-        try buf.append(allocator, @intCast(0x80 | (code & 0x3F)));
-    } else if (code < 0x110000) {
-        try buf.append(allocator, @intCast(0xF0 | (code >> 18)));
-        try buf.append(allocator, @intCast(0x80 | ((code >> 12) & 0x3F)));
-        try buf.append(allocator, @intCast(0x80 | ((code >> 6) & 0x3F)));
-        try buf.append(allocator, @intCast(0x80 | (code & 0x3F)));
-    }
-}
 
 fn native_hex2bin(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.scalar(.{ .bool = false });
@@ -390,30 +277,6 @@ fn native_bin2hex(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, buf));
 }
 
-fn native_mb_str_split(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.scalar(.null);
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.scalar(.null);
-    const raw_len: i64 = if (args.len >= 2) Value.toInt(args[1]) else 1;
-    if (raw_len < 1) {
-        try ctx.vm.setPendingException("ValueError", "mb_str_split(): Argument #2 ($length) must be greater than 0");
-        return error.RuntimeError;
-    }
-    const chunk_len: usize = @intCast(raw_len);
-    var arr = try ctx.createArray();
-    if (s.len == 0) return NativeResult.borrowed(.{ .array = arr });
-    var i: usize = 0;
-    while (i < s.len) {
-        const start = i;
-        var taken: usize = 0;
-        while (taken < chunk_len and i < s.len) : (taken += 1) {
-            i = @min(s.len, i + utf8LeadLength(s[i]));
-        }
-        const part = try Value.String.create(ctx.allocator, s[start..i]);
-        defer part.release();
-        try arr.append(ctx.allocator, .{ .string = part });
-    }
-    return NativeResult.borrowed(.{ .array = arr });
-}
 
 fn native_mb_strlen(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.scalar(.{ .int = 0 });
@@ -427,212 +290,17 @@ fn native_mb_strlen(_: *NativeContext, args: []const Value) RuntimeError!NativeR
     return NativeResult.scalar(.{ .int = mbCharCount(s) });
 }
 
-fn native_mb_strtolower(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    return NativeResult.takeString(try utfCaseConvert(ctx, s, false));
-}
 
-fn native_mb_strtoupper(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    return NativeResult.takeString(try utfCaseConvert(ctx, s, true));
-}
 
-fn native_mb_convert_case(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string) return NativeResult.literal("");
-    const s = args[0].string.bytes();
-    const mode = Value.toInt(args[1]);
-    return switch (mode) {
-        0 => NativeResult.takeString(try utfCaseConvert(ctx, s, true)),
-        1 => NativeResult.takeString(try utfCaseConvert(ctx, s, false)),
-        2 => NativeResult.takeString(try utfTitleCase(ctx, s)),
-        else => NativeResult.share(args[0]),
-    };
-}
 
-// MB_CASE_TITLE the way php's mbstring does it: a character is title-cased
-// unless the last character that is not case-ignorable was cased, in which
-// case it is lower-cased
-fn utfTitleCase(ctx: *NativeContext, s: []const u8) !Value.String {
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    var in_word = false;
-    while (i < s.len) {
-        const step = utf8Step(s, i);
-        defer i += step.len;
-        if (!step.valid) {
-            try buf.append(ctx.allocator, '?');
-            continue;
-        }
-        const cp: u21 = if (step.len == 1) s[i] else std.unicode.utf8Decode(s[i .. i + step.len]) catch unreachable;
-        if (in_word) {
-            try appendCodepoint(&buf, ctx.allocator, caseLower(cp));
-        } else if (caseExpansionTitle(cp)) |seq| {
-            try buf.appendSlice(ctx.allocator, seq);
-        } else {
-            try appendCodepoint(&buf, ctx.allocator, unicodeToTitle(cp));
-        }
-        if (!caseIgnorable(cp)) in_word = isCased(cp);
-    }
-    return Value.String.adopt(ctx.allocator, try buf.toOwnedSlice(ctx.allocator));
-}
 
-// the titlecase mapping: uppercase except for the digraphs that have a
-// dedicated titlecase letter
-fn unicodeToTitle(cp: u21) u21 {
-    if (cp < 0x80) return std.ascii.toUpper(@intCast(cp));
-    return switch (cp) {
-        0x01C4...0x01C6 => 0x01C5,
-        0x01C7...0x01C9 => 0x01C8,
-        0x01CA...0x01CC => 0x01CB,
-        0x01F1...0x01F3 => 0x01F2,
-        else => unicodeToUpper(cp),
-    };
-}
 
-// titlecase mappings that expand to several characters
-fn caseExpansionTitle(cp: u21) ?[]const u8 {
-    return switch (cp) {
-        0x00DF => "Ss",
-        0xFB00 => "Ff",
-        0xFB01 => "Fi",
-        0xFB02 => "Fl",
-        0xFB03 => "Ffi",
-        0xFB04 => "Ffl",
-        0xFB05, 0xFB06 => "St",
-        0x0587 => "\xD4\xB5\xD6\x82",
-        else => caseExpansionUpper(cp),
-    };
-}
 
-fn caseLower(cp: u21) u21 {
-    return if (cp < 0x80) std.ascii.toLower(@intCast(cp)) else unicodeToLower(cp);
-}
 
-fn isCased(cp: u21) bool {
-    return unicodeToTitle(cp) != cp or caseLower(cp) != cp or caseExpansionUpper(cp) != null;
-}
 
-// Unicode's Case_Ignorable: marks, format characters, modifier letters and
-// symbols, and the word-internal punctuation (apostrophes, periods, colons)
-fn caseIgnorable(cp: u21) bool {
-    return switch (cp) {
-        '\'', '.', ':', '^', '`', 0xA8, 0xAD, 0xAF, 0xB4, 0xB7, 0xB8 => true,
-        0x02B0...0x036F, 0x0374, 0x0375, 0x037A, 0x0384, 0x0385, 0x0387 => true,
-        0x0483...0x0489, 0x0591...0x05BD, 0x05BF, 0x05C1, 0x05C2, 0x05C4, 0x05C5, 0x05C7, 0x05F4 => true,
-        0x0610...0x061A, 0x061C, 0x0640, 0x064B...0x065F, 0x0670, 0x06D6...0x06DD, 0x06DF...0x06E8, 0x06EA...0x06ED => true,
-        0x0900...0x0903, 0x093A...0x094F, 0x0951...0x0957, 0x0962, 0x0963 => true,
-        0x1AB0...0x1AFF, 0x1DC0...0x1DFF => true,
-        0x200B...0x200F, 0x2018, 0x2019, 0x2024, 0x2027, 0x202A...0x202E, 0x2060...0x2064, 0x2066...0x206F => true,
-        0x20D0...0x20FF, 0x2C7C, 0x2C7D, 0x3005, 0x3031...0x3035, 0x303B, 0x309B...0x309E, 0x30FC...0x30FE => true,
-        0xFE00...0xFE0F, 0xFE13, 0xFE20...0xFE2F, 0xFE52, 0xFE55, 0xFEFF, 0xFF07, 0xFF0E, 0xFF1A, 0xFF3E, 0xFF40, 0xFF70, 0xFF9E, 0xFF9F => true,
-        0xE0001, 0xE0020...0xE007F, 0xE0100...0xE01EF => true,
-        else => false,
-    };
-}
 
-fn native_mb_check_encoding(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.scalar(.{ .bool = true });
-    if (args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const s = args[0].string.bytes();
-    // encoding arg defaults to mb_internal_encoding (UTF-8)
-    var is_ascii = false;
-    if (args.len >= 2 and args[1] == .string) {
-        const enc = args[1].string.bytes();
-        // case-insensitive ASCII check
-        if (enc.len >= 5) {
-            var lo: [16]u8 = undefined;
-            const cap = @min(enc.len, lo.len);
-            for (enc[0..cap], 0..) |c, i| lo[i] = std.ascii.toLower(c);
-            const l = lo[0..cap];
-            if (std.mem.eql(u8, l, "ascii") or std.mem.eql(u8, l, "us-ascii") or std.mem.eql(u8, l, "7bit")) is_ascii = true;
-        }
-    }
-    if (is_ascii) {
-        for (s) |b| if (b >= 0x80) return NativeResult.scalar(.{ .bool = false });
-        return NativeResult.scalar(.{ .bool = true });
-    }
-    var i: usize = 0;
-    while (i < s.len) {
-        const byte = s[i];
-        if (byte < 0x80) {
-            i += 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(byte) catch return NativeResult.scalar(.{ .bool = false });
-        if (i + len > s.len) return NativeResult.scalar(.{ .bool = false });
-        _ = std.unicode.utf8Decode(s[i..][0..len]) catch return NativeResult.scalar(.{ .bool = false });
-        i += len;
-    }
-    return NativeResult.scalar(.{ .bool = true });
-}
 
-fn utfCaseConvert(ctx: *NativeContext, s: []const u8, to_upper: bool) !Value.String {
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    while (i < s.len) {
-        const byte = s[i];
-        if (byte < 0x80) {
-            try buf.append(ctx.allocator, if (to_upper) std.ascii.toUpper(byte) else std.ascii.toLower(byte));
-            i += 1;
-        } else {
-            // an ill-formed sequence decodes to '?', as php's mbstring does
-            const step = utf8Step(s, i);
-            if (!step.valid) {
-                try buf.append(ctx.allocator, '?');
-                i += step.len;
-                continue;
-            }
-            const len = step.len;
-            const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-                try buf.appendSlice(ctx.allocator, s[i .. i + len]);
-                i += len;
-                continue;
-            };
-            // expansion mappings: one codepoint to multiple codepoints
-            if (to_upper) {
-                if (caseExpansionUpper(cp)) |seq| {
-                    try buf.appendSlice(ctx.allocator, seq);
-                    i += len;
-                    continue;
-                }
-            }
-            const mapped = if (to_upper) unicodeToUpper(cp) else unicodeToLower(cp);
-            var enc: [4]u8 = undefined;
-            const enc_len = std.unicode.utf8Encode(mapped, &enc) catch {
-                try buf.appendSlice(ctx.allocator, s[i .. i + len]);
-                i += len;
-                continue;
-            };
-            try buf.appendSlice(ctx.allocator, enc[0..enc_len]);
-            i += len;
-        }
-    }
-    const result = try buf.toOwnedSlice(ctx.allocator);
-    return Value.String.adopt(ctx.allocator, result);
-}
 
-fn caseExpansionUpper(cp: u21) ?[]const u8 {
-    return switch (cp) {
-        0x00DF => "SS", // sharp s -> SS
-        0x0149 => "\xCA\xBCN", // n preceded by apostrophe
-        0x01F0 => "J\xCC\x8C", // j with caron
-        0x0390 => "\xCE\x99\xCC\x88\xCC\x81", // greek iota with dialytika tonos
-        0x03B0 => "\xCE\xA5\xCC\x88\xCC\x81", // greek upsilon with dialytika tonos
-        0x0587 => "\xD4\xB5\xD5\x92", // armenian small ligature ech yiwn
-        0xFB00 => "FF",
-        0xFB01 => "FI",
-        0xFB02 => "FL",
-        0xFB03 => "FFI",
-        0xFB04 => "FFL",
-        0xFB05 => "ST",
-        0xFB06 => "ST",
-        else => null,
-    };
-}
 
 fn unicodeToUpper(cp: u21) u21 {
     // latin-1 supplement: a-with-grave through o-with-diaeresis
@@ -712,61 +380,6 @@ pub fn unicodeToLower(cp: u21) u21 {
     return cp;
 }
 
-fn native_mb_detect_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const s = args[0].string.bytes();
-    // walk the candidate list in order and return the first encoding the
-    // input is valid for. matches PHP behavior - ASCII before UTF-8 in the
-    // candidate list will report ASCII for plain ASCII text
-    const Probe = struct {
-        fn isAscii(input: []const u8) bool {
-            for (input) |b| if (b > 0x7f) return false;
-            return true;
-        }
-        fn isUtf8(input: []const u8) bool {
-            var i: usize = 0;
-            while (i < input.len) {
-                const b = input[i];
-                if (b < 0x80) {
-                    i += 1;
-                    continue;
-                }
-                const len: usize = if ((b & 0xe0) == 0xc0) 2 else if ((b & 0xf0) == 0xe0) 3 else if ((b & 0xf8) == 0xf0) 4 else return false;
-                if (i + len > input.len) return false;
-                var j: usize = 1;
-                while (j < len) : (j += 1) if ((input[i + j] & 0xc0) != 0x80) return false;
-                i += len;
-            }
-            return true;
-        }
-        fn match(input: []const u8, candidate: []const u8) ?[]const u8 {
-            if (isAsciiEncoding(candidate)) {
-                if (isAscii(input)) return "ASCII";
-            } else if (isUtf8Encoding(candidate)) {
-                if (isUtf8(input)) return "UTF-8";
-            } else if (isLatin1Encoding(candidate)) {
-                return "ISO-8859-1";
-            }
-            return null;
-        }
-    };
-
-    if (args.len >= 2 and args[1] == .array) {
-        for (args[1].array.entries.items) |entry| {
-            if (entry.value == .string) {
-                if (Probe.match(s, entry.value.string.bytes())) |hit| return NativeResult.copyString(ctx.allocator, hit);
-            }
-        }
-        return NativeResult.scalar(.{ .bool = false });
-    }
-    if (args.len >= 2 and args[1] == .string) {
-        if (Probe.match(s, args[1].string.bytes())) |hit| return NativeResult.copyString(ctx.allocator, hit);
-        return NativeResult.scalar(.{ .bool = false });
-    }
-    if (Probe.isAscii(s)) return NativeResult.literal("ASCII");
-    if (Probe.isUtf8(s)) return NativeResult.literal("UTF-8");
-    return NativeResult.scalar(.{ .bool = false });
-}
 
 fn encodingMatches(name: []const u8, options: anytype) bool {
     var buf: [32]u8 = undefined;
@@ -1003,56 +616,7 @@ fn native_utf8_decode(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, try out.toOwnedSlice(ctx.allocator)));
 }
 
-fn convertVarEncoding(ctx: *NativeContext, val: Value, to: []const u8, from: []const u8, arg_num: usize) RuntimeError!NativeResult {
-    return switch (val) {
-        .string => try native_mb_convert_encoding(ctx, &.{ val, .{ .string = Value.String.borrowed(to) }, .{ .string = Value.String.borrowed(from) } }),
-        .object => blk: {
-            try @import("filesystem.zig").deprecatedDocref(ctx, "Passing an object for argument #{d} $vars to mb_convert_variables() is deprecated, call get_object_vars() first instead", .{arg_num});
-            if (ctx.vm.pending_exception != null) return error.RuntimeError;
-            break :blk NativeResult.borrowed(val);
-        },
-        .array => blk: {
-            const arr = try ctx.createArray();
-            for (val.array.entries.items) |e| {
-                const converted = try convertVarEncoding(ctx, e.value, to, from, arg_num);
-                defer if (converted.value == .string) converted.value.string.release();
-                try arr.set(ctx.allocator, e.key, converted.value);
-            }
-            break :blk NativeResult.borrowed(.{ .array = arr });
-        },
-        else => NativeResult.borrowed(val),
-    };
-}
 
-// mb_convert_variables(string $to, array|string $from, mixed &$var, mixed &...$vars):
-// converts the encoding of each var IN PLACE (by reference, recursing into
-// arrays) and returns the source encoding. Symfony Console's splitStringByWidth
-// calls this on its line array - without it, error rendering throws and cascades
-fn native_mb_convert_variables(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 3 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const to = args[0].string.bytes();
-    // $from may be a comma-separated candidate list or an array of candidates;
-    // take the first (detection among ASCII/UTF-8/Latin1 is near-identity anyway)
-    const from: []const u8 = blk: {
-        if (args[1] == .string) {
-            const s = args[1].string.bytes();
-            if (std.mem.indexOfScalar(u8, s, ',')) |c| break :blk std.mem.trim(u8, s[0..c], " ");
-            break :blk s;
-        }
-        if (args[1] == .array and args[1].array.entries.items.len > 0) {
-            const f = args[1].array.entries.items[0].value;
-            if (f == .string) break :blk f.string.bytes();
-        }
-        break :blk "UTF-8";
-    };
-    var i: usize = 2;
-    while (i < args.len) : (i += 1) {
-        const converted = try convertVarEncoding(ctx, args[i], to, from, i + 1);
-        defer if (converted.value == .string) converted.value.string.release();
-        ctx.setCallerVar(i, args.len, converted.value);
-    }
-    return NativeResult.copyString(ctx.allocator, from);
-}
 
 fn native_mb_convert_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
@@ -1270,26 +834,6 @@ fn native_mb_strrpos(_: *NativeContext, args: []const Value) RuntimeError!Native
     return NativeResult.scalar(.{ .bool = false });
 }
 
-fn native_mb_substr_count(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .int = 0 });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) {
-        try ctx.vm.setPendingException("ValueError", "mb_substr_count(): Argument #2 ($needle) must not be empty");
-        return error.RuntimeError;
-    }
-    var count: i64 = 0;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) {
-        if (std.mem.eql(u8, haystack[i .. i + needle.len], needle)) {
-            count += 1;
-            i += needle.len;
-        } else {
-            i += 1;
-        }
-    }
-    return NativeResult.scalar(.{ .int = count });
-}
 
 // mbfl_name2encoding: an encoding by its name, then its MIME name, then
 // its aliases, each matched case-insensitively
@@ -1318,459 +862,27 @@ pub fn mbInternalEncoding(ctx: *NativeContext) []const u8 {
     return mbEncodingByName(name) orelse "UTF-8";
 }
 
-fn native_mb_internal_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    // the names are the generated table's, which live as long as the program
-    if (args.len == 0 or args[0] == .null) return .{ .value = .{ .string = Value.String.borrowed(mbInternalEncoding(ctx)) } };
-    const name = try coerceToString(ctx, args[0]);
-    const found = mbEncodingByName(name) orelse {
-        const msg = try std.fmt.allocPrint(ctx.allocator, "mb_internal_encoding(): Argument #1 ($encoding) must be a valid encoding, \"{s}\" given", .{name});
-        defer ctx.allocator.free(msg);
-        try ctx.vm.setPendingException("ValueError", msg);
-        return error.RuntimeError;
-    };
-    ctx.vm.mb_internal_encoding = found;
-    return NativeResult.scalar(.{ .bool = true });
-}
 
-fn native_mb_substitute_character(_: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    return NativeResult.scalar(.{ .bool = true });
-}
 
-fn cjkWidth(cp: u21) usize {
-    // East Asian Wide / Fullwidth ranges (subset matching PHP's mb_strwidth)
-    if (cp >= 0x1100 and cp <= 0x115F) return 2; // Hangul Jamo
-    if (cp >= 0x2E80 and cp <= 0x303E) return 2; // CJK radicals, kangxi, ideo desc
-    if (cp >= 0x3041 and cp <= 0x33FF) return 2; // Hiragana, Katakana, Bopomofo, etc.
-    if (cp >= 0x3400 and cp <= 0x4DBF) return 2; // CJK Ext A
-    if (cp >= 0x4E00 and cp <= 0x9FFF) return 2; // CJK Unified Ideographs
-    if (cp >= 0xA000 and cp <= 0xA4CF) return 2; // Yi
-    if (cp >= 0xAC00 and cp <= 0xD7A3) return 2; // Hangul Syllables
-    if (cp >= 0xF900 and cp <= 0xFAFF) return 2; // CJK Compatibility Ideographs
-    if (cp >= 0xFE30 and cp <= 0xFE4F) return 2; // CJK Compatibility Forms
-    if (cp >= 0xFF00 and cp <= 0xFF60) return 2; // Fullwidth Forms
-    if (cp >= 0xFFE0 and cp <= 0xFFE6) return 2; // Fullwidth signs
-    if (cp >= 0x20000 and cp <= 0x2FFFD) return 2; // CJK Ext B-F
-    if (cp >= 0x30000 and cp <= 0x3FFFD) return 2;
-    return 1;
-}
 
-fn native_mb_strwidth(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0 or args[0] != .string) return NativeResult.scalar(.{ .int = 0 });
-    const s = args[0].string.bytes();
-    var width: i64 = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        if (i + len > s.len) {
-            width += 1;
-            i += 1;
-            continue;
-        }
-        const cp = std.unicode.utf8Decode(s[i .. i + len]) catch {
-            width += 1;
-            i += 1;
-            continue;
-        };
-        width += @intCast(cjkWidth(cp));
-        i += len;
-    }
-    return NativeResult.scalar(.{ .int = width });
-}
 
-fn parseEntityMap(arr: *PhpArray) ?[4]i64 {
-    if (arr.entries.items.len < 4) return null;
-    var out: [4]i64 = .{ 0, 0, 0, 0 };
-    for (arr.entries.items[0..4], 0..) |entry, i| out[i] = Value.toInt(entry.value);
-    return out;
-}
 
-fn native_mb_encode_numericentity(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .array) return if (args.len > 0) NativeResult.share(args[0]) else NativeResult.literal("");
-    const s = args[0].string.bytes();
-    const map = parseEntityMap(args[1].array) orelse return NativeResult.share(args[0]);
-    const hex = args.len >= 4 and args[3].isTruthy();
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    while (i < s.len) {
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        if (i + len > s.len) {
-            try buf.append(ctx.allocator, s[i]);
-            i += 1;
-            continue;
-        }
-        const cp = std.unicode.utf8Decode(s[i .. i + len]) catch {
-            try buf.append(ctx.allocator, s[i]);
-            i += 1;
-            continue;
-        };
-        const cp_i: i64 = @intCast(cp);
-        if (cp_i >= map[0] and cp_i <= map[1]) {
-            const value = (cp_i - map[2]) & map[3];
-            var num_buf: [32]u8 = undefined;
-            const written = if (hex)
-                std.fmt.bufPrint(&num_buf, "&#x{X};", .{value}) catch null
-            else
-                std.fmt.bufPrint(&num_buf, "&#{d};", .{value}) catch null;
-            if (written) |w| {
-                try buf.appendSlice(ctx.allocator, w);
-            } else {
-                try buf.appendSlice(ctx.allocator, s[i .. i + len]);
-                i += len;
-                continue;
-            }
-        } else {
-            try buf.appendSlice(ctx.allocator, s[i .. i + len]);
-        }
-        i += len;
-    }
-    const out = try buf.toOwnedSlice(ctx.allocator);
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, out));
-}
 
-fn native_mb_decode_numericentity(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .array) return if (args.len > 0) NativeResult.share(args[0]) else NativeResult.literal("");
-    const s = args[0].string.bytes();
-    const map = parseEntityMap(args[1].array) orelse return NativeResult.share(args[0]);
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] == '&' and i + 1 < s.len and s[i + 1] == '#') {
-            var j = i + 2;
-            const is_hex = j < s.len and (s[j] == 'x' or s[j] == 'X');
-            if (is_hex) j += 1;
-            const num_start = j;
-            while (j < s.len) : (j += 1) {
-                const c = s[j];
-                const ok = if (is_hex) std.ascii.isHex(c) else std.ascii.isDigit(c);
-                if (!ok) break;
-            }
-            if (j > num_start and j < s.len and s[j] == ';') {
-                const base: u8 = if (is_hex) 16 else 10;
-                const value = std.fmt.parseInt(i64, s[num_start..j], base) catch {
-                    try buf.append(ctx.allocator, s[i]);
-                    i += 1;
-                    continue;
-                };
-                const cp_i = (value & map[3]) + map[2];
-                if (cp_i >= map[0] and cp_i <= map[1] and cp_i >= 0 and cp_i <= 0x10FFFF) {
-                    var enc: [4]u8 = undefined;
-                    const elen = std.unicode.utf8Encode(@intCast(cp_i), &enc) catch 0;
-                    if (elen > 0) {
-                        try buf.appendSlice(ctx.allocator, enc[0..elen]);
-                        i = j + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        try buf.append(ctx.allocator, s[i]);
-        i += 1;
-    }
-    const out = try buf.toOwnedSlice(ctx.allocator);
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, out));
-}
 
-fn native_mb_chr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.scalar(.{ .bool = false });
-    const cp_int = Value.toInt(args[0]);
-    if (cp_int < 0 or cp_int > 0x10FFFF) return NativeResult.scalar(.{ .bool = false });
-    const cp: u21 = @intCast(cp_int);
-    var buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(cp, &buf) catch return NativeResult.scalar(.{ .bool = false });
-    const out = try ctx.allocator.dupe(u8, buf[0..n]);
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, out));
-}
 
-fn native_mb_ord(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const s = args[0].string.bytes();
-    if (s.len == 0) {
-        try ctx.vm.setPendingException("ValueError", "mb_ord(): Argument #1 ($string) must not be empty");
-        return error.RuntimeError;
-    }
-    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return NativeResult.scalar(.{ .bool = false });
-    if (len > s.len) return NativeResult.scalar(.{ .bool = false });
-    const cp = std.unicode.utf8Decode(s[0..len]) catch return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .int = @intCast(cp) });
-}
 
-fn lowerCpUtf8(s: []const u8, i: usize) struct { cp: u21, len: usize } {
-    const b = s[i];
-    if (b < 0x80) return .{ .cp = std.ascii.toLower(b), .len = 1 };
-    const len = std.unicode.utf8ByteSequenceLength(b) catch return .{ .cp = b, .len = 1 };
-    if (i + len > s.len) return .{ .cp = b, .len = 1 };
-    const cp = std.unicode.utf8Decode(s[i .. i + len]) catch return .{ .cp = b, .len = 1 };
-    return .{ .cp = unicodeToLower(cp), .len = len };
-}
 
-fn matchAtCi(haystack: []const u8, hi: usize, needle: []const u8) bool {
-    var ni: usize = 0;
-    var hj: usize = hi;
-    while (ni < needle.len) {
-        if (hj >= haystack.len) return false;
-        const h = lowerCpUtf8(haystack, hj);
-        const n = lowerCpUtf8(needle, ni);
-        if (h.cp != n.cp) return false;
-        hj += h.len;
-        ni += n.len;
-    }
-    return true;
-}
 
-fn byteToCharPos(s: []const u8, byte_pos: usize) i64 {
-    var i: usize = 0;
-    var c: i64 = 0;
-    while (i < byte_pos and i < s.len) {
-        i += utf8CharLen(s[i]);
-        c += 1;
-    }
-    return c;
-}
 
-fn native_mb_stripos(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) return NativeResult.scalar(.{ .bool = false });
-    const start_char: i64 = if (args.len >= 3) Value.toInt(args[2]) else 0;
-    var byte_offset: usize = 0;
-    var c: i64 = 0;
-    while (byte_offset < haystack.len and c < start_char) {
-        byte_offset += utf8CharLen(haystack[byte_offset]);
-        c += 1;
-    }
-    var i = byte_offset;
-    while (i < haystack.len) {
-        if (matchAtCi(haystack, i, needle)) return NativeResult.scalar(.{ .int = byteToCharPos(haystack, i) });
-        i += utf8CharLen(haystack[i]);
-    }
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-fn native_mb_strripos(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) return NativeResult.scalar(.{ .bool = false });
-    // walk to the end recording the last case-insensitive match position
-    var last: ?usize = null;
-    var i: usize = 0;
-    while (i < haystack.len) {
-        if (matchAtCi(haystack, i, needle)) last = i;
-        i += utf8CharLen(haystack[i]);
-    }
-    if (last) |bi| return NativeResult.scalar(.{ .int = byteToCharPos(haystack, bi) });
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-fn native_mb_strstr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) return NativeResult.scalar(.{ .bool = false });
-    const before: bool = if (args.len >= 3) Value.isTruthy(args[2]) else false;
-    if (std.mem.indexOf(u8, haystack, needle)) |pos| {
-        const slice = if (before) haystack[0..pos] else haystack[pos..];
-        return NativeResult.copyString(ctx.allocator, slice);
-    }
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-fn native_mb_stristr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) return NativeResult.scalar(.{ .bool = false });
-    const before: bool = if (args.len >= 3) Value.isTruthy(args[2]) else false;
-    var i: usize = 0;
-    while (i < haystack.len) : (i += utf8CharLen(haystack[i])) {
-        if (matchAtCi(haystack, i, needle)) {
-            const slice = if (before) haystack[0..i] else haystack[i..];
-            return NativeResult.copyString(ctx.allocator, slice);
-        }
-    }
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-// last-occurrence variant of mb_strstr. PHP: mb_strrchr(haystack, needle, before=false)
-// returns the slice starting at the LAST occurrence of needle (or the part
-// before it when $before_needle=true). only the first character of $needle
-// is used in PHP. case-sensitive
-fn native_mb_strrchr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) return NativeResult.scalar(.{ .bool = false });
-    const nch_len = utf8CharLen(needle[0]);
-    if (nch_len > needle.len) return NativeResult.scalar(.{ .bool = false });
-    const before: bool = if (args.len >= 3) Value.isTruthy(args[2]) else false;
-    var last: ?usize = null;
-    var i: usize = 0;
-    while (i < haystack.len) {
-        const cl = utf8CharLen(haystack[i]);
-        if (cl == nch_len and i + cl <= haystack.len and std.mem.eql(u8, haystack[i .. i + cl], needle[0..nch_len])) {
-            last = i;
-        }
-        i += cl;
-    }
-    if (last) |pos| {
-        const slice = if (before) haystack[0..pos] else haystack[pos..];
-        return NativeResult.copyString(ctx.allocator, slice);
-    }
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-// trim string to a maximum display width and optionally append a marker.
-// PHP weighs CJK / full-width chars as 2 and everything else as 1; we use a
-// simplified East Asian Wide range that covers CJK ideographs, hangul, and
-// the basic emoji range - close enough for the common case
-fn eastAsianWidth(cp: u32) u8 {
-    if (cp < 0x1100) return 1;
-    if ((cp >= 0x1100 and cp <= 0x115F) // Hangul Jamo
-    or (cp >= 0x2E80 and cp <= 0x303E) // CJK Radicals, Kangxi
-    or (cp >= 0x3041 and cp <= 0x33FF) // Hiragana, Katakana, CJK
-    or (cp >= 0x3400 and cp <= 0x4DBF) // CJK Ext A
-    or (cp >= 0x4E00 and cp <= 0x9FFF) // CJK Unified
-    or (cp >= 0xA000 and cp <= 0xA4CF) // Yi
-    or (cp >= 0xAC00 and cp <= 0xD7A3) // Hangul Syllables
-    or (cp >= 0xF900 and cp <= 0xFAFF) // CJK Compat Ideographs
-    or (cp >= 0xFE30 and cp <= 0xFE4F) // CJK Compat Forms
-    or (cp >= 0xFF00 and cp <= 0xFF60) // Fullwidth ASCII
-    or (cp >= 0xFFE0 and cp <= 0xFFE6) // Fullwidth signs
-    or (cp >= 0x1F300 and cp <= 0x1FAFF) // Emoji / Symbols
-    or (cp >= 0x20000 and cp <= 0x2FFFD) // CJK Ext B-F
-    or (cp >= 0x30000 and cp <= 0x3FFFD)) return 2; // CJK Ext G+
-    return 1;
-}
 
-fn decodeUtf8(s: []const u8, i: usize) struct { cp: u32, len: usize } {
-    if (i >= s.len) return .{ .cp = 0, .len = 0 };
-    const b0 = s[i];
-    if (b0 < 0x80) return .{ .cp = b0, .len = 1 };
-    if (b0 < 0xC0) return .{ .cp = b0, .len = 1 }; // invalid lead - treat as 1
-    if (b0 < 0xE0) {
-        if (i + 1 >= s.len) return .{ .cp = b0, .len = 1 };
-        return .{ .cp = (@as(u32, b0 & 0x1F) << 6) | (s[i + 1] & 0x3F), .len = 2 };
-    }
-    if (b0 < 0xF0) {
-        if (i + 2 >= s.len) return .{ .cp = b0, .len = 1 };
-        return .{ .cp = (@as(u32, b0 & 0x0F) << 12) | (@as(u32, s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F), .len = 3 };
-    }
-    if (i + 3 >= s.len) return .{ .cp = b0, .len = 1 };
-    return .{ .cp = (@as(u32, b0 & 0x07) << 18) | (@as(u32, s[i + 1] & 0x3F) << 12) | (@as(u32, s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F), .len = 4 };
-}
 
-fn native_mb_strimwidth(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 3 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const s = args[0].string.bytes();
-    const start: i64 = Value.toInt(args[1]);
-    const max_width: i64 = Value.toInt(args[2]);
-    if (max_width <= 0) return NativeResult.literal("");
-    const marker = if (args.len >= 4 and args[3] == .string) args[3].string.bytes() else "";
-
-    // marker width
-    var marker_w: i64 = 0;
-    {
-        var mi: usize = 0;
-        while (mi < marker.len) {
-            const d = decodeUtf8(marker, mi);
-            marker_w += eastAsianWidth(d.cp);
-            mi += d.len;
-        }
-    }
-
-    // skip 'start' chars (chars, not bytes; matches PHP byte-positional? actually
-    // PHP mb_strimwidth's start is in chars under the given encoding)
-    var bi: usize = 0;
-    {
-        var skipped: i64 = 0;
-        while (skipped < start and bi < s.len) {
-            const d = decodeUtf8(s, bi);
-            bi += d.len;
-            skipped += 1;
-        }
-    }
-
-    var out = std.ArrayListUnmanaged(u8).empty;
-    defer out.deinit(ctx.allocator);
-    const target = max_width - marker_w;
-    // first try to fit without the marker
-    var probe = bi;
-    var probe_w: i64 = 0;
-    while (probe < s.len) {
-        const d = decodeUtf8(s, probe);
-        probe_w += eastAsianWidth(d.cp);
-        if (probe_w > max_width) break;
-        probe += d.len;
-    }
-    if (probe == s.len) {
-        try out.appendSlice(ctx.allocator, s[bi..]);
-    } else {
-        var ti = bi;
-        var tw: i64 = 0;
-        while (ti < s.len) {
-            const d = decodeUtf8(s, ti);
-            const next_w = tw + eastAsianWidth(d.cp);
-            if (next_w > target) break;
-            try out.appendSlice(ctx.allocator, s[ti .. ti + d.len]);
-            tw = next_w;
-            ti += d.len;
-        }
-        try out.appendSlice(ctx.allocator, marker);
-    }
-    const owned = try out.toOwnedSlice(ctx.allocator);
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, owned));
-}
-
-fn native_mb_strcut(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0 or args[0] != .string) return NativeResult.literal("");
-    const s = args[0].string.bytes();
-    var start: i64 = if (args.len >= 2) Value.toInt(args[1]) else 0;
-    if (start < 0) start = @max(0, @as(i64, @intCast(s.len)) + start);
-    var ustart: usize = @intCast(@min(start, @as(i64, @intCast(s.len))));
-    // align to leading byte
-    while (ustart < s.len and (s[ustart] & 0xC0) == 0x80) ustart += 1;
-    var end: usize = s.len;
-    if (args.len >= 3 and args[2] != .null) {
-        const len: i64 = Value.toInt(args[2]);
-        if (len < 0) {
-            const e_signed = @as(i64, @intCast(s.len)) + len;
-            end = @intCast(@max(@as(i64, @intCast(ustart)), e_signed));
-        } else {
-            const e = ustart + @as(usize, @intCast(len));
-            end = @min(e, s.len);
-        }
-        // align end to leading byte (don't split a multibyte char)
-        while (end > ustart and end < s.len and (s[end] & 0xC0) == 0x80) end -= 1;
-    }
-    if (end <= ustart) return NativeResult.literal("");
-    return NativeResult.copyString(ctx.allocator, s[ustart..end]);
-}
-
-fn native_mb_encoding_aliases(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const enc = args[0].string.bytes();
-    var lower_buf: [32]u8 = undefined;
-    if (enc.len > lower_buf.len) return NativeResult.scalar(.{ .bool = false });
-    for (enc, 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
-    const e = lower_buf[0..enc.len];
-    const arr = try ctx.createArray();
-    // small known-alias table covering encodings zphp actually surfaces
-    if (std.mem.eql(u8, e, "utf-8") or std.mem.eql(u8, e, "utf8")) {
-        try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("utf8") });
-    } else if (std.mem.eql(u8, e, "ascii") or std.mem.eql(u8, e, "us-ascii")) {
-        try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("ANSI_X3.4-1968") });
-        try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("iso-ir-6") });
-    } else if (std.mem.eql(u8, e, "iso-8859-1") or std.mem.eql(u8, e, "latin1")) {
-        try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("ISO_8859-1") });
-        try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("latin1") });
-    }
-    return NativeResult.borrowed(.{ .array = arr });
-}
 
 // mbstring's encodings in mb_list_encodings() order
 pub const mb_encoding_names = [_][]const u8{
@@ -1798,64 +910,8 @@ pub fn mbEncodingKnown(name: []const u8) bool {
     return false;
 }
 
-fn native_mb_list_encodings(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const arr = try ctx.createArray();
-    // mirrors PHP 8.4's mb_list_encodings() output, in the same order.
-    // zphp doesn't actually transcode most of these - it lists them so feature
-    // detection in libraries (intl, symfony, wp) finds the names it expects
-    for (mb_encoding_names) |n| try arr.append(ctx.allocator, .{ .string = Value.String.borrowed(n) });
-    return NativeResult.borrowed(.{ .array = arr });
-}
 
-fn native_mb_str_pad(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    if (args.len < 2 or args[0] != .string) return NativeResult.share(args[0]);
-    const s = args[0].string.bytes();
-    const target_chars: i64 = Value.toInt(args[1]);
-    const pad_str: []const u8 = if (args.len >= 3 and args[2] == .string) args[2].string.bytes() else " ";
-    const pad_type: i64 = if (args.len >= 4) Value.toInt(args[3]) else 1; // STR_PAD_RIGHT
-    if (pad_str.len == 0 or target_chars <= 0) return NativeResult.share(args[0]);
 
-    var s_chars: i64 = 0;
-    var i: usize = 0;
-    while (i < s.len) : (i += utf8CharLen(s[i])) s_chars += 1;
-    if (s_chars >= target_chars) return NativeResult.share(args[0]);
-    const pad_needed: i64 = target_chars - s_chars;
-
-    var pad_chars: i64 = 0;
-    var pi: usize = 0;
-    while (pi < pad_str.len) : (pi += utf8CharLen(pad_str[pi])) pad_chars += 1;
-    if (pad_chars == 0) return NativeResult.share(args[0]);
-
-    const left_chars: i64 = switch (pad_type) {
-        0 => pad_needed, // STR_PAD_LEFT
-        2 => @divFloor(pad_needed, 2), // STR_PAD_BOTH
-        else => 0,
-    };
-    const right_chars: i64 = pad_needed - left_chars;
-
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-
-    try appendPadChars(ctx, &buf, pad_str, left_chars);
-    try buf.appendSlice(ctx.allocator, s);
-    try appendPadChars(ctx, &buf, pad_str, right_chars);
-
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, try buf.toOwnedSlice(ctx.allocator)));
-}
-
-fn appendPadChars(ctx: *NativeContext, buf: *std.ArrayListUnmanaged(u8), pad_str: []const u8, count: i64) !void {
-    var produced: i64 = 0;
-    var pi: usize = 0;
-    while (produced < count) {
-        if (pi >= pad_str.len) pi = 0;
-        const cl = utf8CharLen(pad_str[pi]);
-        const end = @min(pi + cl, pad_str.len);
-        try buf.appendSlice(ctx.allocator, pad_str[pi..end]);
-        pi += cl;
-        produced += 1;
-    }
-}
 
 fn utf8CharLen(byte: u8) usize {
     if (byte < 0x80) return 1;
@@ -1968,11 +1024,6 @@ fn native_base64_decode(ctx: *NativeContext, args: []const Value) RuntimeError!N
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, buf));
 }
 
-fn decodeUuChar(c: u8) u8 {
-    // backtick = 0; otherwise (c - 0x20) & 0x3f
-    if (c == 0x60) return 0;
-    return (c - 0x20) & 0x3f;
-}
 
 fn native_urlencode(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.literal("");
@@ -2235,17 +1286,6 @@ fn sanitizeUtf8(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
-// the byte count php's mbstring assigns a UTF-8 lead byte when it splits a
-// string without decoding it (mb_str_split); stray continuation bytes and
-// bytes that can never start a sequence stand alone
-fn utf8LeadLength(byte: u8) usize {
-    return switch (byte) {
-        0xC2...0xDF => 2,
-        0xE0...0xEF => 3,
-        0xF0...0xF4 => 4,
-        else => 1,
-    };
-}
 
 // one character of s at i, decoded the way php's mbstring does (the WHATWG
 // rules): a well-formed sequence, or the maximal ill-formed prefix of one,
@@ -2283,91 +1323,10 @@ fn native_strrev(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, buf));
 }
 
-fn toLowerBuf(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
-    const buf = try allocator.alloc(u8, s.len);
-    for (s, 0..) |c, i| buf[i] = std.ascii.toLower(c);
-    return buf;
-}
 
-fn strrposImpl(haystack: []const u8, needle: []const u8, args: []const Value) Value {
-    const hlen: i64 = @intCast(haystack.len);
-    const raw_off: i64 = if (args.len >= 3) Value.toInt(args[2]) else 0;
-    // positive offset: match starting position must be >= offset
-    // negative offset: match starting position must be <= hlen + offset
-    var min_start: usize = 0;
-    var max_start_inclusive: i64 = hlen - @as(i64, @intCast(needle.len));
-    if (max_start_inclusive < 0) return .{ .bool = false };
-    if (raw_off >= 0) {
-        if (raw_off > hlen) return .{ .bool = false };
-        min_start = @intCast(raw_off);
-    } else {
-        const limit = hlen + raw_off;
-        if (limit < 0) return .{ .bool = false };
-        if (limit < max_start_inclusive) max_start_inclusive = limit;
-    }
-    var i: i64 = max_start_inclusive;
-    while (i >= @as(i64, @intCast(min_start))) : (i -= 1) {
-        const u: usize = @intCast(i);
-        if (std.mem.eql(u8, haystack[u .. u + needle.len], needle)) {
-            return .{ .int = i };
-        }
-    }
-    return .{ .bool = false };
-}
 
-fn strIreplaceOne(ctx: *NativeContext, subject: []const u8, search: []const u8, replace: []const u8, count: *i64) !Value.String {
-    if (search.len == 0) return Value.String.create(ctx.allocator, subject);
-    const s_lower = try toLowerBuf(ctx.allocator, subject);
-    defer ctx.allocator.free(s_lower);
-    const n_lower = try toLowerBuf(ctx.allocator, search);
-    defer ctx.allocator.free(n_lower);
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    while (i < subject.len) {
-        if (i + search.len <= subject.len and std.mem.eql(u8, s_lower[i .. i + search.len], n_lower)) {
-            try buf.appendSlice(ctx.allocator, replace);
-            i += search.len;
-            count.* += 1;
-        } else {
-            try buf.append(ctx.allocator, subject[i]);
-            i += 1;
-        }
-    }
-    const out = try buf.toOwnedSlice(ctx.allocator);
-    return Value.String.adopt(ctx.allocator, out);
-}
 
-fn strIreplaceOnSingle(ctx: *NativeContext, search: Value, replace: Value, subject: []const u8, total_count: *i64) !Value.String {
-    if (search == .array) {
-        var result = try Value.String.create(ctx.allocator, subject);
-        errdefer result.release();
-        for (search.array.entries.items, 0..) |entry, idx| {
-            const needle = if (entry.value == .string) entry.value.string.bytes() else continue;
-            const replacement = if (replace == .array) blk: {
-                if (idx < replace.array.entries.items.len) {
-                    if (replace.array.entries.items[idx].value == .string) break :blk replace.array.entries.items[idx].value.string.bytes();
-                }
-                break :blk "";
-            } else if (replace == .string) replace.string.bytes() else "";
-            const next = try strIreplaceOne(ctx, result.bytes(), needle, replacement, total_count);
-            result.release();
-            result = next;
-        }
-        return result;
-    }
-    const s = if (search == .string) search.string.bytes() else return Value.String.create(ctx.allocator, subject);
-    const rep = if (replace == .string) replace.string.bytes() else "";
-    return strIreplaceOne(ctx, subject, s, rep, total_count);
-}
-
-fn isDelimiter(c: u8, delimiters: []const u8) bool {
-    for (delimiters) |d| {
-        if (c == d) return true;
-    }
-    return false;
-}
 
 fn native_crc32(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.scalar(.{ .int = 0 });
@@ -2404,98 +1363,13 @@ const DEFAULT_MB_TRIM_CPS = [_]u21{
     0x3000, 0xFEFF,
 };
 
-fn decodeUtf8At(s: []const u8, pos: usize) struct { cp: u21, len: u3 } {
-    if (pos >= s.len) return .{ .cp = 0, .len = 0 };
-    const len = std.unicode.utf8ByteSequenceLength(s[pos]) catch return .{ .cp = s[pos], .len = 1 };
-    if (pos + len > s.len) return .{ .cp = s[pos], .len = 1 };
-    const cp = std.unicode.utf8Decode(s[pos .. pos + len]) catch return .{ .cp = s[pos], .len = 1 };
-    return .{ .cp = cp, .len = len };
-}
 
-// previous-codepoint length walking backwards from `pos`. returns 0 if none.
-fn prevUtf8Len(s: []const u8, pos: usize) u3 {
-    if (pos == 0) return 0;
-    var i: usize = pos;
-    var back: u3 = 0;
-    while (i > 0 and back < 4) {
-        i -= 1;
-        back += 1;
-        const b = s[i];
-        // continuation byte is 10xxxxxx; stop at a non-continuation
-        if ((b & 0xC0) != 0x80) return back;
-    }
-    return back;
-}
 
-fn buildMbTrimSet(allocator: std.mem.Allocator, arg: ?[]const u8) ![]u21 {
-    if (arg) |a| {
-        var list: std.ArrayListUnmanaged(u21) = .empty;
-        var i: usize = 0;
-        while (i < a.len) {
-            const d = decodeUtf8At(a, i);
-            try list.append(allocator, d.cp);
-            i += if (d.len == 0) 1 else d.len;
-        }
-        return list.toOwnedSlice(allocator);
-    }
-    const out = try allocator.alloc(u21, DEFAULT_MB_TRIM_CPS.len);
-    @memcpy(out, &DEFAULT_MB_TRIM_CPS);
-    return out;
-}
 
-fn cpInSet(set: []const u21, cp: u21) bool {
-    for (set) |x| if (x == cp) return true;
-    return false;
-}
 
-fn mbTrimImpl(ctx: *NativeContext, s: []const u8, set: []const u21, left: bool, right: bool) !Value.String {
-    var start: usize = 0;
-    if (left) {
-        while (start < s.len) {
-            const d = decodeUtf8At(s, start);
-            if (d.len == 0 or !cpInSet(set, d.cp)) break;
-            start += d.len;
-        }
-    }
-    var end: usize = s.len;
-    if (right) {
-        while (end > start) {
-            const pl = prevUtf8Len(s, end);
-            if (pl == 0) break;
-            const d = decodeUtf8At(s, end - pl);
-            if (d.len == 0 or !cpInSet(set, d.cp)) break;
-            end -= pl;
-        }
-    }
-    return Value.String.create(ctx.allocator, s[start..end]);
-}
 
-fn native_mb_trim(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    const arg_chars: ?[]const u8 = if (args.len >= 2 and args[1] == .string) args[1].string.bytes() else null;
-    const set = try buildMbTrimSet(ctx.allocator, arg_chars);
-    defer ctx.allocator.free(set);
-    return NativeResult.takeString(try mbTrimImpl(ctx, s, set, true, true));
-}
 
-fn native_mb_ltrim(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    const arg_chars: ?[]const u8 = if (args.len >= 2 and args[1] == .string) args[1].string.bytes() else null;
-    const set = try buildMbTrimSet(ctx.allocator, arg_chars);
-    defer ctx.allocator.free(set);
-    return NativeResult.takeString(try mbTrimImpl(ctx, s, set, true, false));
-}
 
-fn native_mb_rtrim(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    const arg_chars: ?[]const u8 = if (args.len >= 2 and args[1] == .string) args[1].string.bytes() else null;
-    const set = try buildMbTrimSet(ctx.allocator, arg_chars);
-    defer ctx.allocator.free(set);
-    return NativeResult.takeString(try mbTrimImpl(ctx, s, set, false, true));
-}
 
 fn native_quotemeta(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.literal("");
@@ -2516,46 +1390,8 @@ fn native_quotemeta(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, result));
 }
 
-fn native_mb_ucfirst(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    return NativeResult.takeString(try mbCaseFirst(ctx, s, true));
-}
 
-fn native_mb_lcfirst(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0) return NativeResult.literal("");
-    const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
-    return NativeResult.takeString(try mbCaseFirst(ctx, s, false));
-}
 
-fn mbCaseFirst(ctx: *NativeContext, s: []const u8, to_upper: bool) !Value.String {
-    if (s.len == 0) return Value.String.create(ctx.allocator, "");
-    const first_len = std.unicode.utf8ByteSequenceLength(s[0]) catch 1;
-    if (first_len > s.len) {
-        const buf = try ctx.allocator.alloc(u8, s.len);
-        @memcpy(buf, s);
-        return Value.String.adopt(ctx.allocator, buf);
-    }
-    if (first_len == 1) {
-        const buf = try ctx.allocator.alloc(u8, s.len);
-        @memcpy(buf, s);
-        buf[0] = if (to_upper) std.ascii.toUpper(s[0]) else std.ascii.toLower(s[0]);
-        return Value.String.adopt(ctx.allocator, buf);
-    }
-    const cp = std.unicode.utf8Decode(s[0..first_len]) catch {
-        const buf = try ctx.allocator.alloc(u8, s.len);
-        @memcpy(buf, s);
-        return Value.String.adopt(ctx.allocator, buf);
-    };
-    const new_cp = if (to_upper) unicodeToUpper(cp) else unicodeToLower(cp);
-    var enc: [4]u8 = undefined;
-    const enc_len = std.unicode.utf8Encode(new_cp, &enc) catch first_len;
-    const total = (s.len - first_len) + enc_len;
-    const buf = try ctx.allocator.alloc(u8, total);
-    @memcpy(buf[0..enc_len], enc[0..enc_len]);
-    @memcpy(buf[enc_len..], s[first_len..]);
-    return Value.String.adopt(ctx.allocator, buf);
-}
 
 fn native_strip_tags(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const params = html.Params{ .ctx = ctx, .func = "strip_tags", .args = args };
@@ -2928,9 +1764,6 @@ fn native_get_object_vars_for(ctx: *NativeContext, o: *PhpObject) RuntimeError!*
     return r;
 }
 
-fn appendUrlEncoded(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []const u8) !void {
-    try appendUrlEncodedMode(buf, a, s, false);
-}
 
 fn appendUrlEncodedMode(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []const u8, rfc3986: bool) !void {
     for (s) |c| {
@@ -3314,176 +2147,14 @@ fn native_strspn(_: *NativeContext, args: []const Value) RuntimeError!NativeResu
     return NativeResult.scalar(.{ .int = @intCast(r.end - r.start) });
 }
 
-// case-insensitive last-occurrence variant of mb_strstr - mirrors mb_strrchr
-// but folds case on both sides. only the first character of $needle is used
-fn native_mb_strrichr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const haystack = args[0].string.bytes();
-    const needle = args[1].string.bytes();
-    if (needle.len == 0) return NativeResult.scalar(.{ .bool = false });
-    const before: bool = if (args.len >= 3) Value.isTruthy(args[2]) else false;
-    const n_first = lowerCpUtf8(needle, 0);
-    var last: ?usize = null;
-    var i: usize = 0;
-    while (i < haystack.len) {
-        const h = lowerCpUtf8(haystack, i);
-        if (h.cp == n_first.cp) last = i;
-        i += h.len;
-    }
-    if (last) |pos| {
-        const slice = if (before) haystack[0..pos] else haystack[pos..];
-        return NativeResult.copyString(ctx.allocator, slice);
-    }
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-// replace invalid UTF-8 byte sequences with the substitute character. PHP's
-// default substitute is `?` (0x3F) - one `?` per invalid byte, not per
-// invalid sequence
-fn native_mb_scrub(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0 or args[0] != .string) return NativeResult.literal("");
-    const s = args[0].string.bytes();
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(ctx.allocator);
-    var i: usize = 0;
-    while (i < s.len) {
-        const b = s[i];
-        if (b < 0x80) {
-            try buf.append(ctx.allocator, b);
-            i += 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(b) catch {
-            try buf.append(ctx.allocator, '?');
-            i += 1;
-            continue;
-        };
-        if (i + len > s.len) {
-            try buf.append(ctx.allocator, '?');
-            i += 1;
-            continue;
-        }
-        _ = std.unicode.utf8Decode(s[i .. i + len]) catch {
-            try buf.append(ctx.allocator, '?');
-            i += 1;
-            continue;
-        };
-        try buf.appendSlice(ctx.allocator, s[i .. i + len]);
-        i += len;
-    }
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, try buf.toOwnedSlice(ctx.allocator)));
-}
 
-// CLI always returns false (no HTTP input encoding context). when called with
-// a setter arg, PHP returns true on success
-fn native_mb_http_input(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len >= 1) return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .bool = false });
-}
 
-// default HTTP output encoding. setter returns true; getter returns "UTF-8"
-fn native_mb_http_output(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len >= 1 and args[0] == .string) return NativeResult.scalar(.{ .bool = true });
-    return NativeResult.literal("UTF-8");
-}
 
-// default language. setter accepts neutral/uni/japanese/english/german/etc.
-// we don't differentiate behavior - getter always returns "neutral"
-fn native_mb_language(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len >= 1 and args[0] == .string) return NativeResult.scalar(.{ .bool = true });
-    return NativeResult.literal("neutral");
-}
 
-// map an internal encoding name to its MIME charset label
-fn native_mb_preferred_mime_name(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len == 0 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const enc = args[0].string.bytes();
-    var lo: [32]u8 = undefined;
-    const cap = @min(enc.len, lo.len);
-    for (enc[0..cap], 0..) |c, i| lo[i] = std.ascii.toLower(c);
-    const l = lo[0..cap];
-    if (std.mem.eql(u8, l, "utf-8") or std.mem.eql(u8, l, "utf8")) return NativeResult.literal("UTF-8");
-    if (std.mem.eql(u8, l, "ascii") or std.mem.eql(u8, l, "us-ascii")) return NativeResult.literal("US-ASCII");
-    if (std.mem.eql(u8, l, "iso-8859-1") or std.mem.eql(u8, l, "iso8859-1") or std.mem.eql(u8, l, "latin1")) return NativeResult.literal("ISO-8859-1");
-    if (std.mem.eql(u8, l, "iso-8859-15")) return NativeResult.literal("ISO-8859-15");
-    if (std.mem.eql(u8, l, "sjis") or std.mem.eql(u8, l, "shift_jis") or std.mem.eql(u8, l, "shift-jis")) return NativeResult.literal("Shift_JIS");
-    if (std.mem.eql(u8, l, "euc-jp") or std.mem.eql(u8, l, "eucjp")) return NativeResult.literal("EUC-JP");
-    if (std.mem.eql(u8, l, "iso-2022-jp")) return NativeResult.literal("ISO-2022-JP");
-    if (std.mem.eql(u8, l, "utf-16")) return NativeResult.literal("UTF-16");
-    if (std.mem.eql(u8, l, "utf-16be")) return NativeResult.literal("UTF-16BE");
-    if (std.mem.eql(u8, l, "utf-16le")) return NativeResult.literal("UTF-16LE");
-    if (std.mem.eql(u8, l, "utf-32")) return NativeResult.literal("UTF-32");
-    const msg = try std.fmt.allocPrint(ctx.allocator, "mb_preferred_mime_name(): Argument #1 ($encoding) must be a valid encoding, \"{s}\" given", .{enc});
-    defer ctx.allocator.free(msg);
-    try ctx.vm.setPendingException("ValueError", msg);
-    return error.RuntimeError;
-}
 
-// detection order. getter returns ['ASCII', 'UTF-8']; setter (array or
-// comma-separated string) returns true
-fn native_mb_detect_order(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len >= 1) {
-        if (args[0] == .string or args[0] == .array) return NativeResult.scalar(.{ .bool = true });
-        return NativeResult.scalar(.{ .bool = false });
-    }
-    var arr = try ctx.createArray();
-    try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("ASCII") });
-    try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("UTF-8") });
-    return NativeResult.borrowed(.{ .array = arr });
-}
 
-// PHP returns either the full info array, a specific key's value, or false
-// for an unknown key
-fn native_mb_get_info(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    const key: ?[]const u8 = if (args.len >= 1 and args[0] == .string) args[0].string.bytes() else null;
-    if (key) |k| {
-        if (std.mem.eql(u8, k, "internal_encoding")) return NativeResult.literal("UTF-8");
-        if (std.mem.eql(u8, k, "http_input")) return NativeResult.literal("UTF-8");
-        if (std.mem.eql(u8, k, "http_output")) return NativeResult.literal("UTF-8");
-        if (std.mem.eql(u8, k, "http_output_conv_mimetypes")) return NativeResult.literal("^(text/|application/xhtml\\+xml)");
-        if (std.mem.eql(u8, k, "mail_charset")) return NativeResult.literal("UTF-8");
-        if (std.mem.eql(u8, k, "mail_header_encoding")) return NativeResult.literal("BASE64");
-        if (std.mem.eql(u8, k, "mail_body_encoding")) return NativeResult.literal("BASE64");
-        if (std.mem.eql(u8, k, "illegal_chars")) return NativeResult.scalar(.{ .int = 0 });
-        if (std.mem.eql(u8, k, "encoding_translation")) return NativeResult.literal("Off");
-        if (std.mem.eql(u8, k, "language")) return NativeResult.literal("neutral");
-        if (std.mem.eql(u8, k, "detect_order")) {
-            var arr = try ctx.createArray();
-            try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("ASCII") });
-            try arr.append(ctx.allocator, .{ .string = Value.String.borrowed("UTF-8") });
-            return NativeResult.borrowed(.{ .array = arr });
-        }
-        if (std.mem.eql(u8, k, "substitute_character")) return NativeResult.scalar(.{ .int = 63 });
-        if (std.mem.eql(u8, k, "strict_detection")) return NativeResult.literal("Off");
-        if (std.mem.eql(u8, k, "all")) {} // fall through to full array
-        else {
-            try ctx.vm.emitWarning("mb_get_info(): argument #1 ($type) must be a valid type");
-            return NativeResult.scalar(.{ .bool = false });
-        }
-    }
-    var arr = try ctx.createArray();
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("internal_encoding") }, .{ .string = Value.String.borrowed("UTF-8") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("http_output") }, .{ .string = Value.String.borrowed("UTF-8") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("http_output_conv_mimetypes") }, .{ .string = Value.String.borrowed("^(text/|application/xhtml\\+xml)") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("mail_charset") }, .{ .string = Value.String.borrowed("UTF-8") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("mail_header_encoding") }, .{ .string = Value.String.borrowed("BASE64") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("mail_body_encoding") }, .{ .string = Value.String.borrowed("BASE64") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("illegal_chars") }, .{ .int = 0 });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("encoding_translation") }, .{ .string = Value.String.borrowed("Off") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("language") }, .{ .string = Value.String.borrowed("neutral") });
-    var order = try ctx.createArray();
-    try order.append(ctx.allocator, .{ .string = Value.String.borrowed("ASCII") });
-    try order.append(ctx.allocator, .{ .string = Value.String.borrowed("UTF-8") });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("detect_order") }, .{ .array = order });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("substitute_character") }, .{ .int = 63 });
-    try arr.set(ctx.allocator, .{ .string = Value.String.borrowed("strict_detection") }, .{ .string = Value.String.borrowed("Off") });
-    return NativeResult.borrowed(.{ .array = arr });
-}
 
-// for UTF-8 input mb_parse_str is byte-identical to parse_str; delegate
-fn native_mb_parse_str(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    return native_parse_str(ctx, args);
-}
 
 fn setParsedEntry(ctx: *NativeContext, array: *PhpArray, key: PhpArray.Key, value: Value) !void {
     if (key == .string) {
