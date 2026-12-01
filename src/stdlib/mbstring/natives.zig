@@ -1260,7 +1260,7 @@ pub fn guessEncodingForStrings(strings: []const []const u8, elist: []const *cons
                         skip = true;
                         break;
                     }
-                    storage[length].demerits += 500;
+                    storage[length].demerits +%= 500;
                 }
             }
             if (skip) continue;
@@ -1304,6 +1304,7 @@ fn countDemerits(array: []Candidate, length_in: usize, strict: bool) usize {
     for (array[0..length]) |c| {
         if (c.in.len == 0) finished += 1;
     }
+    // the scaled counts compound over many strings and wrap, as php's uint64_t does
     while ((strict or length > 1) and finished < length) {
         var i = length;
         while (i > 0) {
@@ -1322,9 +1323,9 @@ fn countDemerits(array: []Candidate, length_in: usize, strict: bool) usize {
                         eliminated = true;
                         break;
                     }
-                    array[i].demerits += 1000;
+                    array[i].demerits +%= 1000;
                 } else {
-                    array[i].demerits += estimateDemerits(w);
+                    array[i].demerits +%= estimateDemerits(w);
                 }
             }
             if (eliminated) continue;
@@ -1550,7 +1551,12 @@ fn collectStrings(v: Value, out: *std.ArrayListUnmanaged([]const u8), allocator:
             if (std.mem.indexOfScalar(usize, seen.items, id) != null) return true;
             try seen.append(allocator, id);
             defer _ = seen.pop();
-            for (o.storage().properties.values()) |pv| {
+            const obj = o.storage();
+            // the property table: declared properties, then dynamic ones
+            if (obj.slots) |slots| for (slots) |pv| {
+                if (try collectStrings(pv, out, allocator, seen)) return true;
+            };
+            for (obj.properties.values()) |pv| {
                 if (try collectStrings(pv, out, allocator, seen)) return true;
             }
         },
@@ -1598,7 +1604,18 @@ fn convertVariable(ctx: *NativeContext, arg_num: usize, v: Value, from: *const E
             if (std.mem.indexOfScalar(usize, seen.items, id) != null) return null;
             try seen.append(ctx.allocator, id);
             defer _ = seen.pop();
-            for (o.storage().properties.values()) |*pv| {
+            const obj = o.storage();
+            // declared properties (an uninitialized typed one is skipped),
+            // then dynamic ones
+            if (obj.slots) |slots| for (slots) |*pv| {
+                if (pv.* == .undef) continue;
+                const converted = (try convertVariable(ctx, arg_num, pv.*, from, to, seen)) orelse return null;
+                if (converted == .string or converted == .array) {
+                    ctx.vm.releaseValue(pv.*);
+                    pv.* = converted;
+                }
+            };
+            for (obj.properties.values()) |*pv| {
                 if (pv.* == .undef) continue;
                 const converted = (try convertVariable(ctx, arg_num, pv.*, from, to, seen)) orelse return null;
                 if (converted == .string or converted == .array) {
