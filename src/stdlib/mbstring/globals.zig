@@ -154,8 +154,9 @@ pub fn iniValue(vm: *VM, name: []const u8) ?[]const u8 {
 }
 
 fn charsetDefault(vm: *VM) []const u8 {
-    const v = iniValue(vm, "default_charset") orelse "UTF-8";
-    return v;
+    // an empty default_charset leaves UTF-8
+    const v = iniValue(vm, "default_charset") orelse "";
+    return if (v.len > 0) v else "UTF-8";
 }
 
 // php_get_internal_encoding / php_get_input_encoding / php_get_output_encoding

@@ -10,6 +10,7 @@ $cases = [
     '-d mbstring.language=klingon -d mbstring.substitute_character=long',
     '-d internal_encoding=SJIS -d output_encoding=EUC-JP',
     '-d default_charset=ISO-8859-1',
+    '-d default_charset= -d internal_encoding=',
     '-d mbstring.detect_order="UTF-8, SJIS, auto" -d mbstring.strict_detection=1',
 ];
 $code = 'var_dump(mb_internal_encoding(), mb_http_output(), mb_language(), mb_detect_order(), mb_substitute_character(), mb_get_info("strict_detection"), mb_http_input("I"));';
