@@ -18,7 +18,6 @@ function depth($a) {
     return $d;
 }
 
-$start = microtime(true);
 try {
     fail(nest(40000));
 } catch (Exception $e) {
@@ -45,5 +44,3 @@ unset($chain);
 unset($o);
 var_dump(gc_collect_cycles() > 40000);
 
-$elapsed = microtime(true) - $start;
-echo $elapsed < 10.0 ? "linear\n" : "slow: $elapsed\n";

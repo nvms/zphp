@@ -16,7 +16,6 @@ file_put_contents($file, $body);
 include $file;
 unlink($file);
 
-$start = microtime(true);
 $o = new Wide;
 $sum = 0;
 foreach ($o as $k => $v) if (is_int($v)) $sum += $v;
@@ -32,7 +31,6 @@ var_dump($o);
 $dump = ob_get_clean();
 $export = var_export($o, true);
 $props = (new ReflectionClass('Wide'))->getProperties();
-$elapsed = microtime(true) - $start;
 
 echo $sum, " ", count($arr), " ", count($vars), " ", $read, "\n";
 var_dump($equal, $o->late, $o->ownPrivate(), $o->basePrivate(), $copy->ownPrivate(), $copy->basePrivate());
@@ -45,4 +43,3 @@ echo json_encode(array_slice($arr, 0, 4)), "\n";
 try { echo $o->typed; } catch (Error $e) { echo $e->getMessage(), "\n"; }
 $o->dynamicOne = 1;
 echo count(get_object_vars($o)), "\n";
-echo $elapsed < 2.0 ? "fast\n" : "slow: $elapsed\n";

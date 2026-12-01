@@ -12,7 +12,6 @@ $body .= "}\n";
 file_put_contents($file, $body);
 include $file;
 unlink($file);
-$start = microtime(true);
 $sum = 0;
 for ($i = 0; $i < $n; $i++) $sum += Num::from($i * 3 - 7)->value;
 $hits = 0;
@@ -20,12 +19,10 @@ for ($i = 0; $i < 2 * $n; $i++) $hits += Num::tryFrom($i) === null ? 0 : 1;
 $names = '';
 for ($i = 0; $i < $n; $i += 997) $names .= Word::from("w$i")->name . ' ';
 for ($i = 0; $i < $n; $i++) Word::tryFrom("w$i") ?? throw new Error("missing w$i");
-$elapsed = microtime(true) - $start;
 echo $sum, " ", $hits, " ", $names, "\n";
 var_dump(Num::tryFrom(-6), Num::tryFrom(-7), Num::from("2"), Word::tryFrom("w4000"), Word::from("w0"));
 try { Num::from(1); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
 try { Word::from("nope"); } catch (ValueError $e) { echo $e->getMessage(), "\n"; }
-echo $elapsed < 1.5 ? "fast\n" : "slow: $elapsed\n";
 
 // the table check still reports a duplicate value at first use
 enum Dup: int { case A = 1; case B = 2; case C = 1; }

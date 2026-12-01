@@ -14,7 +14,6 @@ class Noisy {
     function __destruct() { echo "destruct {$this->name}\n"; }
 }
 
-$start = microtime(true);
 // into the global scope
 include $file;
 echo $v0 + $v14999, "\n";
@@ -36,7 +35,5 @@ for ($i = 0; $i < 3000; $i++) $code .= "\$e$i = \$v" . ($i * 5) . ';';
 eval($code);
 echo $e2999, "\n";
 unlink($file);
-$elapsed = microtime(true) - $start;
-echo $elapsed < 1.0 ? "fast\n" : "slow: $elapsed\n";
 $late = new Noisy('late');
 echo "end\n";

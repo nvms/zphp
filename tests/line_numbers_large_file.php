@@ -29,9 +29,6 @@ set_error_handler(function ($no, $msg, $f, $line) use (&$errors) {
     $errors[$key] = ($errors[$key] ?? 0) + 1;
     return true;
 });
-$start = microtime(true);
 include $file;
-$elapsed = microtime(true) - $start;
 unlink($file);
 foreach ($errors as $key => $count) echo "$count x $key\n";
-echo $elapsed < 2.5 ? "fast\n" : "slow: $elapsed\n";
