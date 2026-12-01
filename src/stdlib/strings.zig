@@ -83,11 +83,7 @@ fn substr(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 
 const ReplaceResult = struct { str: Value.String, count: i64 };
 
-
-
 const default_trim_chars = " \x0c\t\n\r\x0b\x00";
-
-
 
 fn strtolower(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.literal("");
@@ -289,18 +285,6 @@ fn native_mb_strlen(_: *NativeContext, args: []const Value) RuntimeError!NativeR
     }
     return NativeResult.scalar(.{ .int = mbCharCount(s) });
 }
-
-
-
-
-
-
-
-
-
-
-
-
 
 fn unicodeToUpper(cp: u21) u21 {
     // latin-1 supplement: a-with-grave through o-with-diaeresis
@@ -616,8 +600,6 @@ fn native_utf8_decode(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, try out.toOwnedSlice(ctx.allocator)));
 }
 
-
-
 fn native_mb_convert_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
     const to = args[1].string.bytes();
@@ -833,85 +815,6 @@ fn native_mb_strrpos(_: *NativeContext, args: []const Value) RuntimeError!Native
     }
     return NativeResult.scalar(.{ .bool = false });
 }
-
-
-// mbfl_name2encoding: an encoding by its name, then its MIME name, then
-// its aliases, each matched case-insensitively
-pub fn mbEncodingByName(name: []const u8) ?[]const u8 {
-    const table = @import("mb_encodings_generated.zig").encodings;
-    for (table) |e| if (std.ascii.eqlIgnoreCase(e.name, name)) return e.name;
-    for (table) |e| if (e.mime.len > 0 and std.ascii.eqlIgnoreCase(e.mime, name)) return e.name;
-    for (table) |e| for (e.aliases) |a| if (std.ascii.eqlIgnoreCase(a, name)) return e.name;
-    return null;
-}
-
-// MBSTRG(current_internal_encoding): what mb_internal_encoding() set, else
-// the ini settings php_get_internal_encoding reads, UTF-8 for an unknown name
-pub fn mbInternalEncoding(ctx: *NativeContext) []const u8 {
-    if (ctx.vm.mb_internal_encoding) |e| return e;
-    const ini = @import("../ini_config.zig");
-    const get = struct {
-        fn f(c: *NativeContext, key: []const u8) []const u8 {
-            return c.vm.ini_settings.get(key) orelse ini.get(key) orelse "";
-        }
-    }.f;
-    var name = get(ctx, "mbstring.internal_encoding");
-    if (name.len == 0) name = get(ctx, "internal_encoding");
-    if (name.len == 0) name = get(ctx, "default_charset");
-    if (name.len == 0) return "UTF-8";
-    return mbEncodingByName(name) orelse "UTF-8";
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// mbstring's encodings in mb_list_encodings() order
-pub const mb_encoding_names = [_][]const u8{
-        "BASE64",       "UUENCODE",            "HTML-ENTITIES",       "Quoted-Printable",        "7bit",                  "8bit",
-        "UCS-4",        "UCS-4BE",             "UCS-4LE",             "UCS-2",                   "UCS-2BE",               "UCS-2LE",
-        "UTF-32",       "UTF-32BE",            "UTF-32LE",            "UTF-16",                  "UTF-16BE",              "UTF-16LE",
-        "UTF-8",        "UTF-7",               "UTF7-IMAP",           "ASCII",                   "EUC-JP",                "SJIS",
-        "eucJP-win",    "EUC-JP-2004",         "SJIS-Mobile#DOCOMO",  "SJIS-Mobile#KDDI",        "SJIS-Mobile#SOFTBANK",  "SJIS-mac",
-        "SJIS-2004",    "UTF-8-Mobile#DOCOMO", "UTF-8-Mobile#KDDI-A", "UTF-8-Mobile#KDDI-B",     "UTF-8-Mobile#SOFTBANK", "CP932",
-        "SJIS-win",     "CP51932",             "JIS",                 "ISO-2022-JP",             "ISO-2022-JP-MS",        "GB18030",
-        "GB18030-2022", "Windows-1252",        "Windows-1254",        "ISO-8859-1",              "ISO-8859-2",            "ISO-8859-3",
-        "ISO-8859-4",   "ISO-8859-5",          "ISO-8859-6",          "ISO-8859-7",              "ISO-8859-8",            "ISO-8859-9",
-        "ISO-8859-10",  "ISO-8859-13",         "ISO-8859-14",         "ISO-8859-15",             "ISO-8859-16",           "EUC-CN",
-        "CP936",        "HZ",                  "EUC-TW",              "BIG-5",                   "CP950",                 "EUC-KR",
-        "UHC",          "ISO-2022-KR",         "Windows-1251",        "CP866",                   "KOI8-R",                "KOI8-U",
-        "ArmSCII-8",    "CP850",               "ISO-2022-JP-2004",    "ISO-2022-JP-MOBILE#KDDI", "CP50220",               "CP50221",
-        "CP50222",
-};
-
-// a name mbfl_name2encoding knows: an encoding's name or a common alias,
-// in any case
-pub fn mbEncodingKnown(name: []const u8) bool {
-    for (mb_encoding_names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
-    for ([_][]const u8{ "utf8", "latin1", "us-ascii", "shift_jis", "big5", "euc_jp", "cp1252", "cp1251", "cp1254" }) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
-    return false;
-}
-
-
-
 
 fn utf8CharLen(byte: u8) usize {
     if (byte < 0x80) return 1;
@@ -1323,11 +1226,6 @@ fn native_strrev(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, buf));
 }
 
-
-
-
-
-
 fn native_crc32(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.scalar(.{ .int = 0 });
     const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.scalar(Value{ .int = 0 });
@@ -1363,14 +1261,6 @@ const DEFAULT_MB_TRIM_CPS = [_]u21{
     0x3000, 0xFEFF,
 };
 
-
-
-
-
-
-
-
-
 fn native_quotemeta(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len == 0) return NativeResult.literal("");
     const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
@@ -1389,9 +1279,6 @@ fn native_quotemeta(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
     const result = try buf.toOwnedSlice(ctx.allocator);
     return NativeResult.takeString(try Value.String.adopt(ctx.allocator, result));
 }
-
-
-
 
 fn native_strip_tags(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const params = html.Params{ .ctx = ctx, .func = "strip_tags", .args = args };
@@ -2150,15 +2037,6 @@ fn native_strspn(_: *NativeContext, args: []const Value) RuntimeError!NativeResu
     }
     return NativeResult.scalar(.{ .int = @intCast(r.end - r.start) });
 }
-
-
-
-
-
-
-
-
-
 
 fn setParsedEntry(ctx: *NativeContext, array: *PhpArray, key: PhpArray.Key, value: Value) !void {
     if (key == .string) {

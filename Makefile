@@ -64,17 +64,9 @@ php-deprecations: ## Regenerate the internal functions, methods and constants ph
 php-intlchar: ## Regenerate IntlChar's class constants from the php release's ext/intl/uchar/uchar_arginfo.h (run when src/php_version.zig moves)
 	python3 scripts/gen-intlchar-constants
 
-.PHONY: mb-encodings
-mb-encodings: ## Regenerate mbstring's encoding names, MIME names and aliases from a php with mbstring
-	python3 scripts/gen-mb-encodings
-
 .PHONY: html-tables
 html-tables: ## Regenerate the html entity and charset tables from php's ext/standard/html_tables.h (run when src/php_version.zig moves)
 	python3 scripts/gen-html-tables
-
-.PHONY: jis-tables
-jis-tables: ## Regenerate mbstring's JIS X 0208 tables for Shift_JIS from php's ext/mbstring (run when src/php_version.zig moves)
-	python3 scripts/gen-jis-tables
 
 .PHONY: mb-tables
 mb-tables: ## Regenerate mbstring's conversion, case and width tables from php's ext/mbstring (run when src/php_version.zig moves)

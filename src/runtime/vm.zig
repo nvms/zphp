@@ -1530,9 +1530,6 @@ pub const VM = struct {
     return_ref_fresh: bool = false,
     // the last include or eval run handed out (CallFrame.include_serial)
     include_serial: u32 = 0,
-    // the encoding mb_internal_encoding() set for the request (a name from
-    // the generated table), null for the ini settings'
-    mb_internal_encoding: ?[]const u8 = null,
     // mbstring's globals (MBSTRG): its ini settings and the request's
     // current encodings
     mbstring: ?*@import("../stdlib/mbstring/globals.zig").Globals = null,
@@ -4702,7 +4699,6 @@ pub const VM = struct {
     }
 
     pub fn reset(self: *VM) void {
-        self.mb_internal_encoding = null;
         @import("../stdlib/mbstring/globals.zig").requestShutdown(self);
         // a chunk freed with the request may come back at the same address
         self.rw_prop_fetch_ip = 0;
