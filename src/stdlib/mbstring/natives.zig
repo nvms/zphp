@@ -183,7 +183,7 @@ fn getEncoding(ctx: *NativeContext, func: []const u8, name_opt: ?[]const u8, arg
         if (std.ascii.eqlIgnoreCase(last, name)) return gl.last_used_encoding.?;
     }
     const e = enc.byName(cstr(name)) orelse return argValueError(ctx, func, arg_num, "must be a valid encoding, \"{s}\" given", .{cstr(name)});
-    if (@intFromEnum(e.no_encoding) <= @intFromEnum(NoEncoding.qprint)) {
+    if (@backingInt(e.no_encoding) <= @backingInt(NoEncoding.qprint)) {
         if (e == enc.base64_enc) {
             try deprecated(ctx, func, "Handling Base64 via mbstring is deprecated; use base64_encode/base64_decode instead", .{});
         } else if (e == enc.qprint_enc) {
@@ -229,7 +229,6 @@ fn parseEncodingArray(ctx: *NativeContext, func: []const u8, arr: *PhpArray, arg
     }
 }
 
-
 // an array|string parameter: a Stringable object converts as php's
 // Z_PARAM_ARRAY_HT_OR_STR does
 fn arrayOrString(ctx: *NativeContext, v: Value) RuntimeError!Value {
@@ -243,8 +242,8 @@ fn arrayOrString(ctx: *NativeContext, v: Value) RuntimeError!Value {
 // ---- conversion helpers
 
 fn isUtf8No(no: NoEncoding) bool {
-    const n = @intFromEnum(no);
-    return n >= @intFromEnum(NoEncoding.utf8) and n <= @intFromEnum(NoEncoding.utf8_sb);
+    const n = @backingInt(no);
+    return n >= @backingInt(NoEncoding.utf8) and n <= @backingInt(NoEncoding.utf8_sb);
 }
 
 fn charLen(e: *const Encoding) u32 {
@@ -1024,7 +1023,7 @@ fn convertRecursive(ctx: *NativeContext, input: *PhpArray, to: *const Encoding, 
 fn removeNonEncodings(list: *EncList) void {
     var j: usize = 0;
     for (list.items) |e| {
-        if (@intFromEnum(e.no_encoding) <= @intFromEnum(NoEncoding.charset_min)) continue;
+        if (@backingInt(e.no_encoding) <= @backingInt(NoEncoding.charset_min)) continue;
         list.items[j] = e;
         j += 1;
     }
@@ -1067,7 +1066,7 @@ fn mb_convert_case(ctx: *NativeContext, args: []const Value) RuntimeError!Native
     const mode = optInt(args, 1) orelse 0;
     const e = try getEncoding(ctx, "mb_convert_case", optStr(args, 2), 3);
     if (mode < 0 or mode >= 8) return argValueError(ctx, "mb_convert_case", 2, "must be one of the MB_CASE_* constants", .{});
-    return ownedString(ctx, try convertCase(ctx, @enumFromInt(mode), s, e));
+    return ownedString(ctx, try convertCase(ctx, @fromBackingInt(@intCast(mode)), s, e));
 }
 
 fn mb_strtoupper(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
@@ -1431,11 +1430,11 @@ fn mb_check_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
 
 // php_mb_is_unsupported_no_encoding
 fn isUnsupportedNo(no: NoEncoding) bool {
-    const n = @intFromEnum(no);
-    return (n >= @intFromEnum(NoEncoding.invalid) and n <= @intFromEnum(NoEncoding.qprint)) or
-        (n >= @intFromEnum(NoEncoding.utf7) and n <= @intFromEnum(NoEncoding.utf7imap)) or
-        (n >= @intFromEnum(NoEncoding.jis) and n <= @intFromEnum(NoEncoding.@"2022jpms")) or
-        (n >= @intFromEnum(NoEncoding.cp50220) and n <= @intFromEnum(NoEncoding.cp50222));
+    const n = @backingInt(no);
+    return (n >= @backingInt(NoEncoding.invalid) and n <= @backingInt(NoEncoding.qprint)) or
+        (n >= @backingInt(NoEncoding.utf7) and n <= @backingInt(NoEncoding.utf7imap)) or
+        (n >= @backingInt(NoEncoding.jis) and n <= @backingInt(NoEncoding.@"2022jpms")) or
+        (n >= @backingInt(NoEncoding.cp50220) and n <= @backingInt(NoEncoding.cp50222));
 }
 
 fn mb_ord(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {

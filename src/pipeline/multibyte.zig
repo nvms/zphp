@@ -129,7 +129,7 @@ pub fn configure(get: *const fn ([]const u8) ?[]const u8) void {
 // an id for the compile cache's key
 pub fn cacheId(e: ?Encoding) u8 {
     const x = e orelse return 0;
-    return @intCast(@intFromEnum(x.no_encoding) + 2);
+    return @intCast(@backingInt(x.no_encoding) + 2);
 }
 
 fn iniTrue(v: []const u8) bool {
