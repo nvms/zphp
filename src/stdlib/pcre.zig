@@ -1408,3 +1408,12 @@ fn mb_ereg_match(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     const rc = exec(ctx, entry.code, subject, 0, firstOptions(entry, subject, args[1], 0), md);
     return NativeResult.scalar(.{ .bool = rc >= 0 });
 }
+
+// _php_mb_match_regex: mbstring's mimetype check, a bare caseless pattern
+pub fn simpleMatch(ctx: *NativeContext, pattern: []const u8, subject: []const u8, caseless: bool) RuntimeError!bool {
+    const compiled = compileRaw(ctx, pattern, if (caseless) pcre2.CASELESS else 0) orelse return false;
+    defer compiled.release();
+    const md = pcre2.pcre2_match_data_create_from_pattern_8(compiled.entry.code, null) orelse return false;
+    defer pcre2.pcre2_match_data_free_8(md);
+    return exec(ctx, compiled.entry.code, subject, 0, 0, md) >= 0;
+}

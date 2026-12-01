@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# Regenerates src/stdlib/mbstring/tables/*.zig: every integer table and
+# numeric constant of php's ext/mbstring (libmbfl's conversion tables, the
+# unicode case and property data, the east asian width table, the rare code
+# point bitvector), one zig file per C file, keeping php's names so the ports
+# in src/stdlib/mbstring/ read like the C. regenerate whenever
+# src/php_version.zig moves:
+#
+#   make mb-tables
+#
+# pass a tarball or an unpacked source tree to skip the download:
+#
+#   scripts/gen-mb-tables ~/Downloads/php-8.6.0.tar.xz
+
+import os, re, sys, tarfile, tempfile, urllib.request
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT_DIR = os.path.join(REPO, "src", "stdlib", "mbstring", "tables")
+PREFIX = "ext/mbstring/"
+DIRS = ["libmbfl/filters/", "libmbfl/mbfl/", ""]
+SKIP = {"mbstring.c", "php_mbregex.c", "mb_gpc.c", "mbstring_arginfo.h"}
+
+TYPES = {
+    "unsigned short": "u16", "uint16_t": "u16", "short": "i16", "int16_t": "i16",
+    "unsigned char": "u8", "uint8_t": "u8", "char": "u8", "int8_t": "i8",
+    "unsigned int": "u32", "unsigned": "u32", "uint32_t": "u32", "int": "i32", "int32_t": "i32",
+}
+
+
+def target_version():
+    text = open(os.path.join(REPO, "src", "php_version.zig")).read()
+    parts = [re.search(r"pub const %s = (\d+);" % name, text).group(1) for name in ("major", "minor", "release")]
+    return ".".join(parts)
+
+
+def wanted(rel):
+    if not rel.startswith(PREFIX):
+        return False
+    rest = rel[len(PREFIX):]
+    for d in DIRS:
+        if rest.startswith(d) and "/" not in rest[len(d):]:
+            name = rest[len(d):]
+            return (name.endswith(".h") or name.endswith(".c")) and name not in SKIP
+    return False
+
+
+def sources(version, given):
+    out = {}
+    if given and os.path.isdir(given):
+        for root, _, files in os.walk(os.path.join(given, PREFIX)):
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), given)
+                if wanted(rel):
+                    out[os.path.basename(rel)] = open(os.path.join(given, rel), encoding="latin-1").read()
+        return out
+    path = given
+    if not path:
+        path = os.path.join(tempfile.gettempdir(), "php-%s.tar.xz" % version)
+        if not os.path.exists(path):
+            url = "https://www.php.net/distributions/php-%s.tar.xz" % version
+            print("downloading " + url, file=sys.stderr)
+            urllib.request.urlretrieve(url, path)
+    with tarfile.open(path) as tar:
+        for member in tar.getmembers():
+            rel = member.name.split("/", 1)[1] if "/" in member.name else member.name
+            if member.isfile() and wanted(rel):
+                out[os.path.basename(rel)] = tar.extractfile(member).read().decode("latin-1")
+    return out
+
+
+def strip_comments(source):
+    source = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
+    return re.sub(r"//[^\n]*", " ", source)
+
+
+def c_int(tok):
+    tok = tok.strip()
+    m = re.fullmatch(r"'(\\?.)'", tok)
+    if m:
+        ch = m.group(1)
+        return ord({"\\0": "\0", "\\n": "\n", "\\t": "\t", "\\r": "\r", "\\\\": "\\", "\\'": "'"}.get(ch, ch[-1]))
+    tok = re.sub(r"(?<=[0-9a-fA-F])[uUlL]+\b", "", tok)
+    if not re.fullmatch(r"[-+~()<>|&*x0-9a-fA-FX\s]+", tok):
+        raise ValueError(tok)
+    return int(eval(re.sub(r"\b0+(\d)", r"\1", tok), {"__builtins__": {}}))
+
+
+def wrap(v, zt):
+    bits = int(zt[1:])
+    v &= (1 << bits) - 1
+    if zt[0] == "i" and v >= 1 << (bits - 1):
+        v -= 1 << bits
+    return v
+
+
+def elements(body):
+    # splits a brace initializer into a flat or nested list of tokens
+    out, stack, cur = [], [], ""
+    lst = out
+    for ch in body:
+        if ch == "{":
+            stack.append(lst)
+            new = []
+            lst.append(new)
+            lst = new
+        elif ch == "}":
+            if cur.strip():
+                lst.append(cur.strip())
+            cur = ""
+            lst = stack.pop()
+        elif ch == ",":
+            if cur.strip():
+                lst.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        lst.append(cur.strip())
+    return out
+
+
+def fmt(v, zt):
+    if zt[0] == "u" and v > 9:
+        return "0x%x" % v
+    return str(v)
+
+
+def convert(fname, source):
+    src = strip_comments(source)
+    decls = []
+    defines = []
+    for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([^\n]+)$", src, re.M):
+        name, val = m.group(1), m.group(2).strip()
+        try:
+            defines.append((name, c_int(val)))
+        except Exception:
+            pass
+    pat = re.compile(r"(?:^|[;}\n])\s*(?:static\s+)?(?:const\s+)?((?:unsigned\s+(?:short|char|int)|unsigned|short|char|int|u?int(?:8|16|32)_t))\s+(?:const\s+)?([A-Za-z_]\w*)\s*((?:\[[^\]]*\])*)\s*=\s*", re.S)
+    pos = 0
+    while True:
+        m = pat.search(src, pos)
+        if not m:
+            break
+        ctype, name, dims = re.sub(r"\s+", " ", m.group(1)), m.group(2), m.group(3)
+        zt = TYPES[ctype]
+        start = m.end()
+        if not dims:
+            end = src.index(";", start)
+            pos = end
+            if not re.match(r"\s*(static\s+)?const\b", src[m.start(1) - 20 if m.start(1) >= 20 else 0:m.start(1)].split("\n")[-1] + " "):
+                continue
+            try:
+                decls.append(("pub const %s: %s = %s;" % (name, zt, fmt(wrap(c_int(src[start:end]), zt), zt))))
+            except Exception:
+                pass
+            continue
+        if src[start] != "{":
+            pos = start
+            continue
+        depth, i = 0, start
+        while True:
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        pos = i
+        body = src[start + 1:i]
+        if '"' in body:
+            continue
+        dimlist = re.findall(r"\[([^\]]*)\]", dims)
+        try:
+            items = elements(body)
+            if len(dimlist) == 1:
+                vals = [fmt(wrap(c_int(t), zt), zt) for t in items]
+                lines = ["pub const %s = [%d]%s{" % (name, len(vals), zt)]
+                for k in range(0, len(vals), 12):
+                    lines.append("    " + ", ".join(vals[k:k + 12]) + ",")
+                lines.append("};")
+            elif len(dimlist) == 2:
+                inner = int(dimlist[1], 0) if dimlist[1].strip() else None
+                rows = []
+                if items and isinstance(items[0], list):
+                    rows = [[fmt(wrap(c_int(t), zt), zt) for t in r] for r in items]
+                else:
+                    flat = [fmt(wrap(c_int(t), zt), zt) for t in items]
+                    rows = [flat[k:k + inner] for k in range(0, len(flat), inner)]
+                if inner is None:
+                    inner = len(rows[0])
+                for r in rows:
+                    while len(r) < inner:
+                        r.append("0")
+                lines = ["pub const %s = [%d][%d]%s{" % (name, len(rows), inner, zt)]
+                for r in rows:
+                    lines.append("    .{ " + ", ".join(r) + " },")
+                lines.append("};")
+            else:
+                continue
+        except Exception:
+            print("skipped %s in %s" % (name, fname), file=sys.stderr)
+            continue
+        decls.append("\n".join(lines))
+    # arrays of structs: integer rows (the east asian width table) and
+    # name/code rows (the html entity list)
+    for m in re.finditer(r"\}\s*([A-Za-z_]\w*)\s*\[\]\s*=\s*\{|\b(mbfl_html_entity_list)\s*\[\]\s*=\s*\{", src):
+        name = m.group(1) or m.group(2)
+        end = src.index("};", m.end())
+        rows = elements(src[m.end():end])
+        if name == "mbfl_html_entity_list":
+            lines = ["pub const %s = [_]struct { name: []const u8, code: i32 }{" % name]
+            for r in rows:
+                if r[0] != "NULL":
+                    lines.append("    .{ .name = %s, .code = %d }," % (r[0], c_int(r[1])))
+            lines.append("};")
+        else:
+            lines = ["pub const %s = [%d][%d]u32{" % (name, len(rows), len(rows[0]))]
+            for r in rows:
+                lines.append("    .{ " + ", ".join(fmt(c_int(t), "u32") for t in r) + " },")
+            lines.append("};")
+        decls.append("\n".join(lines))
+    names = set()
+    out = []
+    for d in decls:
+        n = re.match(r"pub const (\w+)", d).group(1)
+        if n not in names:
+            names.add(n)
+            out.append(d)
+    # a state constant redefined further down the file means different
+    # things in different sections: the ports define those themselves
+    counts = {}
+    for name in re.findall(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", src, re.M):
+        counts[name] = counts.get(name, 0) + 1
+    for name, val in defines:
+        if name not in names and not name.endswith("_H") and counts[name] == 1:
+            names.add(name)
+            out.append("pub const %s = %s;" % (name, val if val < 10 else hex(val)))
+    return out
+
+
+def main():
+    given = sys.argv[1] if len(sys.argv) > 1 else None
+    version = target_version()
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for old in os.listdir(OUT_DIR):
+        if old.endswith(".zig"):
+            os.remove(os.path.join(OUT_DIR, old))
+    written = 0
+    for fname, source in sorted(sources(version, given).items()):
+        decls = convert(fname, source)
+        if not any(d.startswith("pub const") and ("{" in d) for d in decls):
+            continue
+        base = fname.replace(".", "_")
+        with open(os.path.join(OUT_DIR, base + ".zig"), "w") as fh:
+            fh.write("// generated by scripts/gen-mb-tables from php %s's ext/mbstring (%s); do not edit\n\n" % (version, fname))
+            fh.write("\n\n".join(decls) + "\n")
+        written += 1
+    print("wrote %d files to %s" % (written, OUT_DIR))
+
+
+main()

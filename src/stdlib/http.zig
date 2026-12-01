@@ -91,6 +91,20 @@ fn native_header(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
         _ = try ctx.vm.setIni("zlib.output_compression", "0");
         ctx.vm.zlib_output_compression = 0;
     };
+    // sapi_header_op remembers the first Content-Type (text/* gets the
+    // default charset) and drops the default one, in every sapi
+    if (std.mem.indexOfScalar(u8, hdr, ':')) |colon| if (std.ascii.eqlIgnoreCase(hdr[0..colon], "Content-Type")) {
+        var value = hdr[colon + 1 ..];
+        while (value.len > 0 and value[0] == ' ') value = value[1..];
+        if (ctx.vm.sapi_mimetype == null) {
+            const charset = ctx.vm.ini_settings.get("default_charset") orelse @import("../ini_config.zig").get("default_charset") orelse "UTF-8";
+            ctx.vm.sapi_mimetype = if (charset.len > 0 and std.mem.startsWith(u8, value, "text/") and std.mem.indexOf(u8, value, "charset=") == null)
+                try std.mem.concat(ctx.vm.allocator, u8, &.{ value, ";charset=", charset })
+            else
+                try ctx.vm.allocator.dupe(u8, value);
+        }
+        ctx.vm.sapi_send_default_content_type = false;
+    };
     // the cli's header handler keeps no headers
     if (!ctx.vm.serve_mode) return NativeResult.scalar(.null);
 

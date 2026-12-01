@@ -16,6 +16,7 @@ pub fn register(map: *@import("../runtime/vm.zig").NativeTable, allocator: std.m
         @import("types.zig").entries,
         @import("math.zig").entries,
         @import("strings.zig").entries,
+        @import("mbstring/natives.zig").entries,
         @import("string_ports.zig").entries,
         @import("scanf.zig").entries,
         @import("spl_autoload.zig").entries,
@@ -83,6 +84,7 @@ test {
     _ = @import("types.zig");
     _ = @import("math.zig");
     _ = @import("strings.zig");
+    _ = @import("mbstring/natives.zig");
     _ = @import("string_ports.zig");
     _ = @import("scanf.zig");
     _ = @import("locale.zig");

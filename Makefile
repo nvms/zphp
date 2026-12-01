@@ -76,6 +76,10 @@ html-tables: ## Regenerate the html entity and charset tables from php's ext/sta
 jis-tables: ## Regenerate mbstring's JIS X 0208 tables for Shift_JIS from php's ext/mbstring (run when src/php_version.zig moves)
 	python3 scripts/gen-jis-tables
 
+.PHONY: mb-tables
+mb-tables: ## Regenerate mbstring's conversion, case and width tables from php's ext/mbstring (run when src/php_version.zig moves)
+	python3 scripts/gen-mb-tables
+
 .PHONY: hash-tables
 hash-tables: ## Regenerate the hash algorithms' constant tables from php's ext/hash (run when src/php_version.zig moves)
 	python3 scripts/gen-hash-tables

@@ -107,7 +107,7 @@ fn buildElems(ctx: *NativeContext, out: *std.ArrayListUnmanaged(u8), key: []cons
 }
 
 // php_mail_build_headers
-fn buildHeaders(ctx: *NativeContext, headers: *PhpArray) RuntimeError![]u8 {
+pub fn buildHeaders(ctx: *NativeContext, headers: *PhpArray) RuntimeError![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(ctx.allocator);
     const single = [_][]const u8{ "orig-date", "from", "sender", "reply-to", "cc", "bcc", "message-id", "references", "in-reply-to" };
@@ -241,7 +241,7 @@ fn native_mail(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResu
     return NativeResult.scalar(.{ .bool = try phpMail(ctx, to_r, subject_r, message, hdr, extra_cmd) });
 }
 
-fn escapeShellCmd(ctx: *NativeContext, s: []const u8) RuntimeError![]u8 {
+pub fn escapeShellCmd(ctx: *NativeContext, s: []const u8) RuntimeError![]u8 {
     const r = try ctx.vm.callByName("escapeshellcmd", &.{.{ .string = Value.String.borrowed(s) }});
     return ctx.allocator.dupe(u8, if (r == .string) r.string.bytes() else "");
 }

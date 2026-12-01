@@ -2190,6 +2190,12 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
     inline for (.{ "mbstring.http_input", "mbstring.http_output", "mbstring.internal_encoding" }) |deprecated| {
         if (std.mem.eql(u8, name, deprecated)) try ctx.vm.raiseError(8192, "ini_set(): Use of " ++ deprecated ++ " is deprecated");
     }
+    // mbstring's handlers parse its settings and refuse what they can't use
+    if (std.mem.startsWith(u8, name, "mbstring.")) {
+        const mb = @import("mbstring/globals.zig");
+        _ = try mb.get(ctx.vm);
+        if (!try mb.iniUpdate(ctx.vm, .{ .runtime = "ini_set" }, name, buf.items)) return NativeResult.scalar(Value{ .bool = false });
+    }
     if (std.mem.startsWith(u8, name, "session.")) {
         // the session's handlers refuse changes while a session runs
         // (SESSION_CHECK_ACTIVE_STATE), and deprecate the transparent
@@ -2303,20 +2309,18 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
     }
     if (std.mem.eql(u8, name, "precision") or std.mem.eql(u8, name, "serialize_precision")) ctx.vm.syncFloatPrecision();
     if (std.mem.eql(u8, name, "zend.exception_string_param_max_len")) ctx.vm.syncStringParamMaxLen();
-    // php_internal_encoding_changed: mbstring takes the new encoding unless
-    // mb_internal_encoding() set one, and warns about a name it doesn't know
-    if ((std.mem.eql(u8, name, "internal_encoding") or std.mem.eql(u8, name, "default_charset")) and ctx.vm.mb_internal_encoding == null) {
-        const strings = @import("strings.zig");
-        const internal = ctx.vm.ini_settings.get("internal_encoding") orelse "";
-        const effective = if (internal.len > 0) internal else ctx.vm.ini_settings.get("default_charset") orelse "UTF-8";
-        if (effective.len > 0 and strings.mbEncodingByName(effective) == null) {
-            const msg = try std.fmt.allocPrint(ctx.allocator, "ini_set(): Unknown encoding \"{s}\" in ini setting", .{effective});
-            defer ctx.allocator.free(msg);
-            ctx.vm.emitWarning(msg) catch |err| {
-                result.value.string.release();
-                return err;
-            };
-        }
+    // php_internal_encoding_changed: mbstring follows these unless its own
+    // settings or functions chose an encoding
+    if (std.mem.eql(u8, name, "internal_encoding") or std.mem.eql(u8, name, "default_charset") or std.mem.eql(u8, name, "input_encoding") or std.mem.eql(u8, name, "output_encoding")) {
+        const mb = @import("mbstring/globals.zig");
+        _ = mb.get(ctx.vm) catch |err| {
+            result.value.string.release();
+            return err;
+        };
+        mb.internalEncodingChanged(ctx.vm, .{ .runtime = "ini_set" }) catch |err| {
+            result.value.string.release();
+            return err;
+        };
     }
     return result;
 }
@@ -2834,6 +2838,12 @@ fn native_ini_restore(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
         return error.RuntimeError;
     }
     try ctx.vm.restoreIni(name);
+    // mbstring's handlers take the restored value
+    if (std.mem.startsWith(u8, name, "mbstring.")) {
+        const mb = @import("mbstring/globals.zig");
+        _ = try mb.get(ctx.vm);
+        _ = try mb.iniUpdate(ctx.vm, .{ .runtime = "ini_restore" }, name, mb.iniValue(ctx.vm, name) orelse mb.iniDefault(name));
+    }
     if (std.mem.eql(u8, name, "memory_limit")) ctx.vm.applyConfiguredMemoryLimit(false);
     if (std.mem.eql(u8, name, "zend.enable_gc")) ctx.vm.syncGcEnabled();
     if (std.mem.eql(u8, name, "error_reporting")) ctx.vm.error_reporting_level = ctx.vm.iniErrorReporting();

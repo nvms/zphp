@@ -27,15 +27,6 @@ pub const entries = .{
     .{ "addslashes", native_addslashes },
     .{ "hex2bin", native_hex2bin },
     .{ "bin2hex", native_bin2hex },
-    .{ "mb_strlen", native_mb_strlen },
-    .{ "mb_str_split", native_mb_str_split },
-    .{ "mb_strtolower", native_mb_strtolower },
-    .{ "mb_strtoupper", native_mb_strtoupper },
-    .{ "mb_convert_case", native_mb_convert_case },
-    .{ "mb_check_encoding", native_mb_check_encoding },
-    .{ "mb_detect_encoding", native_mb_detect_encoding },
-    .{ "mb_convert_encoding", native_mb_convert_encoding },
-    .{ "mb_convert_variables", native_mb_convert_variables },
     .{ "utf8_encode", native_utf8_encode },
     .{ "utf8_decode", native_utf8_decode },
     .{ "iconv", native_iconv },
@@ -43,26 +34,6 @@ pub const entries = .{
     .{ "iconv_strpos", native_mb_strpos },
     .{ "iconv_strrpos", native_mb_strrpos },
     .{ "iconv_substr", native_mb_substr },
-    .{ "mb_strpos", native_mb_strpos },
-    .{ "mb_strrpos", native_mb_strrpos },
-    .{ "mb_substr_count", native_mb_substr_count },
-    .{ "mb_internal_encoding", native_mb_internal_encoding },
-    .{ "mb_substitute_character", native_mb_substitute_character },
-    .{ "mb_strwidth", native_mb_strwidth },
-    .{ "mb_encode_numericentity", native_mb_encode_numericentity },
-    .{ "mb_decode_numericentity", native_mb_decode_numericentity },
-    .{ "mb_chr", native_mb_chr },
-    .{ "mb_ord", native_mb_ord },
-    .{ "mb_stripos", native_mb_stripos },
-    .{ "mb_strripos", native_mb_strripos },
-    .{ "mb_strstr", native_mb_strstr },
-    .{ "mb_stristr", native_mb_stristr },
-    .{ "mb_strrchr", native_mb_strrchr },
-    .{ "mb_strimwidth", native_mb_strimwidth },
-    .{ "mb_strcut", native_mb_strcut },
-    .{ "mb_str_pad", native_mb_str_pad },
-    .{ "mb_encoding_aliases", native_mb_encoding_aliases },
-    .{ "mb_list_encodings", native_mb_list_encodings },
     .{ "str_getcsv", @import("csv.zig").str_getcsv },
     .{ "base64_encode", native_base64_encode },
     .{ "base64_decode", native_base64_decode },
@@ -72,25 +43,10 @@ pub const entries = .{
     .{ "rawurldecode", native_rawurldecode },
     .{ "md5", native_md5 },
     .{ "sha1", native_sha1 },
-    .{ "mb_substr", native_mb_substr },
     .{ "strrev", native_strrev },
     .{ "crc32", native_crc32 },
     .{ "str_rot13", native_str_rot13 },
     .{ "quotemeta", native_quotemeta },
-    .{ "mb_trim", native_mb_trim },
-    .{ "mb_ltrim", native_mb_ltrim },
-    .{ "mb_rtrim", native_mb_rtrim },
-    .{ "mb_ucfirst", native_mb_ucfirst },
-    .{ "mb_lcfirst", native_mb_lcfirst },
-    .{ "mb_strrichr", native_mb_strrichr },
-    .{ "mb_scrub", native_mb_scrub },
-    .{ "mb_http_input", native_mb_http_input },
-    .{ "mb_http_output", native_mb_http_output },
-    .{ "mb_language", native_mb_language },
-    .{ "mb_preferred_mime_name", native_mb_preferred_mime_name },
-    .{ "mb_detect_order", native_mb_detect_order },
-    .{ "mb_get_info", native_mb_get_info },
-    .{ "mb_parse_str", native_mb_parse_str },
     .{ "strip_tags", native_strip_tags },
     .{ "http_build_query", native_http_build_query },
     .{ "quoted_printable_decode", native_qp_decode },
@@ -3065,7 +3021,7 @@ fn native_parse_url(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
     return NativeResult.borrowed(.{ .array = arr });
 }
 
-fn urlDecodeSlice(ctx: *NativeContext, s: []const u8) !Value.String {
+pub fn urlDecodeSlice(ctx: *NativeContext, s: []const u8) !Value.String {
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(ctx.allocator);
     var i: usize = 0;
@@ -3158,7 +3114,7 @@ fn sanitizeParseStrKey(ctx: *NativeContext, name: []const u8) !Value.String {
     return Value.String.adopt(ctx.allocator, buf);
 }
 
-fn insertParsedKey(ctx: *NativeContext, root: *PhpArray, key: []const u8, value: Value) !void {
+pub fn insertParsedKey(ctx: *NativeContext, root: *PhpArray, key: []const u8, value: Value) !void {
     // split "a[b][c]" -> base="a", segs=["b","c"]. an empty segment "[]" means append.
     const open = std.mem.indexOfScalar(u8, key, '[');
     const raw_base = if (open) |o| key[0..o] else key;

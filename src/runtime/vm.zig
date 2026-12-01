@@ -1533,6 +1533,13 @@ pub const VM = struct {
     // the encoding mb_internal_encoding() set for the request (a name from
     // the generated table), null for the ini settings'
     mb_internal_encoding: ?[]const u8 = null,
+    // mbstring's globals (MBSTRG): its ini settings and the request's
+    // current encodings
+    mbstring: ?*@import("../stdlib/mbstring/globals.zig").Globals = null,
+    // SG(sapi_headers): the first Content-Type header() set (with the
+    // default charset applied) and whether the default one is still due
+    sapi_mimetype: ?[]u8 = null,
+    sapi_send_default_content_type: bool = true,
     // where the caller of a function returning by reference resumes when
     // that function returned no variable (php still hands back a reference)
     return_ref_value_at: ?struct { frame: usize, ip: usize } = null,
@@ -4402,6 +4409,8 @@ pub const VM = struct {
     }
 
     pub fn deinit(self: *VM) void {
+        @import("../stdlib/mbstring/globals.zig").deinit(self);
+        if (self.sapi_mimetype) |m| self.allocator.free(m);
         self.sensitive_params.deinit(self.allocator);
         self.fcc_cache.deinit(self.allocator);
         self.fcc_fallback_sites.deinit(self.allocator);
@@ -4689,6 +4698,7 @@ pub const VM = struct {
 
     pub fn reset(self: *VM) void {
         self.mb_internal_encoding = null;
+        @import("../stdlib/mbstring/globals.zig").requestShutdown(self);
         // a chunk freed with the request may come back at the same address
         self.rw_prop_fetch_ip = 0;
         self.rw_prop_fetch_chunk = 0;
@@ -4844,6 +4854,9 @@ pub const VM = struct {
         self.header_callback = null;
         self.response_headers = null;
         self.last_http_response_headers = null;
+        if (self.sapi_mimetype) |m| self.allocator.free(m);
+        self.sapi_mimetype = null;
+        self.sapi_send_default_content_type = true;
         self.headers_sent = false;
         self.zlib_coding = 0;
         self.zlib_output_compression = 0;
