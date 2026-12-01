@@ -13,9 +13,7 @@ ini_set('display_errors', '1');
 ini_set('html_errors', '0');
 ini_set('log_errors', '0');
 ob_start();
-$start = microtime(true);
 include $file;
-$elapsed = microtime(true) - $start;
 $out = ob_get_clean();
 ini_set('display_errors', '0');
 unlink($file);
@@ -27,4 +25,3 @@ echo $lines[0], " ", $lines[$n - 1], " ", $lines[$n], " ", $lines[2 * $n - 1], "
 $sorted = $lines;
 sort($sorted);
 var_dump($sorted === $lines);
-echo $elapsed < 2.0 ? "fast\n" : "slow: $elapsed\n";

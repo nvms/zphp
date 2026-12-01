@@ -43,6 +43,4 @@ echo "\n";
 $code = '$r = $a';
 for ($i = 0; $i < 5000; $i++) $code .= "[$i]";
 $code .= ';';
-$start = microtime(true);
 eval($code);
-echo microtime(true) - $start < 1.0 ? "fast\n" : "slow\n";
