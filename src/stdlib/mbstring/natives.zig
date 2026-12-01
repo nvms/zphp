@@ -233,7 +233,7 @@ fn parseEncodingArray(ctx: *NativeContext, func: []const u8, arr: *PhpArray, arg
 // an array|string parameter: a Stringable object converts as php's
 // Z_PARAM_ARRAY_HT_OR_STR does
 fn arrayOrString(ctx: *NativeContext, v: Value) RuntimeError!Value {
-    if (v == .object) {
+    if (v == .object or v == .int or v == .float or v == .bool) {
         const s = try ctx.vm.valueToString(v);
         return .{ .string = Value.String.borrowed(s) };
     }

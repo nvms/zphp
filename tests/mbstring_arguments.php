@@ -37,3 +37,4 @@ var_dump(ini_get('mbstring.detect_order'), mb_detect_order());
 // converted keys that collide keep the first entry
 var_dump(mb_convert_encoding(["\xe9" => 1, "\xc3\xa9" => 2, 3 => ["\xe9" => "\xe9"], "n" => null], 'UTF-8', 'ISO-8859-1'));
 var_dump(@mb_convert_encoding(["a" => "\x80\x81", "b" => "ok"], 'UTF-8', 'ASCII,SJIS'));
+var_dump(mb_convert_encoding(1234, "UTF-16BE", "UTF-8"), mb_convert_encoding(1.5, "UTF-8"), mb_convert_encoding(true, "UTF-8"), mb_check_encoding(12, "ASCII"), mb_detect_encoding("abc", 0));
