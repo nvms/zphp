@@ -204,7 +204,7 @@ fn getEncoding(ctx: *NativeContext, func: []const u8, name_opt: ?[]const u8, arg
 fn parseEncodingList(ctx: *NativeContext, func: []const u8, value: []const u8, arg_num: usize, out: *EncList) RuntimeError!void {
     const gl = try g(ctx);
     switch (try globals.parseEncodingList(ctx.allocator, gl, value, out)) {
-        .invalid => |name| return argValueError(ctx, func, arg_num, "contains invalid encoding \"{s}\"", .{name}),
+        .invalid => |name| return argValueError(ctx, func, arg_num, "contains invalid encoding \"{s}\"", .{cstr(name)}),
         .none => {},
     }
 }
@@ -227,6 +227,17 @@ fn parseEncodingArray(ctx: *NativeContext, func: []const u8, arr: *PhpArray, arg
             try out.append(ctx.allocator, e);
         }
     }
+}
+
+
+// an array|string parameter: a Stringable object converts as php's
+// Z_PARAM_ARRAY_HT_OR_STR does
+fn arrayOrString(ctx: *NativeContext, v: Value) RuntimeError!Value {
+    if (v == .object) {
+        const s = try ctx.vm.valueToString(v);
+        return .{ .string = Value.String.borrowed(s) };
+    }
+    return v;
 }
 
 // ---- conversion helpers
@@ -478,7 +489,7 @@ fn mb_http_output(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
 
 fn mb_detect_order(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const gl = try g(ctx);
-    const v = arg(args, 0);
+    const v = try arrayOrString(ctx, arg(args, 0));
     if (v != .string and v != .array) {
         const arr = try ctx.createArray();
         for (gl.current_detect_order_list.items) |x| try arr.append(ctx.allocator, .{ .string = Value.String.borrowed(x.name) });
@@ -991,14 +1002,14 @@ fn convertRecursive(ctx: *NativeContext, input: *PhpArray, to: *const Encoding, 
                 const converted = (try convertEncoding(ctx, "mb_convert_encoding", sv.bytes(), to, from_list)) orelse continue;
                 const cs = try Value.String.adopt(ctx.allocator, converted);
                 defer cs.release();
-                if (output.get(key) == .undef) try output.set(ctx.allocator, key, .{ .string = cs });
+                if (!output.contains(key)) try output.set(ctx.allocator, key, .{ .string = cs });
             },
             .null, .bool, .int, .float => {
-                if (output.get(key) == .undef) try output.set(ctx.allocator, key, v);
+                if (!output.contains(key)) try output.set(ctx.allocator, key, v);
             },
             .array => |child| {
                 const sub = (try convertRecursive(ctx, child, to, from_list, seen)) orelse try ctx.createArray();
-                if (output.get(key) == .undef) try output.set(ctx.allocator, key, .{ .array = sub });
+                if (!output.contains(key)) try output.set(ctx.allocator, key, .{ .array = sub });
             },
             else => {
                 try warning(ctx, "mb_convert_encoding", "Object is not supported", .{});
@@ -1022,11 +1033,11 @@ fn removeNonEncodings(list: *EncList) void {
 
 fn mb_convert_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const gl = try g(ctx);
-    const input = arg(args, 0);
+    const input = try arrayOrString(ctx, arg(args, 0));
     const to = try getEncoding(ctx, "mb_convert_encoding", str(args, 1), 2);
     var list: EncList = .empty;
     defer list.deinit(ctx.allocator);
-    const from_v = arg(args, 2);
+    const from_v = try arrayOrString(ctx, arg(args, 2));
     if (from_v == .array) {
         try parseEncodingArray(ctx, "mb_convert_encoding", from_v.array, 3, &list);
     } else if (from_v == .string) {
@@ -1042,7 +1053,7 @@ fn mb_convert_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!Na
         const out = (try convertRecursive(ctx, input.array, to, list.items, &seen)) orelse return NativeResult.scalar(.null);
         return NativeResult.borrowed(.{ .array = out });
     }
-    const out = (try convertEncoding(ctx, "mb_convert_encoding", str(args, 0), to, list.items)) orelse return boolResult(false);
+    const out = (try convertEncoding(ctx, "mb_convert_encoding", if (input == .string) input.string.bytes() else "", to, list.items)) orelse return boolResult(false);
     return ownedString(ctx, out);
 }
 
@@ -1334,7 +1345,7 @@ fn mb_detect_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
     var order_significant = true;
     var list: EncList = .empty;
     defer list.deinit(ctx.allocator);
-    const v = arg(args, 1);
+    const v = try arrayOrString(ctx, arg(args, 1));
     if (v == .array) {
         if (gl.all_encodings_list) |all| if (all == v.array) {
             order_significant = false;
@@ -1403,7 +1414,7 @@ fn checkEncodingRecursive(ctx: *NativeContext, vars: *PhpArray, e: *const Encodi
 fn mb_check_encoding(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const gl = try g(ctx);
     const e = try getEncoding(ctx, "mb_check_encoding", optStr(args, 1), 2);
-    const v = arg(args, 0);
+    const v = try arrayOrString(ctx, arg(args, 0));
     switch (v) {
         .array => |a| {
             var seen: std.ArrayListUnmanaged(*PhpArray) = .empty;
@@ -1614,7 +1625,7 @@ fn mb_convert_variables(ctx: *NativeContext, args: []const Value) RuntimeError!N
     var order_significant = true;
     var list: EncList = .empty;
     defer list.deinit(ctx.allocator);
-    const fv = arg(args, 1);
+    const fv = try arrayOrString(ctx, arg(args, 1));
     if (fv == .array) {
         if (gl.all_encodings_list) |all| if (all == fv.array) {
             order_significant = false;

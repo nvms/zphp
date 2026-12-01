@@ -294,7 +294,7 @@ fn setHttpInput(vm: *VM, stage: Stage, value: []const u8) RuntimeError!bool {
     } else {
         switch (try parseEncodingList(vm.allocator, g, value, &list)) {
             .invalid => |name| {
-                try warn(vm, stage, "INI setting contains invalid encoding \"{s}\"", .{name});
+                try warn(vm, stage, "INI setting contains invalid encoding \"{s}\"", .{cstr(name)});
                 list.deinit(vm.allocator);
                 return false;
             },
@@ -337,7 +337,7 @@ pub fn iniUpdate(vm: *VM, stage: Stage, name: []const u8, value: ?[]const u8) Ru
         defer list.deinit(vm.allocator);
         switch (try parseEncodingList(vm.allocator, g, v, &list)) {
             .invalid => |item| {
-                try warn(vm, stage, "INI setting contains invalid encoding \"{s}\"", .{item});
+                try warn(vm, stage, "INI setting contains invalid encoding \"{s}\"", .{cstr(item)});
                 return false;
             },
             .none => {},
