@@ -1,59 +1,91 @@
 // zend.multibyte's script filter (zend_language_scanner.l with mbstring's
 // encodings): a script's encoding is found from its byte order mark or its
 // NUL bytes (zend.detect_unicode) or zend.script_encoding, and the script is
-// converted to the internal encoding before it is lexed. an encoding the
-// lexer can't read (Shift_JIS, whose second bytes can be a backslash or a
-// quote) is lexed as UTF-8 and its string literals converted back after
-// (zend_multibyte_set_filter's output filter). the unicode encodings, the
-// single-byte ones the lexer reads as they are and Shift_JIS are converted;
-// a script in another encoding is lexed as it is
+// converted as zend_multibyte_set_filter decides: to the internal encoding
+// when the lexer can read that one, else to UTF-8 with its string literals
+// converted on to the internal encoding (the scanner's output filter)
 const std = @import("std");
-const mb_encodings = @import("../stdlib/mb_encodings_generated.zig");
-const sjis = @import("../stdlib/sjis.zig");
+const mbfl = @import("../stdlib/mbstring/mbfl.zig");
+const encodings = @import("../stdlib/mbstring/encodings.zig");
 
-pub const Encoding = enum {
-    utf8,
-    utf16be,
-    utf16le,
-    utf32be,
-    utf32le,
-    latin1,
-    ascii,
-    sjis,
-    // an encoding zphp doesn't convert (EUC-JP, ...)
-    other,
+pub const Encoding = *const mbfl.Encoding;
 
-    // zend_multibyte_check_lexer_compatibility: an ascii-compatible
-    // encoding whose multibyte characters never contain ascii bytes
-    fn lexerCompatible(self: Encoding) bool {
-        return switch (self) {
-            .utf8, .latin1, .ascii => true,
-            else => false,
-        };
-    }
-};
+// zend_multibyte_check_lexer_compatibility (mbstring's checker): an
+// encoding whose bytes in the ascii range are always ascii
+fn lexerCompatible(e: Encoding) bool {
+    return e.flag & mbfl.ENCTYPE_GL_UNSAFE == 0;
+}
 
 // set at startup from the ini, like CG(script_encoding_list) and
 // CG(detect_unicode)
 pub var script_encoding: ?Encoding = null;
 pub var detect_unicode: bool = true;
-pub var internal_encoding: Encoding = .utf8;
+pub var internal_encoding: ?Encoding = null;
 
-// the encoding the script just filtered wants its string literals in, for
-// the compile that follows (php's LANG_SCNG(output_filter)); taken by it
-pub threadlocal var literal_encoding: ?Encoding = null;
+fn internal() Encoding {
+    return internal_encoding orelse encodings.utf_8;
+}
 
-// the literal encoding of the script being compiled
-pub threadlocal var active_literal_encoding: ?Encoding = null;
+// how the literals of the script just filtered are converted (php's
+// LANG_SCNG(output_filter)), for the compile that follows; taken by it
+pub const LiteralFilter = struct { from: Encoding, to: Encoding };
+pub threadlocal var literal_encoding: ?LiteralFilter = null;
 
-pub fn takeLiteralEncoding() ?Encoding {
+// the literal filter of the script being compiled
+pub threadlocal var active_literal_encoding: ?LiteralFilter = null;
+
+pub fn takeLiteralEncoding() ?LiteralFilter {
     defer literal_encoding = null;
     return literal_encoding;
 }
 
-// a string literal's text in the encoding php's output filter gives it
-pub fn convertLiteral(allocator: std.mem.Allocator, text: []const u8, to: Encoding) ![]u8 {
-    return convert(allocator, text, .utf8, to);
+// the script as it was before the input filter converted it, which
+// zend_get_scanned_file_offset maps offsets back into; set by filterScript,
+// taken (and freed) by the compile that follows
+pub const Original = struct { bytes: []u8, from: Encoding, to: Encoding, allocator: std.mem.Allocator };
+pub threadlocal var filtered_original: ?Original = null;
+pub threadlocal var active_original: ?Original = null;
+
+pub fn takeOriginal() ?Original {
+    defer filtered_original = null;
+    return filtered_original;
+}
+
+pub fn freeOriginal(o: ?Original) void {
+    if (o) |x| x.allocator.free(x.bytes);
+}
+
+// zend_get_scanned_file_offset: the offset in the unfiltered script whose
+// prefix filters to `offset` bytes
+pub fn originalOffset(offset_in: usize) usize {
+    const o = active_original orelse return offset_in;
+    const target = offset_in;
+    var offset = @min(offset_in, o.bytes.len);
+    var steps: usize = 0;
+    while (steps <= o.bytes.len + 1) : (steps += 1) {
+        const converted = convert(o.allocator, o.bytes[0..offset], o.from, o.to) catch return offset_in;
+        const length = converted.len;
+        o.allocator.free(converted);
+        if (length == target) return offset;
+        if (length > target) {
+            if (offset == 0) return offset_in;
+            offset -= 1;
+        } else {
+            if (offset >= o.bytes.len) return offset_in;
+            offset += 1;
+        }
+    }
+    return offset_in;
+}
+
+fn keepOriginal(allocator: std.mem.Allocator, script: []const u8, from: Encoding, to: Encoding) !void {
+    freeOriginal(filtered_original);
+    filtered_original = .{ .bytes = try allocator.dupe(u8, script), .from = from, .to = to, .allocator = allocator };
+}
+
+// a string literal's text as the output filter gives it
+pub fn convertLiteral(allocator: std.mem.Allocator, text: []const u8, filter: LiteralFilter) ![]u8 {
+    return convert(allocator, text, filter.from, filter.to);
 }
 
 // a name in zend.script_encoding mbstring doesn't know, which php warns
@@ -62,17 +94,18 @@ pub var invalid_script_encoding: ?[]const u8 = null;
 
 // the ini settings the filter reads: zend.script_encoding (a list, as
 // php_mb_parse_encoding_list reads it; the first entry is used),
-// zend.detect_unicode, and the internal encoding (internal_encoding, else
-// default_charset)
+// zend.detect_unicode, and the internal encoding mbstring starts with
+// (mbstring.internal_encoding, internal_encoding, default_charset; UTF-8
+// for a name it doesn't know)
 pub fn configure(get: *const fn ([]const u8) ?[]const u8) void {
     if (get("zend.detect_unicode")) |v| detect_unicode = iniTrue(v);
-    const internal = blk: {
-        for ([_][]const u8{ "internal_encoding", "mbstring.internal_encoding", "default_charset" }) |name| {
-            if (get(name)) |v| if (v.len > 0) break :blk v;
+    const name = blk: {
+        for ([_][]const u8{ "mbstring.internal_encoding", "internal_encoding", "default_charset" }) |n| {
+            if (get(n)) |v| if (v.len > 0) break :blk v;
         }
         break :blk "UTF-8";
     };
-    internal_encoding = classify(internal);
+    internal_encoding = encodings.byName(name) orelse encodings.utf_8;
     script_encoding = null;
     invalid_script_encoding = null;
     const raw = get("zend.script_encoding") orelse return;
@@ -81,16 +114,22 @@ pub fn configure(get: *const fn ([]const u8) ?[]const u8) void {
     var names = std.mem.splitScalar(u8, list, ',');
     var first: ?Encoding = null;
     while (names.next()) |entry| {
-        const name = std.mem.trim(u8, entry, " \t");
-        if (name.len == 0 and list.len == 0) break;
-        if (std.ascii.eqlIgnoreCase(name, "auto")) continue;
-        if (!knownEncoding(name)) {
-            invalid_script_encoding = name;
+        const item = std.mem.trim(u8, entry, " \t");
+        if (item.len == 0 and list.len == 0) break;
+        if (std.ascii.eqlIgnoreCase(item, "auto")) continue;
+        const e = encodings.byName(item) orelse {
+            invalid_script_encoding = item;
             return;
-        }
-        if (first == null) first = classify(name);
+        };
+        if (first == null) first = e;
     }
     script_encoding = first;
+}
+
+// an id for the compile cache's key
+pub fn cacheId(e: ?Encoding) u8 {
+    const x = e orelse return 0;
+    return @intCast(@intFromEnum(x.no_encoding) + 2);
 }
 
 fn iniTrue(v: []const u8) bool {
@@ -101,28 +140,7 @@ fn iniTrue(v: []const u8) bool {
 // mbstring's name lookup: the canonical names, mime names and aliases, in
 // any case
 pub fn knownEncoding(name: []const u8) bool {
-    for (mb_encodings.encodings) |e| {
-        if (std.ascii.eqlIgnoreCase(name, e.name) or (e.mime.len > 0 and std.ascii.eqlIgnoreCase(name, e.mime))) return true;
-        for (e.aliases) |alias| if (std.ascii.eqlIgnoreCase(name, alias)) return true;
-    }
-    return false;
-}
-
-pub fn classify(name: []const u8) Encoding {
-    const table = [_]struct { []const u8, Encoding }{
-        .{ "UTF-8", .utf8 },        .{ "utf8", .utf8 },
-        .{ "UTF-16BE", .utf16be },  .{ "UTF-16LE", .utf16le },
-        .{ "UTF-16", .utf16be },    .{ "utf16", .utf16be },
-        .{ "UTF-32BE", .utf32be },  .{ "UTF-32LE", .utf32le },
-        .{ "UTF-32", .utf32be },    .{ "utf32", .utf32be },
-        .{ "ISO-8859-1", .latin1 }, .{ "ISO8859-1", .latin1 },
-        .{ "latin1", .latin1 },     .{ "ASCII", .ascii },
-        .{ "US-ASCII", .ascii },    .{ "SJIS", .sjis },
-        .{ "Shift_JIS", .sjis },    .{ "x-sjis", .sjis },
-        .{ "SHIFT-JIS", .sjis },
-    };
-    for (table) |t| if (std.ascii.eqlIgnoreCase(name, t[0])) return t[1];
-    return .other;
+    return encodings.byName(name) != null;
 }
 
 const bom_utf32be = "\x00\x00\xfe\xff";
@@ -137,7 +155,7 @@ const Detected = struct { encoding: Encoding, bom: usize };
 fn detectUnicode(script: []const u8) ?Detected {
     if (script.len < bom_utf32le.len) return null;
     const boms = [_]struct { []const u8, Encoding }{
-        .{ bom_utf32be, .utf32be }, .{ bom_utf32le, .utf32le }, .{ bom_utf16be, .utf16be }, .{ bom_utf16le, .utf16le }, .{ bom_utf8, .utf8 },
+        .{ bom_utf32be, encodings.utf_32be }, .{ bom_utf32le, encodings.utf_32le }, .{ bom_utf16be, encodings.utf_16be }, .{ bom_utf16le, encodings.utf_16le }, .{ bom_utf8, encodings.utf_8 },
     };
     for (boms) |b| if (std.mem.startsWith(u8, script, b[0])) return .{ .encoding = b[1], .bom = b[0].len };
     const nul = std.mem.indexOfScalar(u8, script, 0) orelse return null;
@@ -197,12 +215,12 @@ fn detectUtfEncoding(script: []const u8) Encoding {
         }
         offset += wchar_size;
     }
-    if (wchar_size == 2) return if (le) .utf16le else .utf16be;
-    return if (le) .utf32le else .utf32be;
+    if (wchar_size == 2) return if (le) encodings.utf_16le else encodings.utf_16be;
+    return if (le) encodings.utf_32le else encodings.utf_32be;
 }
 
-// the script as the lexer reads it, or null when it is read as it is.
-// error.Unconvertible is php's "Could not convert the script" fatal
+// the script as the lexer reads it, or null when it is read as it is
+// (zend_multibyte_set_filter's input filter)
 pub fn filterScript(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
     var script = source;
     var encoding: ?Encoding = null;
@@ -216,29 +234,28 @@ pub fn filterScript(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
     if (encoding == null) encoding = script_encoding;
     const from = encoding orelse return null;
     const unchanged = if (script.len == source.len) null else try allocator.dupe(u8, script);
-    if (from == .other or internal_encoding == .other) return unchanged;
-    // zend_multibyte_set_filter: the script is read in the internal
-    // encoding when the lexer can read that one, else in UTF-8, with its
-    // string literals converted to the internal encoding
-    if (from == internal_encoding) {
-        if (from.lexerCompatible()) return unchanged;
+    const to = internal();
+    if (from == to) {
+        if (lexerCompatible(from)) return unchanged;
+        // lexed through UTF-8, its literals converted back
         if (unchanged) |u| allocator.free(u);
-        literal_encoding = from;
-        return try convert(allocator, script, from, .utf8);
+        literal_encoding = .{ .from = encodings.utf_8, .to = from };
+        try keepOriginal(allocator, script, from, encodings.utf_8);
+        return try convert(allocator, script, from, encodings.utf_8);
     }
-    if (internal_encoding.lexerCompatible()) {
+    if (lexerCompatible(to)) {
         if (unchanged) |u| allocator.free(u);
-        return try convert(allocator, script, from, internal_encoding);
+        try keepOriginal(allocator, script, from, to);
+        return try convert(allocator, script, from, to);
     }
-    if (from.lexerCompatible()) {
-        // read as it is; its literals are converted from it. only UTF-8
-        // literals are converted, as the lexer's own text is
-        if (from == .utf8) literal_encoding = internal_encoding;
+    if (lexerCompatible(from)) {
+        literal_encoding = .{ .from = from, .to = to };
         return unchanged;
     }
     if (unchanged) |u| allocator.free(u);
-    literal_encoding = internal_encoding;
-    return try convert(allocator, script, from, .utf8);
+    literal_encoding = .{ .from = encodings.utf_8, .to = to };
+    try keepOriginal(allocator, script, from, encodings.utf_8);
+    return try convert(allocator, script, from, encodings.utf_8);
 }
 
 // the encoding a `declare(encoding='...')` at the start of the script names
@@ -260,100 +277,22 @@ fn declaredEncoding(script: []const u8) ?Encoding {
     const quote = script[p];
     const end = std.mem.indexOfScalarPos(u8, script, p + 1, quote) orelse return null;
     const name = script[p + 1 .. end];
-    if (!knownEncoding(name)) return null;
-    return classify(name);
+    return encodings.byName(name);
 }
 
-// mbstring's conversion: an ill-formed sequence or a character the target
-// lacks becomes '?'
+// php_mb_zend_encoding_converter: mb_fast_convert with the default
+// substitute, '?'
 fn convert(allocator: std.mem.Allocator, input: []const u8, from: Encoding, to: Encoding) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < input.len) {
-        var cp: ?u21 = null;
-        switch (from) {
-            .utf8 => {
-                const len = std.unicode.utf8ByteSequenceLength(input[i]) catch 1;
-                if (i + len <= input.len) cp = std.unicode.utf8Decode(input[i .. i + len]) catch null;
-                i += if (cp != null) len else 1;
-            },
-            .latin1 => {
-                cp = input[i];
-                i += 1;
-            },
-            .ascii => {
-                if (input[i] < 0x80) cp = input[i];
-                i += 1;
-            },
-            .utf16be, .utf16le => {
-                if (i + 2 > input.len) {
-                    i = input.len;
-                } else {
-                    const unit = readUnit16(input[i..], from == .utf16le);
-                    i += 2;
-                    if (unit >= 0xd800 and unit <= 0xdbff) {
-                        if (i + 2 <= input.len) {
-                            const low = readUnit16(input[i..], from == .utf16le);
-                            if (low >= 0xdc00 and low <= 0xdfff) {
-                                i += 2;
-                                cp = @intCast(0x10000 + ((@as(u32, unit) - 0xd800) << 10) + (low - 0xdc00));
-                            }
-                        }
-                    } else if (unit < 0xdc00 or unit > 0xdfff) cp = @intCast(unit);
-                }
-            },
-            .utf32be, .utf32le => {
-                if (i + 4 > input.len) {
-                    i = input.len;
-                } else {
-                    const b = input[i .. i + 4];
-                    const v: u32 = if (from == .utf32le)
-                        @as(u32, b[0]) | (@as(u32, b[1]) << 8) | (@as(u32, b[2]) << 16) | (@as(u32, b[3]) << 24)
-                    else
-                        @as(u32, b[3]) | (@as(u32, b[2]) << 8) | (@as(u32, b[1]) << 16) | (@as(u32, b[0]) << 24);
-                    i += 4;
-                    if (v <= 0x10ffff and (v < 0xd800 or v > 0xdfff)) cp = @intCast(v);
-                }
-            },
-            .sjis => {
-                const d = sjis.decode(input, i);
-                cp = d.cp;
-                i += d.len;
-            },
-            .other => unreachable,
-        }
-        const c = cp orelse {
-            try out.append(allocator, '?');
-            continue;
-        };
-        switch (to) {
-            .utf8 => {
-                var buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(c, &buf) catch {
-                    try out.append(allocator, '?');
-                    continue;
-                };
-                try out.appendSlice(allocator, buf[0..n]);
-            },
-            .latin1 => try out.append(allocator, if (c <= 0xff) @intCast(c) else '?'),
-            .ascii => try out.append(allocator, if (c < 0x80) @intCast(c) else '?'),
-            .sjis => if (!try sjis.encode(&out, allocator, c)) try out.append(allocator, '?'),
-            else => unreachable,
-        }
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn readUnit16(b: []const u8, le: bool) u16 {
-    return if (le) @as(u16, b[0]) | (@as(u16, b[1]) << 8) else (@as(u16, b[0]) << 8) | @as(u16, b[1]);
+    return encodings.convert(allocator, input, from, to, '?', mbfl.ILLEGAL_MODE_CHAR, null);
 }
 
 test "a byte order mark names the script's encoding and goes" {
     const a = std.testing.allocator;
     script_encoding = null;
-    internal_encoding = .latin1;
-    defer internal_encoding = .utf8;
+    internal_encoding = encodings.iso8859_1;
+    defer internal_encoding = null;
+    // the unfiltered script is kept for the compile that would follow
+    defer freeOriginal(takeOriginal());
     const utf8 = (try filterScript(a, "\xef\xbb\xbf<?php echo 1;")).?;
     defer a.free(utf8);
     try std.testing.expectEqualStrings("<?php echo 1;", utf8);

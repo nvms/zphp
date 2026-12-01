@@ -237,6 +237,12 @@ pub fn compileWithOrigin(ast: *const Ast, allocator: Allocator, origin: Origin) 
     const outer_literal_encoding = multibyte.active_literal_encoding;
     multibyte.active_literal_encoding = multibyte.takeLiteralEncoding();
     defer multibyte.active_literal_encoding = outer_literal_encoding;
+    const outer_original = multibyte.active_original;
+    multibyte.active_original = multibyte.takeOriginal();
+    defer {
+        multibyte.freeOriginal(multibyte.active_original);
+        multibyte.active_original = outer_original;
+    }
     var c = Compiler{
         .ast = ast,
         .chunk = .{},
@@ -836,7 +842,7 @@ pub const Compiler = struct {
             },
         };
         defer self.allocator.free(name);
-        if (!@import("../stdlib/strings.zig").mbEncodingKnown(name)) try self.warn(declare, 128, "Unsupported encoding [{s}]", .{name});
+        if (!multibyte.knownEncoding(name)) try self.warn(declare, 128, "Unsupported encoding [{s}]", .{name});
     }
 
     // zend_compile_return: a bare return in a function with a return type,
@@ -1483,7 +1489,7 @@ pub const Compiler = struct {
                 // zend_compile_const: `\__COMPILER_HALT_OFFSET__` is the
                 // offset too (namespace\ names another constant)
                 if (self.ast.halt_offset) |offset| if (std.mem.eql(u8, std.mem.trimStart(u8, resolved, "\\"), "__COMPILER_HALT_OFFSET__")) {
-                    try self.emitLiteral(.{ .int = offset });
+                    try self.emitLiteral(.{ .int = @intCast(multibyte.originalOffset(offset)) });
                     return;
                 };
                 // a qualified name is no `use const` alias
@@ -1589,7 +1595,7 @@ pub const Compiler = struct {
             return;
         }
         if (self.ast.halt_offset) |offset| if (std.mem.eql(u8, name, "__COMPILER_HALT_OFFSET__")) {
-            try self.emitLiteral(.{ .int = offset });
+            try self.emitLiteral(.{ .int = @intCast(multibyte.originalOffset(offset)) });
             return;
         };
         if (std.mem.eql(u8, magic, "__LINE__")) {

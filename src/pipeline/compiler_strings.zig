@@ -7,7 +7,8 @@ const interp = @import("interp.zig");
 const multibyte = @import("multibyte.zig");
 
 // a literal's text as php's scanner output filter leaves it: converted from
-// the UTF-8 a Shift_JIS script was lexed in back to its encoding
+// what the lexer read (UTF-8, or the script's own encoding) to the encoding
+// the script's strings are in
 fn literalText(self: *Compiler, text: []const u8) Allocator.Error![]const u8 {
     const to = multibyte.active_literal_encoding orelse return text;
     const converted = try multibyte.convertLiteral(self.allocator, text, to);

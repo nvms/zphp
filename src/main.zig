@@ -516,7 +516,7 @@ fn compileCachePath(allocator: std.mem.Allocator, path: []const u8, stat: std.Io
     // and declare(encoding) warns differently with zend.multibyte on
     hasher.update(&.{@intFromBool(@import("pipeline/compiler.zig").zend_multibyte)});
     // and the encodings its script filter converts between
-    hasher.update(&.{ @intFromBool(multibyte.detect_unicode), @backingInt(multibyte.internal_encoding), if (multibyte.script_encoding) |e| @backingInt(e) + 1 else 0 });
+    hasher.update(&.{ @intFromBool(multibyte.detect_unicode), multibyte.cacheId(multibyte.internal_encoding), multibyte.cacheId(multibyte.script_encoding) });
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
     const cache_root = try compileCacheRoot(allocator);
