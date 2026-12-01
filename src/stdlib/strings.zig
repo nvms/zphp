@@ -1947,7 +1947,11 @@ fn sanitizeParseStrKey(ctx: *NativeContext, name: []const u8) !Value.String {
     return Value.String.adopt(ctx.allocator, buf);
 }
 
-pub fn insertParsedKey(ctx: *NativeContext, root: *PhpArray, key: []const u8, value: Value) !void {
+pub fn insertParsedKey(ctx: *NativeContext, root: *PhpArray, key_in: []const u8, value: Value) !void {
+    // php_register_variable_ex ignores leading spaces in the name, and a
+    // name that is then empty
+    const key = std.mem.trimStart(u8, key_in, " ");
+    if (key.len == 0) return;
     // split "a[b][c]" -> base="a", segs=["b","c"]. an empty segment "[]" means append.
     const open = std.mem.indexOfScalar(u8, key, '[');
     const raw_base = if (open) |o| key[0..o] else key;
