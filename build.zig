@@ -3,6 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // zig's own x86_64 backend needs a fraction of llvm's memory for a debug
+    // build; ci and release builds keep llvm
+    const use_llvm = b.option(bool, "llvm", "compile with llvm (default); false tries zig's own backend for debug builds") orelse true;
 
     // the fast loop object compiles the runtime too; this tells that copy to
     // reach shared per-thread state through the main object's exports
@@ -37,7 +40,7 @@ pub fn build(b: *std.Build) void {
     const fast_loop_obj = b.addObject(.{
         .name = "fast_loop",
         .root_module = fast_loop_mod,
-        .use_llvm = true,
+        .use_llvm = use_llvm,
     });
 
     linkLib(b, exe_mod, "libpcre2-8", "pcre2-8", .static, .yes);
@@ -87,7 +90,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "zphp",
         .root_module = exe_mod,
-        .use_llvm = true,
+        .use_llvm = use_llvm,
         .linkage = if (static_musl) .static else null,
     });
     exe.stack_size = 64 * 1024 * 1024;
@@ -110,7 +113,7 @@ pub fn build(b: *std.Build) void {
     const fast_loop_test_obj = b.addObject(.{
         .name = "fast_loop_test",
         .root_module = fast_loop_test_mod,
-        .use_llvm = true,
+        .use_llvm = use_llvm,
     });
 
     const test_mod = b.createModule(.{
@@ -147,7 +150,7 @@ pub fn build(b: *std.Build) void {
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
-        .use_llvm = true,
+        .use_llvm = use_llvm,
     });
     unit_tests.stack_size = 64 * 1024 * 1024;
 
