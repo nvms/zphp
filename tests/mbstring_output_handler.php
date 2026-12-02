@@ -14,8 +14,12 @@ $cases = [
     ['-d output_handler=mb_output_handler -d mbstring.http_output=HTML-ENTITIES', 'echo "äö€ &amp;", "\n";'],
     ['-d output_buffering=4096', 'print_r(ob_get_status()); echo "buffered\n";'],
 ];
+// each case runs from a file: windows' shell can't pass php code through -r
+$file = sys_get_temp_dir() . '/zphp-mb-output-handler-' . getmypid() . '.php';
 foreach ($cases as [$ini, $code]) {
+    file_put_contents($file, "<?php " . $code);
     $base = str_contains($ini, "output_buffering") ? "" : "-d output_buffering=0";
-    $out = shell_exec(PHP_BINARY . " -d error_reporting=0 -d display_errors=1 $base $ini -r " . escapeshellarg($code) . " 2>&1");
+    $out = shell_exec(escapeshellarg(PHP_BINARY) . " -d error_reporting=0 -d display_errors=1 $base $ini " . escapeshellarg($file) . " 2>&1");
     echo $ini, "\n", $out, "\n";
 }
+unlink($file);
