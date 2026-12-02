@@ -140,6 +140,12 @@ pub const State = struct {
     modified: std.ArrayListUnmanaged([]const u8) = .empty,
     // SID was registered by the session (CONST_DEPRECATED)
     sid_deprecated: bool = false,
+    // a save handler called exit(): what follows in the session function
+    // runs as php's does under unwind_exit, calling no more handlers
+    handler_exited: bool = false,
+    // PS(http_session_vars) is set: the session has a $_SESSION, which
+    // destroying it or the end of the request takes away
+    vars_bound: bool = false,
 };
 
 fn str(s: *const Str) []const u8 {
@@ -154,6 +160,14 @@ fn setStr(vm: *VM, s: *Str, v: []const u8) !void {
 pub fn get(vm: *VM) RuntimeError!*State {
     if (vm.session) |st| return st;
     return create(vm, false);
+}
+
+// the state as a session function starts using it: nothing of an exit()
+// an earlier call's handler unwound is left
+fn enter(vm: *VM) RuntimeError!*State {
+    const st = try get(vm);
+    st.handler_exited = false;
+    return st;
 }
 
 fn create(vm: *VM, report: bool) RuntimeError!*State {
@@ -235,6 +249,7 @@ fn rshutdownGlobals(vm: *VM, st: *State) RuntimeError!void {
             if (err == error.OutOfMemory) return err;
         };
     }
+    st.vars_bound = false;
     if (st.id) |id| vm.allocator.free(id);
     st.id = null;
     if (st.session_vars) |v| vm.allocator.free(v);
@@ -292,7 +307,16 @@ fn docrefText(vm: *VM, level: i64, msg: []const u8) RuntimeError!void {
     if (vm.session) |st| if (st.quiet) return;
     const full = try std.fmt.allocPrint(vm.allocator, "{s}{s}{s}", .{ activeLabel(vm), if (atPhase(vm)) ": " else "(): ", msg });
     defer vm.allocator.free(full);
-    if (atPhase(vm)) return vm.raiseErrorAt(level, full, .{ .file = "Unknown", .line = 0 });
+    if (atPhase(vm)) {
+        vm.raiseErrorAt(level, full, .{ .file = "Unknown", .line = 0 }) catch |err| {
+            // a fatal error while the module starts doesn't bail out
+            const starting = if (vm.session) |st| st.phase == .startup else false;
+            if (err != error.RuntimeError or level != E_ERROR or !starting) return err;
+            vm.exit_requested = false;
+            vm.unclean_shutdown = false;
+        };
+        return;
+    }
     return vm.raiseError(level, full);
 }
 
@@ -330,8 +354,12 @@ fn headersSent(vm: *VM) RuntimeError!bool {
     return vm.headers_sent;
 }
 
+// EG(exception): an exception, or the unwinding of an exit() a save
+// handler called, is under way
 fn pending(vm: *VM) bool {
-    return vm.pending_exception != null;
+    if (vm.pending_exception != null) return true;
+    const st = vm.session orelse return false;
+    return st.handler_exited;
 }
 
 // ======================================================================
@@ -448,22 +476,31 @@ fn iniCurrent(vm: *VM, name: []const u8) []const u8 {
     return "";
 }
 
-// $_SESSION when it is an array (IF_SESSION_VARS)
+// $_SESSION when it is an array
 fn sessionVars(vm: *VM) ?*PhpArray {
     const v = vm.request_vars.get("$_SESSION") orelse return null;
     return if (v == .array) v.array else null;
+}
+
+// IF_SESSION_VARS: the session's $_SESSION, when it has one and it is an
+// array
+fn boundVars(vm: *VM) ?*PhpArray {
+    const st = vm.session orelse return null;
+    if (!st.vars_bound) return null;
+    return sessionVars(vm);
 }
 
 // php_session_track_init: a fresh, empty $_SESSION
 fn trackInit(vm: *VM) RuntimeError!void {
     const arr = try vm.allocArray();
     try vm.putRequestVar("$_SESSION", .{ .array = arr });
+    if (vm.session) |st| st.vars_bound = true;
 }
 
 // $_SESSION emptied in place (SEPARATE_ARRAY and zend_hash_clean): a new
 // array, so a copy someone holds keeps its contents
 fn cleanVars(vm: *VM) RuntimeError!void {
-    if (sessionVars(vm) == null) return;
+    if (boundVars(vm) == null) return;
     try trackInit(vm);
 }
 
@@ -839,7 +876,7 @@ pub fn iniAlter(vm: *VM, name: []const u8, value: []const u8) RuntimeError!bool 
 pub fn iniRestore(vm: *VM, name: []const u8) RuntimeError!bool {
     if (!vm.ic.?.ini_values.contains(name)) return true;
     const st = try get(vm);
-    const original = ini_config.get(name) orelse if (findEntry(name)) |e| e.default else "";
+    const original = originalValue(name);
     if (isUrlRewriterIni(name)) {
         if (urlRewriterDeprecation(name, original)) |what| try docref(vm, E_DEPRECATED, "{s} INI setting is deprecated", .{what});
         return true;
@@ -848,11 +885,19 @@ pub fn iniRestore(vm: *VM, name: []const u8) RuntimeError!bool {
     return runHandler(vm, st, entry, original, .runtime);
 }
 
+// the value a setting had before the script changed it
+fn originalValue(name: []const u8) []const u8 {
+    if (ini_config.get(name)) |v| return v;
+    if (findEntry(name)) |e| return e.default;
+    if (std.mem.eql(u8, name, "session.trans_sid_tags")) return "a=href,area=href,frame=src,form=";
+    return "";
+}
+
 // zend_ini_deactivate: the settings changed this request go back through
 // their handlers
 fn deactivateIni(vm: *VM, st: *State) RuntimeError!void {
     for (st.modified.items) |name| {
-        const original = ini_config.get(name) orelse if (findEntry(name)) |e| e.default else "";
+        const original = originalValue(name);
         if (isUrlRewriterIni(name)) {
             if (urlRewriterDeprecation(name, original)) |what| try docref(vm, E_DEPRECATED, "{s} INI setting is deprecated", .{what});
             continue;
@@ -868,7 +913,9 @@ fn deactivateIni(vm: *VM, st: *State) RuntimeError!void {
 // ======================================================================
 
 // ps_call_handler: a user save handler, with its return value (undef when
-// it couldn't be called or threw); exit() and fatal errors propagate
+// it couldn't be called, threw or exited). a fatal error is php's bailout,
+// which leaves in_save_handler set; so is anything escaping a handler the
+// end of the request runs, where no frame can take it
 fn callHandler(vm: *VM, st: *State, which: Handler, args: []const Value) RuntimeError!Value {
     if (st.in_save_handler) {
         st.in_save_handler = false;
@@ -880,15 +927,21 @@ fn callHandler(vm: *VM, st: *State, which: Handler, args: []const Value) Runtime
     const callable = st.user[@intFromEnum(which)];
     if (callable == .undef) return .undef;
     st.in_save_handler = true;
-    defer if (vm.session) |s| {
-        s.in_save_handler = false;
-    };
     var ctx = vm.makeContext(null);
     const r = ctx.invokeCallable(callable, args) catch |err| {
-        if (err == error.OutOfMemory or vm.exit_requested or vm.uncatchable_fatal) return err;
+        if (err == error.OutOfMemory or vm.uncatchable_fatal) return err;
+        // an error with nothing pending is exit()
+        if (vm.pending_exception == null) st.handler_exited = true;
+        if (st.phase == .request_shutdown) return err;
+        st.in_save_handler = false;
         return .undef;
     };
-    if (pending(vm)) return .undef;
+    if (pending(vm)) {
+        if (st.phase == .request_shutdown) return error.RuntimeError;
+        st.in_save_handler = false;
+        return .undef;
+    }
+    st.in_save_handler = false;
     return if (r == .undef) .null else r;
 }
 
@@ -1062,7 +1115,7 @@ fn modUpdateTimestamp(vm: *VM, st: *State, mod: Module, key: []const u8, val: []
 
 // php_session_encode: $_SESSION in the configured format, or null
 fn encode(vm: *VM, st: *State) RuntimeError!?Value.String {
-    const vars = sessionVars(vm) orelse {
+    const vars = boundVars(vm) orelse {
         try docref(vm, E_WARNING, "Cannot encode non-existent session", .{});
         return null;
     };
@@ -1094,7 +1147,7 @@ fn encode(vm: *VM, st: *State) RuntimeError!?Value.String {
                     },
                     .string => |s| s.bytes(),
                 };
-                const current = sessionVars(vm) orelse continue;
+                const current = boundVars(vm) orelse continue;
                 const entry = current.getPtr(key) orelse continue;
                 if (kind == .php) {
                     if (std.mem.indexOfScalar(u8, name, '|') != null) {
@@ -1108,7 +1161,10 @@ fn encode(vm: *VM, st: *State) RuntimeError!?Value.String {
                     try w.raw(&.{@intCast(name.len)});
                     try w.raw(name);
                 }
-                try w.entry(entry.*);
+                // an exception leaves the rest written as php writes it
+                w.entry(entry.*) catch |err| {
+                    if (err == error.OutOfMemory or vm.uncatchable_fatal) return err;
+                };
             }
             return try Value.String.create(vm.allocator, w.buf.items);
         },
@@ -1129,7 +1185,10 @@ fn decodeWith(vm: *VM, st: *State, data: []const u8) RuntimeError!bool {
                 return false;
             };
             if (v) |val| {
-                if (val == .null) try trackInit(vm) else try vm.putRequestVar("$_SESSION", val);
+                if (val == .null) try trackInit(vm) else {
+                    try vm.putRequestVar("$_SESSION", val);
+                    st.vars_bound = true;
+                }
                 if (val == .string) val.string.release();
                 return true;
             }
@@ -1277,7 +1336,7 @@ fn initialize(vm: *VM, st: *State) RuntimeError!bool {
 // php_session_save_current_state
 fn saveCurrentState(vm: *VM, st: *State, write: bool) RuntimeError!void {
     const mod = st.mod.?;
-    if (write) if (sessionVars(vm) != null) {
+    if (write) if (boundVars(vm) != null) {
         var ok = true;
         var handler: Handler = .write;
         if (st.mod_data != null or st.mod_user_implemented) {
@@ -1302,12 +1361,20 @@ fn saveCurrentState(vm: *VM, st: *State, write: bool) RuntimeError!void {
             } else {
                 var name: std.ArrayListUnmanaged(u8) = .empty;
                 defer name.deinit(vm.allocator);
-                try callables.writeName(st.user[@intFromEnum(handler)], &name, vm.allocator);
+                try writeCallableName(vm, st.user[@intFromEnum(handler)], &name);
                 try docref(vm, E_WARNING, "Failed to write session data using user defined save handler. (session.save_path: {s}, handler: {s})", .{ save_path, name.items });
             }
         }
     };
     if (st.mod_data != null or st.mod_user_implemented) _ = try modClose(vm, st, mod);
+}
+
+// zend_get_callable_name, a closure named as php 8.4 names it
+fn writeCallableName(vm: *VM, callable: Value, buf: *std.ArrayListUnmanaged(u8)) !void {
+    if (callable == .object) if (callable.object.closureName()) |n| {
+        if (vm.functions.get(n)) |f| if (f.display_name.len > 0) return buf.appendSlice(vm.allocator, f.display_name);
+    };
+    return callables.writeName(callable, buf, vm.allocator);
 }
 
 // php_session_flush
@@ -1627,25 +1694,41 @@ pub fn requestStartup(vm: *VM) RuntimeError!void {
     };
 }
 
-// RSHUTDOWN: an active session is written and closed, the user handlers
+// RSHUTDOWN, first half: an active session is written. an exception or
+// exit() escaping a save handler here is php's bailout: the error is left
+// pending for the caller to report as uncaught, and the session stays
+// as the handler left it
+pub fn flushAtShutdown(vm: *VM) RuntimeError!void {
+    const st = vm.session orelse return;
+    if (st.phase == .request_shutdown) return;
+    st.phase = .request_shutdown;
+    st.handler_exited = false;
+    if (st.status == .active) {
+        _ = flush(vm, st, true) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (vm.pending_exception != null) return error.RuntimeError;
+        };
+    }
+}
+
+// RSHUTDOWN, second half: the session's module closed, the user handlers
 // released, and the settings changed this request taken back
 pub fn requestShutdown(vm: *VM) void {
     const st = vm.session orelse return;
-    st.phase = .request_shutdown;
-    const outer_exception = vm.takePending();
-    if (st.status == .active) _ = flush(vm, st, true) catch {};
-    if (vm.session) |s| {
-        rshutdownGlobals(vm, s) catch {};
-        for (&s.user) |*h| {
-            if (h.* != .undef) vm.releaseValue(h.*);
-            h.* = .undef;
-        }
-        deactivateIni(vm, s) catch {};
-        s.phase = .running;
+    if (st.phase != .request_shutdown) {
+        flushAtShutdown(vm) catch {};
+        if (vm.pending_exception != null) vm.discardPending();
     }
-    // an exception a handler threw here has no frame to reach
+    rshutdownGlobals(vm, st) catch {};
+    for (&st.user) |*h| {
+        if (h.* != .undef) vm.releaseValue(h.*);
+        h.* = .undef;
+    }
+    deactivateIni(vm, st) catch {};
+    // nothing can take an exception thrown here
     if (vm.pending_exception != null) vm.discardPending();
-    if (outer_exception) |e| vm.pending_exception = e;
+    st.handler_exited = false;
+    st.phase = .running;
 }
 
 // ======================================================================
@@ -1656,8 +1739,12 @@ fn boolResult(b: bool) NativeResult {
     return NativeResult.scalar(.{ .bool = b });
 }
 
+// RETURN_THROWS when a handler threw or exited
 fn finish(vm: *VM, result: NativeResult) RuntimeError!NativeResult {
-    if (pending(vm)) return error.RuntimeError;
+    if (pending(vm)) {
+        if (vm.session) |st| st.handler_exited = false;
+        return error.RuntimeError;
+    }
     return result;
 }
 
@@ -1683,7 +1770,7 @@ fn optPath(p: Args, index: usize, name: []const u8) RuntimeError!?[]const u8 {
 fn native_session_set_cookie_params(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
     const a = ctx.allocator;
-    const st = try get(vm);
+    const st = try enter(vm);
     const p = Args.init(ctx, "session_set_cookie_params", args);
     var options: ?*PhpArray = null;
     var lifetime_long: i64 = 0;
@@ -1788,7 +1875,7 @@ fn native_session_set_cookie_params(ctx: *NativeContext, args: []const Value) Ru
 }
 
 fn native_session_get_cookie_params(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const st = try get(ctx.vm);
+    const st = try enter(ctx.vm);
     const arr = try ctx.createArray();
     const a = ctx.allocator;
     try arr.set(a, .{ .string = Value.String.borrowed("lifetime") }, .{ .int = st.cookie_lifetime });
@@ -1810,7 +1897,7 @@ fn native_session_name(ctx: *NativeContext, args: []const Value) RuntimeError!Na
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_name", args);
     const name = try optPath(p, 0, "name");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (name != null and !try canChange(vm, st, "name", false)) return boolResult(false);
     const result = try NativeResult.copyString(ctx.allocator, str(&st.session_name));
     if (name) |n| _ = iniAlter(vm, "session.name", n) catch |err| {
@@ -1824,7 +1911,7 @@ fn native_session_module_name(ctx: *NativeContext, args: []const Value) RuntimeE
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_module_name", args);
     const name = try optPath(p, 0, "module");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (name != null and !try canChange(vm, st, "save handler module", false)) return boolResult(false);
     const current: []const u8 = if (st.mod) |m| m.name() else "";
     if (name) |n| {
@@ -1916,7 +2003,7 @@ fn registerShutdown(vm: *VM) RuntimeError!void {
 
 fn native_session_set_save_handler(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     if (args.len <= 2) {
         const p = Args.init(ctx, "session_set_save_handler", args);
         const obj = if (args.len > 0 and args[0] == .object and vm.isInstanceOf(args[0].object.class_name, "SessionHandlerInterface")) args[0].object else {
@@ -1979,7 +2066,7 @@ fn native_session_save_path(ctx: *NativeContext, args: []const Value) RuntimeErr
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_save_path", args);
     const name = try optPath(p, 0, "path");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (name != null and !try canChange(vm, st, "save path", false)) return boolResult(false);
     const result = try NativeResult.copyString(ctx.allocator, str(&st.save_path));
     if (name) |n| _ = iniAlter(vm, "session.save_path", n) catch |err| {
@@ -1993,7 +2080,7 @@ fn native_session_id(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_id", args);
     const name = try p.strOrNull(0, "id");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (name != null and !try canChange(vm, st, "ID", true)) return boolResult(false);
     const current: []const u8 = if (st.id) |id| (if (std.mem.indexOfScalar(u8, id, 0)) |nul| id[0..nul] else id) else "";
     const result = try NativeResult.copyString(ctx.allocator, current);
@@ -2008,7 +2095,7 @@ fn native_session_regenerate_id(ctx: *NativeContext, args: []const Value) Runtim
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_regenerate_id", args);
     const del_ses = if (args.len > 0) try p.boolean(0, "delete_old_session", false) else false;
-    const st = try get(vm);
+    const st = try enter(vm);
     if (st.status != .active) {
         try alreadyStartedError(vm, st, E_WARNING, "Session ID cannot be regenerated when there is no active session");
         return boolResult(false);
@@ -2095,7 +2182,7 @@ fn native_session_create_id(ctx: *NativeContext, args: []const Value) RuntimeErr
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_create_id", args);
     const prefix: []const u8 = if (args.len > 0) try p.path(0, "prefix") else "";
-    const st = try get(vm);
+    const st = try enter(vm);
     if (prefix.len > 0) {
         if (prefix.len > max_sid_length) {
             try throwError(vm, "ValueError", "session_create_id(): Argument #1 ($prefix) cannot be longer than {d} characters", .{max_sid_length});
@@ -2139,7 +2226,7 @@ fn native_session_cache_limiter(ctx: *NativeContext, args: []const Value) Runtim
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_cache_limiter", args);
     const limiter = try p.strOrNull(0, "value");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (limiter != null and st.status == .active) {
         try alreadyStartedError(vm, st, E_WARNING, "Session cache limiter cannot be changed when a session is active");
         return boolResult(false);
@@ -2160,7 +2247,7 @@ fn native_session_cache_expire(ctx: *NativeContext, args: []const Value) Runtime
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_cache_expire", args);
     const expires = try p.longOrNull(0, "value");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (expires != null and st.status == .active) {
         try alreadyStartedError(vm, st, E_WARNING, "Session cache expiration cannot be changed when a session is active");
         return NativeResult.scalar(.{ .int = st.cache_expire });
@@ -2179,7 +2266,7 @@ fn native_session_cache_expire(ctx: *NativeContext, args: []const Value) Runtime
 
 fn native_session_encode(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     const enc = try encode(vm, st) orelse return finish(vm, boolResult(false));
     if (pending(vm)) {
         enc.release();
@@ -2192,7 +2279,7 @@ fn native_session_decode(ctx: *NativeContext, args: []const Value) RuntimeError!
     const vm = ctx.vm;
     const p = Args.init(ctx, "session_decode", args);
     const data = try p.str(0, "data");
-    const st = try get(vm);
+    const st = try enter(vm);
     if (st.status != .active) {
         try docref(vm, E_WARNING, "Session data cannot be decoded when there is no active session", .{});
         return boolResult(false);
@@ -2211,7 +2298,7 @@ fn startSetIni(vm: *VM, name: []const u8, value: []const u8) RuntimeError!bool {
 
 fn native_session_start(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     var read_and_close = false;
     if (st.status == .active) {
         try alreadyStartedError(vm, st, E_NOTICE, "Ignoring session_start() because a session is already active");
@@ -2277,12 +2364,12 @@ fn native_session_start(ctx: *NativeContext, args: []const Value) RuntimeError!N
 
 fn native_session_destroy(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    return finish(vm, boolResult(try destroy(vm, try get(vm))));
+    return finish(vm, boolResult(try destroy(vm, try enter(vm))));
 }
 
 fn native_session_unset(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     if (st.status != .active) return boolResult(false);
     try cleanVars(vm);
     return boolResult(true);
@@ -2290,7 +2377,7 @@ fn native_session_unset(ctx: *NativeContext, _: []const Value) RuntimeError!Nati
 
 fn native_session_gc(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     if (st.status != .active) {
         try docref(vm, E_WARNING, "Session cannot be garbage collected when there is no active session", .{});
         return boolResult(false);
@@ -2302,21 +2389,21 @@ fn native_session_gc(ctx: *NativeContext, _: []const Value) RuntimeError!NativeR
 
 fn native_session_write_close(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    return finish(vm, boolResult(try flush(vm, try get(vm), true)));
+    return finish(vm, boolResult(try flush(vm, try enter(vm), true)));
 }
 
 fn native_session_abort(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    return finish(vm, boolResult(try abort(vm, try get(vm))));
+    return finish(vm, boolResult(try abort(vm, try enter(vm))));
 }
 
 fn native_session_reset(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    return finish(vm, boolResult(try resetSession(vm, try get(vm))));
+    return finish(vm, boolResult(try resetSession(vm, try enter(vm))));
 }
 
 fn native_session_status(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const st = try get(ctx.vm);
+    const st = try enter(ctx.vm);
     return NativeResult.scalar(.{ .int = @intFromEnum(st.status) });
 }
 
@@ -2382,7 +2469,7 @@ fn handlerOpen(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResu
     defer vm.allocator.free(save_path);
     const name = try vm.allocator.dupe(u8, try p.str(1, "name"));
     defer vm.allocator.free(name);
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanity(vm, st);
     const ok = modOpen(vm, st, mod, save_path, name) catch |err| {
         if (vm.session) |s| s.status = .none;
@@ -2394,7 +2481,7 @@ fn handlerOpen(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResu
 
 fn handlerClose(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanityOpen(vm, st) orelse return boolResult(false);
     st.mod_user_is_open = false;
     const ok = modClose(vm, st, mod) catch |err| {
@@ -2409,7 +2496,7 @@ fn handlerRead(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResu
     const p = Args.init(ctx, "SessionHandler::read", args);
     const key = try vm.allocator.dupe(u8, try p.str(0, "id"));
     defer vm.allocator.free(key);
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanityOpen(vm, st) orelse return boolResult(false);
     const val = try modRead(vm, st, mod, key) orelse return finish(vm, boolResult(false));
     return finish(vm, NativeResult.takeString(try Value.String.adopt(vm.allocator, val)));
@@ -2422,7 +2509,7 @@ fn handlerWrite(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
     defer vm.allocator.free(key);
     const val = try vm.allocator.dupe(u8, try p.str(1, "data"));
     defer vm.allocator.free(val);
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanityOpen(vm, st) orelse return boolResult(false);
     return finish(vm, boolResult(try modWrite(vm, st, mod, key, val)));
 }
@@ -2432,7 +2519,7 @@ fn handlerDestroy(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
     const p = Args.init(ctx, "SessionHandler::destroy", args);
     const key = try vm.allocator.dupe(u8, try p.str(0, "id"));
     defer vm.allocator.free(key);
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanityOpen(vm, st) orelse return boolResult(false);
     return finish(vm, boolResult(try modDestroy(vm, st, mod, key)));
 }
@@ -2441,7 +2528,7 @@ fn handlerGc(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult
     const vm = ctx.vm;
     const p = Args.init(ctx, "SessionHandler::gc", args);
     const maxlifetime = try p.long(0, "max_lifetime");
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanityOpen(vm, st) orelse return boolResult(false);
     const n = try modGc(vm, st, mod, maxlifetime);
     if (n == -1) return finish(vm, boolResult(false));
@@ -2450,7 +2537,7 @@ fn handlerGc(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult
 
 fn handlerCreateSid(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const vm = ctx.vm;
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanity(vm, st);
     if (!st.mod_user_is_open) {
         try docref(vm, E_WARNING, "Parent session handler is not open, defaulting to session_create_id()", .{});
@@ -2468,7 +2555,7 @@ fn handlerValidateId(ctx: *NativeContext, args: []const Value) RuntimeError!Nati
     const p = Args.init(ctx, "SessionHandler::validateId", args);
     const key = try vm.allocator.dupe(u8, try p.str(0, "id"));
     defer vm.allocator.free(key);
-    const st = try get(vm);
+    const st = try enter(vm);
     const mod = try sanity(vm, st);
     if (!st.mod_user_is_open) {
         try docref(vm, E_WARNING, "Parent session handler is not open, ignoring ID validation", .{});

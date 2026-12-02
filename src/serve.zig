@@ -1513,6 +1513,9 @@ fn runDispatch(w: *Worker, c: *Connection, req_in: *const Request, trace: *const
     };
 
     // the modules' RSHUTDOWN: an active session is written and closed
+    @import("stdlib/session.zig").flushAtShutdown(&w.vm) catch {
+        if (w.vm.pending_exception != null) reportUncaught(w);
+    };
     @import("stdlib/session.zig").requestShutdown(&w.vm);
     @import("extension.zig").endRequest(&w.vm);
     @import("stdlib/syslog.zig").endRequest();

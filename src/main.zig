@@ -1014,7 +1014,11 @@ fn runShutdown(allocator: std.mem.Allocator, vm: *VM) !bool {
         }
     };
     // the modules' RSHUTDOWN: an active session is written and closed
-    @import("stdlib/session.zig").requestShutdown(vm);
+    const session = @import("stdlib/session.zig");
+    session.flushAtShutdown(vm) catch {
+        if (vm.pending_exception != null and try handleOrReport(allocator, vm)) failed = true;
+    };
+    session.requestShutdown(vm);
     vm.sendHeadersAtShutdown() catch {
         if (vm.pending_exception != null and try handleOrReport(allocator, vm)) failed = true;
     };

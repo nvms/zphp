@@ -354,7 +354,14 @@ pub fn applyToVm(vm: *VM) RuntimeError!void {
     }
     if (!startup_reported) {
         startup_reported = true;
+        const before = vm.output.items.len;
         try reportStartupDeprecations(vm);
+        // what MINIT reports goes out before the request's output layer
+        // exists: no output buffer takes it and it sends no headers
+        if (!vm.serve_mode and vm.output.items.len > before) {
+            platform.writeStdout(vm.output.items[before..]);
+            vm.output.shrinkRetainingCapacity(before);
+        }
     }
     vm.syncGcEnabled();
     vm.syncFloatPrecision();

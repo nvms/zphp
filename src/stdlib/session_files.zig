@@ -129,7 +129,7 @@ fn writeData(vm: *VM, data: *Data, key: []const u8, val: []const u8) RuntimeErro
         try session.docref(vm, E_WARNING, "ftruncate() failed: {s} ({d})", .{ errText(code), code });
         return false;
     }
-    const n = c.pwrite(data.fd, val.ptr, val.len, 0);
+    const n: isize = if (val.len == 0) 0 else c.pwrite(data.fd, val.ptr, val.len, 0);
     if (n < 0 or @as(usize, @intCast(n)) != val.len) {
         if (n == -1) {
             const code = errno();
