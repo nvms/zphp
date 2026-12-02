@@ -66,9 +66,39 @@ fn pathCreate(buf: []u8, data: *const Data, key: []const u8) ?[:0]u8 {
 
 fn closeFd(data: *Data) void {
     if (data.fd != -1) {
-        _ = c.close(data.fd);
+        if (comptime !is_windows) _ = c.close(data.fd);
         data.fd = -1;
     }
+}
+
+// windows keeps no descriptor and takes no lock: the file is opened for
+// each read and write (fd 0 marks it open)
+fn windowsOpen(vm: *VM, data: *Data, path: []const u8) RuntimeError!void {
+    const f = std.Io.Dir.cwd().createFile(platform.io, path, .{ .truncate = false }) catch |err| {
+        const e = dirOpenError(err);
+        try session.docref(vm, E_WARNING, "open({s}, O_RDWR) failed: {s} ({d})", .{ path, e.text, e.code });
+        return;
+    };
+    f.close(platform.io);
+    data.fd = 0;
+}
+
+fn windowsRead(vm: *VM, data: *Data, key: []const u8) RuntimeError!?[]u8 {
+    var buf: [max_path_len]u8 = undefined;
+    const path = pathCreate(&buf, data, key) orelse return null;
+    const out = std.Io.Dir.cwd().readFileAlloc(platform.io, path, vm.allocator, .unlimited) catch return null;
+    data.st_size = out.len;
+    return out;
+}
+
+fn windowsWrite(vm: *VM, data: *Data, key: []const u8, val: []const u8) RuntimeError!bool {
+    var buf: [max_path_len]u8 = undefined;
+    const path = pathCreate(&buf, data, key) orelse return false;
+    std.Io.Dir.cwd().writeFile(platform.io, .{ .sub_path = path, .data = val }) catch {
+        try session.docref(vm, E_WARNING, "Write wrote less bytes than requested", .{});
+        return false;
+    };
+    return true;
 }
 
 // ps_files_open: the session's file, opened and locked, unless it already is
@@ -89,6 +119,10 @@ fn open(vm: *VM, data: *Data, key: []const u8) RuntimeError!void {
         return;
     };
     data.last_key = try vm.allocator.dupe(u8, key);
+    if (comptime is_windows) try windowsOpen(vm, data, path) else try posixOpen(vm, data, path);
+}
+
+fn posixOpen(vm: *VM, data: *Data, path: [:0]const u8) RuntimeError!void {
     // O_NOFOLLOW so an evil symlink is never followed
     var flags: std.posix.O = .{ .ACCMODE = .RDWR, .CREAT = true };
     if (@hasField(std.posix.O, "NOFOLLOW")) flags.NOFOLLOW = true;
@@ -99,24 +133,22 @@ fn open(vm: *VM, data: *Data, key: []const u8) RuntimeError!void {
         return;
     }
     data.fd = fd;
-    if (comptime !is_windows) {
-        // a file created by another uid (another web application's
-        // session) is refused, unless running as root
-        const st = sys.fstat(fd) catch null;
-        const uid = c.getuid();
-        if (st == null or (st.?.uid != 0 and st.?.uid != uid and st.?.uid != c.geteuid() and uid != 0)) {
-            closeFd(data);
-            try session.docref(vm, E_WARNING, "Session data file is not created by your uid", .{});
-            return;
-        }
-        while (true) {
-            if (c.flock(fd, std.posix.LOCK.EX) == 0) break;
-            if (errno() != @intFromEnum(std.posix.E.INTR)) break;
-        }
-        if (c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) == -1) {
-            const code = errno();
-            try session.docref(vm, E_WARNING, "fcntl({d}, F_SETFD, FD_CLOEXEC) failed: {s} ({d})", .{ fd, errText(code), code });
-        }
+    // a file created by another uid (another web application's session)
+    // is refused, unless running as root
+    const st = sys.fstat(fd) catch null;
+    const uid = c.getuid();
+    if (st == null or (st.?.uid != 0 and st.?.uid != uid and st.?.uid != c.geteuid() and uid != 0)) {
+        closeFd(data);
+        try session.docref(vm, E_WARNING, "Session data file is not created by your uid", .{});
+        return;
+    }
+    while (true) {
+        if (c.flock(fd, std.posix.LOCK.EX) == 0) break;
+        if (errno() != @intFromEnum(std.posix.E.INTR)) break;
+    }
+    if (c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) == -1) {
+        const code = errno();
+        try session.docref(vm, E_WARNING, "fcntl({d}, F_SETFD, FD_CLOEXEC) failed: {s} ({d})", .{ fd, errText(code), code });
     }
 }
 
@@ -124,6 +156,10 @@ fn writeData(vm: *VM, data: *Data, key: []const u8, val: []const u8) RuntimeErro
     // the id may have changed (session_regenerate_id()): open reopens
     try open(vm, data, key);
     if (data.fd < 0) return false;
+    return if (comptime is_windows) windowsWrite(vm, data, key, val) else posixWrite(vm, data, val);
+}
+
+fn posixWrite(vm: *VM, data: *Data, val: []const u8) RuntimeError!bool {
     if (c.ftruncate(data.fd, 0) != 0) {
         const code = errno();
         try session.docref(vm, E_WARNING, "ftruncate() failed: {s} ({d})", .{ errText(code), code });
@@ -179,14 +215,14 @@ fn cleanupDir(vm: *VM, dirname: []const u8, maxlifetime: i64, remaining_depth: u
         const full = buf[0 .. dirname.len + 1 + name.len];
         if (remaining_depth == 0) {
             if (!std.mem.startsWith(u8, name, file_prefix)) continue;
-            const st = sys.stat(full) catch continue;
+            const st = fileInfo(full) orelse continue;
             if (platform.timestamp() - st.mtime > maxlifetime) {
                 std.Io.Dir.cwd().deleteFile(platform.io, full) catch {};
                 nrdels += 1;
             }
         } else {
-            const st = sys.stat(full) catch continue;
-            if (st.mode & std.posix.S.IFMT == std.posix.S.IFDIR) {
+            const st = fileInfo(full) orelse continue;
+            if (st.dir) {
                 const sub = try vm.allocator.dupe(u8, full);
                 defer vm.allocator.free(sub);
                 const n = try cleanupDir(vm, sub, maxlifetime, remaining_depth - 1);
@@ -197,11 +233,23 @@ fn cleanupDir(vm: *VM, dirname: []const u8, maxlifetime: i64, remaining_depth: u
     return nrdels;
 }
 
+const FileInfo = struct { mtime: i64, dir: bool };
+
+// stat(): the modification time and whether it is a directory
+fn fileInfo(path: []const u8) ?FileInfo {
+    if (comptime is_windows) {
+        const st = platform.statPath(path) catch return null;
+        return .{ .mtime = @intCast(@divFloor(st.mtime.nanoseconds, std.time.ns_per_s)), .dir = st.kind == .directory };
+    } else {
+        const st = sys.stat(path) catch return null;
+        return .{ .mtime = st.mtime, .dir = st.mode & std.posix.S.IFMT == std.posix.S.IFDIR };
+    }
+}
+
 fn keyExists(data: *const Data, key: []const u8) bool {
     var buf: [max_path_len]u8 = undefined;
     const path = pathCreate(&buf, data, key) orelse return false;
-    _ = sys.stat(path) catch return false;
-    return true;
+    return fileInfo(path) != null;
 }
 
 // strtol's reading of a save_path field: digits after optional space and
@@ -293,6 +341,10 @@ pub fn close(vm: *VM, mod_data: *?*Data, data: *Data) void {
 pub fn read(vm: *VM, data: *Data, key: []const u8) RuntimeError!?[]u8 {
     try open(vm, data, key);
     if (data.fd < 0) return null;
+    return if (comptime is_windows) windowsRead(vm, data, key) else posixRead(vm, data);
+}
+
+fn posixRead(vm: *VM, data: *Data) RuntimeError!?[]u8 {
     const st = sys.fstat(data.fd) catch return null;
     data.st_size = @intCast(@max(st.size, 0));
     if (st.size <= 0) return try vm.allocator.alloc(u8, 0);
@@ -334,7 +386,7 @@ pub fn destroy(data: *Data, key: []const u8) bool {
         closeFd(data);
         std.Io.Dir.cwd().deleteFile(platform.io, path) catch {
             // a regenerated session never written to disk is no failure
-            if (sys.access(path, 0)) |_| return false else |_| {}
+            if (fileInfo(path) != null) return false;
         };
     }
     return true;

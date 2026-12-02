@@ -1668,10 +1668,11 @@ fn lastModified(vm: *VM) RuntimeError!void {
     if (server != .array) return;
     const path = server.array.get(.{ .string = Value.String.borrowed("SCRIPT_FILENAME") });
     if (path != .string) return;
-    const st = @import("../sys.zig").stat(path.string.bytes()) catch return;
+    const st = platform.statPath(path.string.bytes()) catch return;
+    const mtime: i64 = @intCast(@divFloor(st.mtime.nanoseconds, std.time.ns_per_s));
     var buf: [128]u8 = undefined;
     var line: [160]u8 = undefined;
-    _ = try addHeader(vm, std.fmt.bufPrint(&line, "Last-Modified: {s}", .{gmtText(&buf, st.mtime)}) catch return, true);
+    _ = try addHeader(vm, std.fmt.bufPrint(&line, "Last-Modified: {s}", .{gmtText(&buf, mtime)}) catch return, true);
 }
 
 // php_session_cache_limiter: 0 when sent or not wanted, -1 for an unknown
