@@ -27962,7 +27962,7 @@ pub const VM = struct {
             // zend_fetch_property_address for writing: a readonly property's
             // object is handed out as a copy, anything else is refused
             const current = obj.rawForScope(name, vr.defining_class);
-            if (current == .object) {
+            if (current == .object or (obj.native.kind == .bcmath_number and current != .undef)) {
                 const copy = try self.newRefCell();
                 self.setCell(copy, current);
                 self.setArgSource(slot, .{ .cell = .{ .value = copy, .denial = null } });
@@ -29590,6 +29590,9 @@ pub const VM = struct {
         if (!vr.declared or !self.propVisible(vr, name, vr.visibility) or datePeriodField(vr, name)) return null;
         if (!vr.is_readonly and (vr.set_visibility == vr.visibility or self.propVisible(vr, name, vr.set_visibility))) return null;
         const raw = obj.rawForScope(name, vr.defining_class);
+        // BcMath\Number's properties are virtual (its get_property_ptr_ptr
+        // gives none): every write fetch reads a copy
+        if (obj.native.kind == .bcmath_number and raw != .undef) return raw;
         return if (raw == .object) raw else null;
     }
 

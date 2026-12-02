@@ -130,6 +130,8 @@ attempt('clone', fn() => $copy->add(1));
 attempt('write', function () use ($a) { $a->value = '2'; });
 attempt('unset', function () use ($a) { unset($a->scale); });
 attempt('dynamic', function () use ($a) { $a->other = 1; });
+$ref = &$a->value;
+var_dump($ref);
 echo json_encode(new Number('2.50')), "\n";
 var_export(new Number('7'));
 echo "\n";
