@@ -1517,6 +1517,7 @@ fn runDispatch(w: *Worker, c: *Connection, req_in: *const Request, trace: *const
         if (w.vm.pending_exception != null) reportUncaught(w);
     };
     @import("stdlib/session.zig").requestShutdown(&w.vm);
+    w.vm.releaseAfterShutdown();
     @import("extension.zig").endRequest(&w.vm);
     @import("stdlib/syslog.zig").endRequest();
 
@@ -1684,6 +1685,7 @@ fn handleH2Request(w: *Worker, conn: *Connection, session: *h2.H2Session, stream
     };
 
     @import("stdlib/session.zig").requestShutdown(&w.vm);
+    w.vm.releaseAfterShutdown();
     @import("extension.zig").endRequest(&w.vm);
     @import("stdlib/syslog.zig").endRequest();
 

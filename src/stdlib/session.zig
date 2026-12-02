@@ -140,6 +140,9 @@ pub const State = struct {
     modified: std.ArrayListUnmanaged([]const u8) = .empty,
     // SID was registered by the session (CONST_DEPRECATED)
     sid_deprecated: bool = false,
+    // the settings whose configured value the startup refused, which
+    // stand at their defaults (by index in ini_entries)
+    rejected: std.StaticBitSet(ini_entries.len) = .empty,
     // a save handler called exit(): what follows in the session function
     // runs as php's does under unwind_exit, calling no more handlers
     handler_exited: bool = false,
@@ -178,9 +181,10 @@ fn create(vm: *VM, report: bool) RuntimeError!*State {
     st.phase = .startup;
     // php's REGISTER_INI_ENTRIES: each setting through its handler, a value
     // the handler refuses replaced by the default
-    for (ini_entries) |entry| {
+    for (ini_entries, 0..) |entry, i| {
         const value = vm.ini_settings.get(entry.name) orelse entry.default;
         if (try runHandler(vm, st, entry, value, .startup)) continue;
+        st.rejected.set(i);
         _ = try runHandler(vm, st, entry, entry.default, .startup);
         try vm.ini_settings.put(vm.allocator, entry.name, entry.default);
     }
@@ -876,7 +880,7 @@ pub fn iniAlter(vm: *VM, name: []const u8, value: []const u8) RuntimeError!bool 
 pub fn iniRestore(vm: *VM, name: []const u8) RuntimeError!bool {
     if (!vm.ic.?.ini_values.contains(name)) return true;
     const st = try get(vm);
-    const original = originalValue(name);
+    const original = originalValue(st, name);
     if (isUrlRewriterIni(name)) {
         if (urlRewriterDeprecation(name, original)) |what| try docref(vm, E_DEPRECATED, "{s} INI setting is deprecated", .{what});
         return true;
@@ -886,9 +890,12 @@ pub fn iniRestore(vm: *VM, name: []const u8) RuntimeError!bool {
 }
 
 // the value a setting had before the script changed it
-fn originalValue(name: []const u8) []const u8 {
+fn originalValue(st: *const State, name: []const u8) []const u8 {
+    for (ini_entries, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) {
+        if (st.rejected.isSet(i)) return e.default;
+        return ini_config.get(name) orelse e.default;
+    };
     if (ini_config.get(name)) |v| return v;
-    if (findEntry(name)) |e| return e.default;
     if (std.mem.eql(u8, name, "session.trans_sid_tags")) return "a=href,area=href,frame=src,form=";
     return "";
 }
@@ -897,7 +904,7 @@ fn originalValue(name: []const u8) []const u8 {
 // their handlers
 fn deactivateIni(vm: *VM, st: *State) RuntimeError!void {
     for (st.modified.items) |name| {
-        const original = originalValue(name);
+        const original = originalValue(st, name);
         if (isUrlRewriterIni(name)) {
             if (urlRewriterDeprecation(name, original)) |what| try docref(vm, E_DEPRECATED, "{s} INI setting is deprecated", .{what});
             continue;
@@ -1703,6 +1710,13 @@ pub fn flushAtShutdown(vm: *VM) RuntimeError!void {
     if (st.phase == .request_shutdown) return;
     st.phase = .request_shutdown;
     st.handler_exited = false;
+    // the engine calls the handlers here, with no frame of the script's
+    var engine = vm.engineCall();
+    vm.native_call = &engine;
+    defer vm.native_call = engine.outer;
+    const outer_finished = vm.finished_frames;
+    vm.finished_frames = vm.frame_count;
+    defer vm.finished_frames = outer_finished;
     if (st.status == .active) {
         _ = flush(vm, st, true) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -1719,6 +1733,12 @@ pub fn requestShutdown(vm: *VM) void {
         flushAtShutdown(vm) catch {};
         if (vm.pending_exception != null) vm.discardPending();
     }
+    var engine = vm.engineCall();
+    vm.native_call = &engine;
+    defer vm.native_call = engine.outer;
+    const outer_finished = vm.finished_frames;
+    vm.finished_frames = vm.frame_count;
+    defer vm.finished_frames = outer_finished;
     rshutdownGlobals(vm, st) catch {};
     for (&st.user) |*h| {
         if (h.* != .undef) vm.releaseValue(h.*);

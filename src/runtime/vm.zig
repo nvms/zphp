@@ -21079,8 +21079,12 @@ pub const VM = struct {
         }
         // an internal function the engine calls after the script ended
         // (a shutdown function): no user code is executing, and php's
-        // errors name no file (exceptions say "[no active file]")
-        if (fi < self.finished_frames) return .{ .file = "Unknown", .line = 0 };
+        // errors name no file (exceptions say "[no active file]"). a native
+        // method's frame stands where its caller is, so one an internal
+        // function called then counts as no user code either
+        var caller = fi;
+        while (caller > 0 and self.frames[caller].native) caller -= 1;
+        if (fi < self.finished_frames or caller < self.finished_frames) return .{ .file = "Unknown", .line = 0 };
         const frame = &self.frames[fi];
         const ip = frame.ip;
         const line: i64 = if (self.sourceLocation(frame.chunk, if (ip > 0) ip - 1 else 0)) |loc| @intCast(loc.line) else 0;
@@ -34737,9 +34741,6 @@ pub const VM = struct {
         const outer_finished = self.finished_frames;
         self.finished_frames = self.frame_count;
         defer self.finished_frames = outer_finished;
-        // the exception handler outlives the shutdown functions: what the
-        // shutdown destructors and output handlers throw still reaches it
-        defer self.releaseCallbackRegistriesBut(.exception_handlers);
         var i: usize = 0;
         while (i < self.shutdown_callbacks.items.len) : (i += 1) {
             // the list can grow while the callback runs
@@ -34755,6 +34756,15 @@ pub const VM = struct {
                 return err;
             };
         }
+    }
+
+    // what the request registered goes once the modules shut down
+    // (shutdown_executor and spl's RSHUTDOWN): the destructors, output
+    // handlers and session save handlers at shutdown still have the
+    // autoloaders and error handlers. the exception handler stays for what
+    // they throw
+    pub fn releaseAfterShutdown(self: *VM) void {
+        self.releaseCallbackRegistriesBut(.exception_handlers);
     }
 
     pub fn releaseCallbackRegistries(self: *VM) void {

@@ -318,19 +318,30 @@ fn native_constant(ctx: *NativeContext, args: []const Value) RuntimeError!Native
 fn native_get_defined_constants(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const categorize = args.len >= 1 and args[0].isTruthy();
     if (categorize) {
+        // grouped by the module that registered each constant
         const root = try ctx.createArray();
         const internal = try ctx.createArray();
         const user = try ctx.createArray();
+        try root.set(ctx.allocator, .{ .string = Value.String.borrowed("Core") }, .{ .array = internal });
+        const extensions = @import("extensions_generated.zig");
         var it = ctx.vm.php_constants.iterator();
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
             if (ctx.vm.user_constants.contains(name)) {
                 try user.set(ctx.allocator, .{ .string = Value.String.borrowed(name) }, entry.value_ptr.*);
-            } else {
-                try internal.set(ctx.allocator, .{ .string = Value.String.borrowed(name) }, entry.value_ptr.*);
+                continue;
             }
+            // the session registers SID as it starts
+            const module: []const u8 = if (std.mem.eql(u8, name, "SID") and @import("session.zig").sidDeprecated(ctx.vm)) "session" else extensions.constants.get(name) orelse "Core";
+            const group: *PhpArray = if (std.mem.eql(u8, module, "Core")) internal else blk: {
+                const existing = root.get(.{ .string = Value.String.borrowed(module) });
+                if (existing == .array) break :blk existing.array;
+                const fresh = try ctx.createArray();
+                try root.set(ctx.allocator, .{ .string = Value.String.borrowed(module) }, .{ .array = fresh });
+                break :blk fresh;
+            };
+            try group.set(ctx.allocator, .{ .string = Value.String.borrowed(name) }, entry.value_ptr.*);
         }
-        try root.set(ctx.allocator, .{ .string = Value.String.borrowed("Core") }, .{ .array = internal });
         try root.set(ctx.allocator, .{ .string = Value.String.borrowed("user") }, .{ .array = user });
         return NativeResult.borrowed(.{ .array = root });
     }

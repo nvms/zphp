@@ -1912,7 +1912,18 @@ pub fn decodeSessionVars(ctx: *NativeContext, data: []const u8, arr: *PhpArray, 
             ok = false;
             break;
         }
+        // the table holds what it read (var_tmp_var) until it is stored
+        if (t.cell == null and (t.value == .object or t.value == .array)) VM.retainValue(t.value);
         try reads.append(a, .{ .name = name, .t = t });
+        // php_set_session_var stores a pointer to the temporary now: the
+        // value it replaces goes at once
+        {
+            const key_str = try Value.String.create(a, name);
+            defer key_str.release();
+            ctx.vm.detachArrayEntryRef(arr, .{ .string = key_str });
+            try arr.set(a, .{ .string = key_str }, .null);
+            if (ctx.vm.hasPendingReleases()) ctx.vm.drainPendingDestruct();
+        }
         p = sc.p;
     }
     // what a failed read left behind is freed
@@ -1932,6 +1943,7 @@ pub fn decodeSessionVars(ctx: *NativeContext, data: []const u8, arr: *PhpArray, 
             ctx.vm.detachArrayEntryRef(arr, key);
             try arr.set(a, key, r.t.value);
             if (r.t.value == .string) r.t.value.string.release();
+            if (r.t.value == .object or r.t.value == .array) ctx.vm.releaseValue(r.t.value);
         }
     }
     if (outer == null) runDelayed(ctx, uctx);

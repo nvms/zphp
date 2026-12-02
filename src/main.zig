@@ -1019,6 +1019,7 @@ fn runShutdown(allocator: std.mem.Allocator, vm: *VM) !bool {
         if (vm.pending_exception != null and try handleOrReport(allocator, vm)) failed = true;
     };
     session.requestShutdown(vm);
+    vm.releaseAfterShutdown();
     vm.sendHeadersAtShutdown() catch {
         if (vm.pending_exception != null and try handleOrReport(allocator, vm)) failed = true;
     };

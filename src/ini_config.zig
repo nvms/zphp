@@ -355,7 +355,13 @@ pub fn applyToVm(vm: *VM) RuntimeError!void {
     if (!startup_reported) {
         startup_reported = true;
         const before = vm.output.items.len;
+        const headers_sent = vm.headers_sent;
         try reportStartupDeprecations(vm);
+        // sapi_activate starts the request with no headers sent
+        if (!headers_sent) {
+            vm.headers_sent = false;
+            vm.output_start = null;
+        }
         // what MINIT reports goes out before the request's output layer
         // exists: no output buffer takes it and it sends no headers
         if (!vm.serve_mode and vm.output.items.len > before) {
