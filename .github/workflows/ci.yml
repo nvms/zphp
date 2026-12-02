@@ -54,7 +54,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -83,7 +83,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -107,7 +107,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -131,7 +131,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -154,7 +154,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -177,7 +177,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -203,7 +203,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -235,7 +235,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -264,7 +264,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -296,7 +296,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -328,7 +328,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -360,7 +360,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -398,7 +398,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -429,7 +429,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -461,7 +461,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -579,7 +579,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -607,7 +607,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -656,7 +656,7 @@ jobs:
           # that leaked only on ci, a gc test that failed only there)
           use-cache: false
       - name: install system libs
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
