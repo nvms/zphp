@@ -279,6 +279,69 @@ fn bcSubInternal(allocator: Allocator, a: BcNum, b: BcNum) !BcNum {
     return bcAddInternal(allocator, a, bneg);
 }
 
+// libbcmath's bc_standard_mul: the digits go into 64-bit words of eight
+// decimal digits each (BC_VECTOR), least significant first, and multiply
+// word by word, carrying before the sums could overflow
+const vector_digits = 8;
+const vector_boundary: u64 = 100_000_000;
+// BC_VECTOR_NO_OVERFLOW_ADD_COUNT
+const no_overflow_add_count: usize = std.math.maxInt(u64) / (vector_boundary * vector_boundary);
+
+fn toVector(digits: []const u8, out: []u64) void {
+    var end = digits.len;
+    for (out) |*word| {
+        const start = end -| vector_digits;
+        var v: u64 = 0;
+        for (digits[start..end]) |d| v = v * 10 + d;
+        word.* = v;
+        end = start;
+    }
+}
+
+fn carryVector(words: []u64) void {
+    for (0..words.len - 1) |i| {
+        words[i + 1] += words[i] / vector_boundary;
+        words[i] %= vector_boundary;
+    }
+}
+
+// the product of two digit strings into `out` (a.len + b.len digits, most
+// significant first)
+fn vectorMultiply(allocator: Allocator, a: []const u8, b: []const u8, out: []u8) !void {
+    const a_words = (a.len + vector_digits - 1) / vector_digits;
+    const b_words = (b.len + vector_digits - 1) / vector_digits;
+    const p_words = (out.len + vector_digits - 1) / vector_digits;
+    const buf = try allocator.alloc(u64, a_words + b_words + p_words);
+    defer allocator.free(buf);
+    const av = buf[0..a_words];
+    const bv = buf[a_words..][0..b_words];
+    const pv = buf[a_words + b_words ..][0..p_words];
+    toVector(a, av);
+    toVector(b, bv);
+    @memset(pv, 0);
+    var count: usize = 0;
+    for (av, 0..) |x, i| {
+        if (count >= no_overflow_add_count) {
+            carryVector(pv);
+            count = 0;
+        }
+        count += 1;
+        for (bv, 0..) |y, j| pv[i + j] += x * y;
+    }
+    carryVector(pv);
+    // bc_convert_vector_to_char: the words back into digits from the end
+    var pos = out.len;
+    for (pv) |word| {
+        var w = word;
+        var k: usize = 0;
+        while (k < vector_digits and pos > 0) : (k += 1) {
+            pos -= 1;
+            out[pos] = @intCast(w % 10);
+            w /= 10;
+        }
+    }
+}
+
 fn bcMulInternal(allocator: Allocator, a: BcNum, b: BcNum) !BcNum {
     var out = BcNum{ .scale = a.scale + b.scale, .sign = a.sign * b.sign };
     errdefer out.deinit(allocator);
@@ -293,21 +356,7 @@ fn bcMulInternal(allocator: Allocator, a: BcNum, b: BcNum) !BcNum {
     }
 
     try out.digits.resize(allocator, al + bl);
-    @memset(out.digits.items, 0);
-
-    var i: usize = al;
-    while (i > 0) {
-        i -= 1;
-        var carry: u16 = 0;
-        var j: usize = bl;
-        while (j > 0) {
-            j -= 1;
-            const product: u16 = @as(u16, a.digits.items[i]) * @as(u16, b.digits.items[j]) + @as(u16, out.digits.items[i + j + 1]) + carry;
-            out.digits.items[i + j + 1] = @intCast(product % 10);
-            carry = product / 10;
-        }
-        out.digits.items[i] += @intCast(carry);
-    }
+    try vectorMultiply(allocator, a.digits.items, b.digits.items, out.digits.items);
     // strip leading zeros from integer part
     var lead: usize = 0;
     const int_len = out.digits.items.len - out.scale;
