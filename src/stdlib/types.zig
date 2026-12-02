@@ -2197,28 +2197,13 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
         if (!try mb.iniUpdate(ctx.vm, .{ .runtime = "ini_set" }, name, buf.items)) return NativeResult.scalar(Value{ .bool = false });
     }
     if (std.mem.startsWith(u8, name, "session.")) {
-        // the session's handlers refuse changes while a session runs
-        // (SESSION_CHECK_ACTIVE_STATE), and deprecate the transparent
-        // session id settings
+        // the session module's handlers (and the url rewriter's for the
+        // transparent session id's tags and hosts) take the value first
         const session = @import("session.zig");
         if (session.isPerDirIni(name)) return NativeResult.scalar(Value{ .bool = false });
-        if (session.isSessionIni(name) and session.uploadProgressEnabled(ctx)) {
-            // php marks the setting modified before its handler refuses, so
-            // ini_restore() runs the handler too
-            if (!ctx.vm.ic.?.ini_values.contains(name)) _ = try ctx.vm.setIni(name, previous);
-            try ctx.vm.setPendingException("Error", session.upload_progress_refusal);
-            return error.RuntimeError;
-        }
-        if (session.isActive(ctx) and session.isSessionIni(name)) {
-            const msg = try std.fmt.allocPrint(ctx.allocator, "ini_set(): Session ini settings cannot be changed when a session is active (started from {s})", .{session.startedAt(ctx)});
-            defer ctx.allocator.free(msg);
-            try ctx.vm.emitWarning(msg);
+        if (!try session.iniAlter(ctx.vm, name, buf.items)) {
+            if (ctx.vm.pending_exception != null) return error.RuntimeError;
             return NativeResult.scalar(Value{ .bool = false });
-        }
-        if (session.iniDeprecation(name, buf.items)) |what| {
-            const msg = try std.fmt.allocPrint(ctx.allocator, "ini_set(): {s} INI setting is deprecated", .{what});
-            defer ctx.allocator.free(msg);
-            try ctx.vm.raiseError(8192, msg);
         }
     }
     // main.c's OnUpdateReportMemleaks
@@ -2835,11 +2820,12 @@ fn native_ini_restore(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
     if (args.len == 0 or args[0] != .string) return NativeResult.scalar(.null);
     const name = args[0].string.bytes();
     // a modified session setting goes back through its handler, which
-    // refuses while upload progress is on
-    const session = @import("session.zig");
-    if (session.isSessionIni(name) and ctx.vm.ic.?.ini_values.contains(name) and session.uploadProgressEnabled(ctx)) {
-        try ctx.vm.setPendingException("Error", session.upload_progress_refusal);
-        return error.RuntimeError;
+    // may refuse it
+    if (std.mem.startsWith(u8, name, "session.")) {
+        if (!try @import("session.zig").iniRestore(ctx.vm, name)) {
+            if (ctx.vm.pending_exception != null) return error.RuntimeError;
+            return NativeResult.scalar(.null);
+        }
     }
     try ctx.vm.restoreIni(name);
     // mbstring's handlers take the restored value

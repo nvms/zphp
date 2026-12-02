@@ -236,6 +236,13 @@ pub const Writer = struct {
         try self.buf.appendSlice(self.ctx.allocator, bytes);
     }
 
+    // an array element as php_var_serialize takes the slot: a reference
+    // other slots share is recorded, so they write R: back to it
+    pub fn entry(self: *Writer, e: PhpArray.Entry) RuntimeError!void {
+        try serializeValue(self.ctx, &self.buf, self.sctx(), entryValue(e), .{ .cell = sharedEntryCell(e) }, false, true);
+        if (self.ctx.vm.pending_exception != null) return error.RuntimeError;
+    }
+
     // the written string, which the caller takes
     pub fn finish(self: *Writer) RuntimeError!NativeResult {
         return NativeResult.copyString(self.ctx.allocator, self.buf.items);
@@ -1850,6 +1857,88 @@ pub const Reader = struct {
         self.own.deinit(self.ctx.allocator);
     }
 };
+
+// php's session decoders (PS_SERIALIZER_DECODE_FUNC(php) and (php_binary)):
+// name|value pairs, or a length byte, name and value, read with one table,
+// so an R: names an earlier variable. each value is read into a temporary
+// of the table and stored into `arr` once all are read
+// (php_session_normalize_vars), keeping the references R: made. false when
+// the data is malformed
+pub fn decodeSessionVars(ctx: *NativeContext, data: []const u8, arr: *PhpArray, binary: bool) RuntimeError!bool {
+    const a = ctx.allocator;
+    var own = UnserCtx{ .max_depth = iniMaxDepth(ctx) };
+    defer own.deinit(a);
+    const outer = if (serialize_lock == 0) shared_uctx else null;
+    const uctx: *UnserCtx = outer orelse &own;
+    const owner = outer == null and serialize_lock == 0;
+    if (owner) shared_uctx = &own;
+    defer if (owner) {
+        shared_uctx = null;
+    };
+    const Read = struct { name: []const u8, t: *Temp };
+    var reads: std.ArrayListUnmanaged(Read) = .empty;
+    defer reads.deinit(a);
+    var ok = true;
+    var failure: ?RuntimeError = null;
+    var failed_temp: ?*Temp = null;
+    var p: usize = 0;
+    while (p < data.len) {
+        var name: []const u8 = undefined;
+        var q: usize = undefined;
+        if (binary) {
+            const namelen: usize = data[p] & 0x7f;
+            if (p + namelen >= data.len) {
+                ok = false;
+                break;
+            }
+            name = data[p + 1 ..][0..namelen];
+            q = p + 1 + namelen;
+        } else {
+            const bar = std.mem.indexOfScalarPos(u8, data, p, '|') orelse {
+                ok = false;
+                break;
+            };
+            name = data[p..bar];
+            q = bar + 1;
+        }
+        const t = try uctx.temp(a);
+        var sc: Scan = .{ .s = data, .p = q };
+        const read_ok = readTop(ctx, uctx, &sc, .{ .temp = t }) catch |err| blk: {
+            failure = err;
+            break :blk false;
+        };
+        if (!read_ok) {
+            failed_temp = t;
+            ok = false;
+            break;
+        }
+        try reads.append(a, .{ .name = name, .t = t });
+        p = sc.p;
+    }
+    // what a failed read left behind is freed
+    if (failed_temp) |t| if (t.cell == null) switch (t.value) {
+        .string => |s| s.release(),
+        .object => |o| if (o.refcount == 0) try ctx.vm.pending_destruct.append(ctx.vm.untracked, o),
+        .array => |arr_v| if (arr_v.refcount == 0) ctx.vm.releaseUnheldArray(arr_v),
+        else => {},
+    };
+    for (reads.items) |r| {
+        const key_str = try Value.String.create(a, r.name);
+        defer key_str.release();
+        const key: PhpArray.Key = .{ .string = key_str };
+        if (r.t.cell) |cell| {
+            try bindElement(ctx, arr, key, cell);
+        } else {
+            ctx.vm.detachArrayEntryRef(arr, key);
+            try arr.set(a, key, r.t.value);
+            if (r.t.value == .string) r.t.value.string.release();
+        }
+    }
+    if (outer == null) runDelayed(ctx, uctx);
+    if (failure) |err| return err;
+    if (uctx.fatal) |err| return err;
+    return ok;
+}
 
 pub fn unserializeFromString(ctx: *NativeContext, s: []const u8) ?Value {
     var uctx = UnserCtx{};

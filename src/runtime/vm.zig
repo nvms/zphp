@@ -1533,6 +1533,8 @@ pub const VM = struct {
     // mbstring's globals (MBSTRG): its ini settings and the request's
     // current encodings
     mbstring: ?*@import("../stdlib/mbstring/globals.zig").Globals = null,
+    // the session module's globals (PS()) for this request; reset() drops them
+    session: ?*@import("../stdlib/session.zig").State = null,
     // SG(sapi_headers): the first Content-Type header() set (with the
     // default charset applied) and whether the default one is still due
     sapi_mimetype: ?[]u8 = null,
@@ -3211,6 +3213,7 @@ pub const VM = struct {
         try @import("../stdlib/buffer.zig").register(vm, allocator);
         try @import("../stdlib/select.zig").register(vm, allocator);
         try @import("../stdlib/bcmath.zig").register(vm, allocator);
+        try @import("../stdlib/session.zig").register(vm, allocator);
         try @import("../stdlib/time_duration.zig").register(vm, allocator);
         try @import("../stdlib/io_poll.zig").register(vm, allocator);
         try @import("../stdlib/uri.zig").register(vm, allocator);
@@ -4411,6 +4414,7 @@ pub const VM = struct {
     }
 
     pub fn deinit(self: *VM) void {
+        @import("../stdlib/session.zig").deinit(self);
         @import("../stdlib/mbstring/globals.zig").deinit(self);
         if (self.sapi_mimetype) |m| self.allocator.free(m);
         self.sensitive_params.deinit(self.allocator);
@@ -4699,6 +4703,7 @@ pub const VM = struct {
     }
 
     pub fn reset(self: *VM) void {
+        @import("../stdlib/session.zig").deinit(self);
         @import("../stdlib/mbstring/globals.zig").requestShutdown(self);
         // a chunk freed with the request may come back at the same address
         self.rw_prop_fetch_ip = 0;
@@ -5166,6 +5171,8 @@ pub const VM = struct {
         self.installHooks();
         try @import("../ini_config.zig").applyToVm(self);
         try extension.beginRequest(self);
+        // the session's RINIT (session.auto_start)
+        try @import("../stdlib/session.zig").requestStartup(self);
         if (std.fs.path.isAbsolute(result.file_path)) {
             if (try includes.canonical(self, result.file_path)) |main| try self.ic.?.included.put(self.allocator, main, {});
         }
@@ -19688,6 +19695,10 @@ pub const VM = struct {
             const msg = try std.fmt.allocPrint(self.allocator, "Constant {s} is deprecated since 8.5, as the mhash*() functions were deprecated", .{name});
             defer self.allocator.free(msg);
             return self.raiseError(E_DEPRECATED, msg);
+        }
+        // the session registers SID deprecated as it sets it
+        if (name.len == 3 and std.mem.eql(u8, name, "SID") and @import("../stdlib/session.zig").sidDeprecated(self)) {
+            return self.raiseError(E_DEPRECATED, "Constant SID is deprecated since 8.4, as GET/POST sessions were deprecated");
         }
         if (!self.has_deprecated_constants) return;
         const raw = self.deprecated_globals.get(name) orelse return;
@@ -34710,7 +34721,9 @@ pub const VM = struct {
         }
     }
 
-    pub const ShutdownCallback = struct { callable: Value, args: []Value };
+    // `session`: the session module's named entry ("session_shutdown"),
+    // which session_set_save_handler() replaces or removes
+    pub const ShutdownCallback = struct { callable: Value, args: []Value, session: bool = false };
 
     // php's php_call_shutdown_functions: the callbacks run in registration
     // order, including ones registered while they run, with the arguments

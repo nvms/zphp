@@ -1512,9 +1512,8 @@ fn runDispatch(w: *Worker, c: *Connection, req_in: *const Request, trace: *const
         if (w.vm.pending_exception != null) reportUncaught(w);
     };
 
-    // persist session data if session was started
-    var session_ctx = w.vm.makeContext(null);
-    @import("stdlib/session.zig").finalizeSession(&session_ctx);
+    // the modules' RSHUTDOWN: an active session is written and closed
+    @import("stdlib/session.zig").requestShutdown(&w.vm);
     @import("extension.zig").endRequest(&w.vm);
     @import("stdlib/syslog.zig").endRequest();
 
@@ -1681,8 +1680,7 @@ fn handleH2Request(w: *Worker, conn: *Connection, session: *h2.H2Session, stream
         }
     };
 
-    var session_ctx = w.vm.makeContext(null);
-    @import("stdlib/session.zig").finalizeSession(&session_ctx);
+    @import("stdlib/session.zig").requestShutdown(&w.vm);
     @import("extension.zig").endRequest(&w.vm);
     @import("stdlib/syslog.zig").endRequest();
 
