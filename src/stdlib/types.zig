@@ -2230,6 +2230,10 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
         try ctx.vm.emitWarning("fiber.stack_size must be a positive number");
         return NativeResult.scalar(Value{ .bool = false });
     }
+    // bcmath's OnUpdateScale: a quantity from 0 to INT_MAX
+    if (std.mem.eql(u8, name, "bcmath.scale") and !try @import("bcmath.zig").iniUpdateScale(ctx.vm, ctx.allocator, buf.items)) {
+        return NativeResult.scalar(Value{ .bool = false });
+    }
     // php's OnSetExceptionStringParamMaxLen
     if (std.mem.eql(u8, name, "zend.exception_string_param_max_len")) {
         const n = @import("../runtime/memory.zig").parseQuantity(buf.items).value;

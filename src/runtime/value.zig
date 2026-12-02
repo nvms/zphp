@@ -1359,6 +1359,9 @@ pub const NativeHandle = struct {
         x509,
         // a Uri\Rfc3986\Uri's or Uri\WhatWg\Url's parsed uri (uri.zig)
         uri,
+        // a constructed BcMath\Number (bcmath.zig): no pointer, the value is
+        // its properties; the kind routes casts and comparisons to the class
+        bcmath_number,
         _,
     };
 
