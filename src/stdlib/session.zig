@@ -942,7 +942,7 @@ fn callHandler(vm: *VM, st: *State, which: Handler, args: []const Value) Runtime
     }
     // zend_call_function runs nothing while an exception is pending
     if (pending(vm)) return .undef;
-    const callable = st.user[@intFromEnum(which)];
+    const callable = st.user[@backingInt(which)];
     if (callable == .undef) return .undef;
     st.in_save_handler = true;
     var ctx = vm.makeContext(null);
@@ -1092,7 +1092,7 @@ fn modCreateSid(vm: *VM, st: *State, mod: Module) RuntimeError!?[]u8 {
     switch (mod) {
         .files => return files.createSid(vm, st.mod_data),
         .user => {
-            if (st.user[@intFromEnum(Handler.create_sid)] == .undef) return try createId(vm);
+            if (st.user[@backingInt(Handler.create_sid)] == .undef) return try createId(vm);
             const r = try callHandler(vm, st, .create_sid, &.{});
             if (r == .undef) return null;
             if (r != .string) {
@@ -1108,7 +1108,7 @@ fn modValidateSid(vm: *VM, st: *State, mod: Module, key: []const u8) RuntimeErro
     switch (mod) {
         .files => return files.validateSid(st.mod_data, key),
         .user => {
-            if (st.user[@intFromEnum(Handler.validate_sid)] == .undef) return true;
+            if (st.user[@backingInt(Handler.validate_sid)] == .undef) return true;
             return verifyBool(vm, try userCall(vm, st, .validate_sid, &.{key}));
         },
     }
@@ -1121,7 +1121,7 @@ fn modUpdateTimestamp(vm: *VM, st: *State, mod: Module, key: []const u8, val: []
             return files.updateTimestamp(vm, d, key, val);
         },
         .user => {
-            const which: Handler = if (st.user[@intFromEnum(Handler.update_timestamp)] != .undef) .update_timestamp else .write;
+            const which: Handler = if (st.user[@backingInt(Handler.update_timestamp)] != .undef) .update_timestamp else .write;
             return verifyBool(vm, try userCall(vm, st, which, &.{ key, val }));
         },
     }
@@ -1380,7 +1380,7 @@ fn saveCurrentState(vm: *VM, st: *State, write: bool) RuntimeError!void {
             defer vm.allocator.free(id);
             if (st.lazy_write and st.session_vars != null and std.mem.eql(u8, val.bytes(), st.session_vars.?)) {
                 ok = try modUpdateTimestamp(vm, st, mod, id, val.bytes());
-                if (st.user[@intFromEnum(Handler.update_timestamp)] != .undef) handler = .update_timestamp;
+                if (st.user[@backingInt(Handler.update_timestamp)] != .undef) handler = .update_timestamp;
             } else {
                 ok = try modWrite(vm, st, mod, id, val.bytes());
             }
@@ -1392,7 +1392,7 @@ fn saveCurrentState(vm: *VM, st: *State, write: bool) RuntimeError!void {
             } else {
                 var name: std.ArrayListUnmanaged(u8) = .empty;
                 defer name.deinit(vm.allocator);
-                try writeCallableName(vm, st.user[@intFromEnum(handler)], &name);
+                try writeCallableName(vm, st.user[@backingInt(handler)], &name);
                 try docref(vm, E_WARNING, "Failed to write session data using user defined save handler. (session.save_path: {s}, handler: {s})", .{ save_path, name.items });
             }
         }
@@ -1658,7 +1658,7 @@ fn gmtText(buf: []u8, when: i64) []const u8 {
     const ds = es.getDaySeconds();
     const wday: usize = @intCast(@mod(@as(i64, @intCast(day.day)) + 4, 7));
     return std.fmt.bufPrint(buf, "{s}, {d:0>2} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
-        week_days[wday],             md.day_index + 1, month_names[@intFromEnum(md.month) - 1], yd.year,
+        week_days[wday],      md.day_index + 1,        month_names[@backingInt(md.month) - 1], yd.year,
         ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
     }) catch "";
 }
@@ -2014,14 +2014,14 @@ fn setUserSaveHandlerIni(vm: *VM, st: *State) RuntimeError!void {
 }
 
 fn setHandler(vm: *VM, st: *State, which: Handler, v: Value) void {
-    const slot = &st.user[@intFromEnum(which)];
+    const slot = &st.user[@backingInt(which)];
     VM.retainValue(v);
     if (slot.* != .undef) vm.releaseValue(slot.*);
     slot.* = v;
 }
 
 fn clearHandler(vm: *VM, st: *State, which: Handler) void {
-    const slot = &st.user[@intFromEnum(which)];
+    const slot = &st.user[@backingInt(which)];
     if (slot.* != .undef) vm.releaseValue(slot.*);
     slot.* = .undef;
 }
@@ -2212,7 +2212,7 @@ fn native_session_regenerate_id(ctx: *NativeContext, args: []const Value) Runtim
         return error.RuntimeError;
     }
     if (st.use_strict_mode) {
-        if (!st.mod_user_implemented or st.user[@intFromEnum(Handler.validate_sid)] != .undef) {
+        if (!st.mod_user_implemented or st.user[@backingInt(Handler.validate_sid)] != .undef) {
             var limit: i32 = 3;
             while (limit > 0) {
                 limit -= 1;
@@ -2263,7 +2263,7 @@ fn native_session_create_id(ctx: *NativeContext, args: []const Value) RuntimeErr
             limit -= 1;
             new_id = try modCreateSid(vm, st, mod);
             const id = new_id orelse break;
-            if (st.mod_user_implemented and st.user[@intFromEnum(Handler.validate_sid)] == .undef) break;
+            if (st.mod_user_implemented and st.user[@backingInt(Handler.validate_sid)] == .undef) break;
             if (try modValidateSid(vm, st, mod, id)) {
                 vm.allocator.free(id);
                 new_id = null;
@@ -2466,7 +2466,7 @@ fn native_session_reset(ctx: *NativeContext, _: []const Value) RuntimeError!Nati
 
 fn native_session_status(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const st = try enter(ctx.vm);
-    return NativeResult.scalar(.{ .int = @intFromEnum(st.status) });
+    return NativeResult.scalar(.{ .int = @backingInt(st.status) });
 }
 
 // session_set_save_handler($obj) registers this as a shutdown function; it
@@ -2493,8 +2493,8 @@ pub fn register(vm: *VM, a: std.mem.Allocator) !void {
     try def.interfaces.append(a, "SessionHandlerInterface");
     try def.interfaces.append(a, "SessionIdInterface");
     const methods = .{
-        .{ "open", 2, handlerOpen },             .{ "close", 0, handlerClose },       .{ "read", 1, handlerRead },
-        .{ "write", 2, handlerWrite },           .{ "destroy", 1, handlerDestroy },   .{ "gc", 1, handlerGc },
+        .{ "open", 2, handlerOpen },            .{ "close", 0, handlerClose },           .{ "read", 1, handlerRead },
+        .{ "write", 2, handlerWrite },          .{ "destroy", 1, handlerDestroy },       .{ "gc", 1, handlerGc },
         .{ "create_sid", 0, handlerCreateSid }, .{ "validateId", 1, handlerValidateId },
     };
     inline for (methods) |m| try def.addMethod(a, .{ .name = m[0], .arity = m[1] });

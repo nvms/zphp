@@ -144,7 +144,7 @@ fn posixOpen(vm: *VM, data: *Data, path: [:0]const u8) RuntimeError!void {
     }
     while (true) {
         if (c.flock(fd, std.posix.LOCK.EX) == 0) break;
-        if (errno() != @intFromEnum(std.posix.E.INTR)) break;
+        if (errno() != @backingInt(std.posix.E.INTR)) break;
     }
     if (c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) == -1) {
         const code = errno();
