@@ -2212,7 +2212,7 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
         // transparent session id's tags and hosts) take the value first
         const session = @import("session.zig");
         if (session.isPerDirIni(name)) return NativeResult.scalar(Value{ .bool = false });
-        if (!try session.iniAlter(ctx.vm, name, buf.items)) {
+        if (!try session.iniUpdate(ctx.vm, name, buf.items)) {
             if (ctx.vm.pending_exception != null) return error.RuntimeError;
             return NativeResult.scalar(Value{ .bool = false });
         }

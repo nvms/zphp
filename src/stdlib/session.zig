@@ -858,21 +858,26 @@ fn noteModified(vm: *VM, st: *State, name: []const u8) !void {
 // back) even when its handler refuses the value. false when it does, or
 // when the setting can't be changed this way
 pub fn iniAlter(vm: *VM, name: []const u8, value: []const u8) RuntimeError!bool {
+    if (!try iniUpdate(vm, name, value)) return false;
+    _ = try vm.setIni(name, value);
+    return true;
+}
+
+// iniAlter without storing the accepted value, which ini_set() stores
+// itself (it still holds the previous one)
+pub fn iniUpdate(vm: *VM, name: []const u8, value: []const u8) RuntimeError!bool {
     const st = try get(vm);
     if (isUrlRewriterIni(name)) {
         if (!vm.ic.?.ini_values.contains(name)) _ = try vm.setIni(name, vm.ini_settings.get(name) orelse "");
         try noteModified(vm, st, name);
         if (urlRewriterDeprecation(name, value)) |what| try docref(vm, E_DEPRECATED, "{s} INI setting is deprecated", .{what});
-        _ = try vm.setIni(name, value);
         return true;
     }
     const entry = findEntry(name) orelse return false;
     if (isPerDirIni(name)) return false;
     if (!vm.ic.?.ini_values.contains(name)) _ = try vm.setIni(name, iniCurrent(vm, name));
     try noteModified(vm, st, name);
-    if (!try runHandler(vm, st, entry, value, .runtime)) return false;
-    _ = try vm.setIni(name, value);
-    return true;
+    return runHandler(vm, st, entry, value, .runtime);
 }
 
 // ini_restore() of a session setting: its handler takes the original value
@@ -1763,6 +1768,7 @@ fn boolResult(b: bool) NativeResult {
 fn finish(vm: *VM, result: NativeResult) RuntimeError!NativeResult {
     if (pending(vm)) {
         if (vm.session) |st| st.handler_exited = false;
+        if (result.value == .string and result.value.string.owner != null) result.value.string.release();
         return error.RuntimeError;
     }
     return result;
@@ -1924,7 +1930,7 @@ fn native_session_name(ctx: *NativeContext, args: []const Value) RuntimeError!Na
         result.value.string.release();
         return err;
     };
-    return result;
+    return finish(vm, result);
 }
 
 fn native_session_module_name(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
