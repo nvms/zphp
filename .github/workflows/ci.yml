@@ -374,6 +374,13 @@ jobs:
           update: true
           coverage: none
       - run: zig build -Doptimize=fast
+      # the release build, for local php-src runs: building it needs more
+      # memory than the development machine can spare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zphp-linux-release
+          path: zig-out/bin/zphp
+          retention-days: 7
       - run: ./tests/phpt/setup
       - run: ./tests/phpt/run
 
