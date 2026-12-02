@@ -1503,6 +1503,7 @@ fn runDispatch(w: *Worker, c: *Connection, req_in: *const Request, trace: *const
     // serve mode never did, which meant WP / Laravel / Symfony shutdown hooks
     // (session save, cache flush, profiler stop, etc.) silently never fired
     // an uncaught exception from one is reported like the script's own
+    @import("stdlib/session.zig").afterBailout(&w.vm);
     w.vm.runShutdownCallbacks() catch {
         if (w.vm.pending_exception != null) reportUncaught(w);
     };

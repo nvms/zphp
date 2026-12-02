@@ -981,6 +981,7 @@ fn runWithVM(allocator: std.mem.Allocator, result: *CompileResult, script_path: 
 // alive; one that throws is reported as an uncaught exception
 fn runShutdown(allocator: std.mem.Allocator, vm: *VM) !bool {
     var failed = false;
+    @import("stdlib/session.zig").afterBailout(vm);
     vm.runShutdownCallbacks() catch {
         if (!vm.exit_requested or vm.pending_exception != null) {
             try reportRuntimeError(allocator, vm);

@@ -143,6 +143,11 @@ pub const State = struct {
     // the settings whose configured value the startup refused, which
     // stand at their defaults (by index in ini_entries)
     rejected: std.StaticBitSet(ini_entries.len) = .empty,
+    // the data the last decode read
+    decoded: ?Value.String = null,
+    // a fatal error stopped a decode: the session is destroyed once it has
+    // been reported
+    cancel_after_bailout: bool = false,
     // a save handler called exit(): what follows in the session function
     // runs as php's does under unwind_exit, calling no more handlers
     handler_exited: bool = false,
@@ -215,6 +220,7 @@ fn freeState(vm: *VM, st: *State) void {
     if (st.id) |id| a.free(id);
     if (st.session_vars) |v| a.free(v);
     if (st.started_file) |f| a.free(f);
+    if (st.decoded) |d| d.release();
     if (st.mod_data) |d| files.close(vm, &st.mod_data, d);
     for (&st.user) |*h| {
         if (h.* != .undef) vm.releaseValue(h.*);
@@ -1216,18 +1222,31 @@ fn decodeWith(vm: *VM, st: *State, data: []const u8) RuntimeError!bool {
     }
 }
 
-// php_session_decode: malformed data destroys the session
-fn decode(vm: *VM, st: *State, data: []const u8) RuntimeError!bool {
+// php_session_decode: malformed data destroys the session. the data is
+// kept until the next decode or the end of the request: what the decode
+// names from it (a class to autoload) may sit in a trace reported later
+fn decode(vm: *VM, st: *State, data_in: []const u8) RuntimeError!bool {
+    const kept = try Value.String.create(vm.allocator, data_in);
+    if (st.decoded) |old| old.release();
+    st.decoded = kept;
+    const data = kept.bytes();
     const ok = decodeWith(vm, st, data) catch |err| {
         if (err == error.OutOfMemory) return err;
-        if (vm.exit_requested or vm.uncatchable_fatal) {
-            try cancelDecode(vm);
+        // a fatal error is php's bailout: the decode is cancelled once the
+        // error is reported (afterBailout), as zend_catch runs it
+        if (vm.uncatchable_fatal) {
+            st.cancel_after_bailout = true;
             return err;
         }
         try cancelDecode(vm);
+        if (vm.exit_requested) return err;
         return false;
     };
     if (!ok) {
+        if (vm.uncatchable_fatal) {
+            st.cancel_after_bailout = true;
+            return error.RuntimeError;
+        }
         try cancelDecode(vm);
         return false;
     }
@@ -1704,6 +1723,22 @@ pub fn requestStartup(vm: *VM) RuntimeError!void {
     _ = start(vm, st) catch |err| {
         if (err == error.OutOfMemory) return err;
     };
+}
+
+// php_session_decode's zend_catch after a fatal error stopped the script
+// in the middle of a decode: the session is destroyed, with php's warning
+// naming no function
+pub fn afterBailout(vm: *VM) void {
+    const st = vm.session orelse return;
+    if (!st.cancel_after_bailout) return;
+    st.cancel_after_bailout = false;
+    const fatal = vm.uncatchable_fatal;
+    const held = vm.takePending();
+    vm.uncatchable_fatal = false;
+    cancelDecode(vm) catch {};
+    if (vm.pending_exception != null) vm.discardPending();
+    vm.pending_exception = held;
+    vm.uncatchable_fatal = fatal;
 }
 
 // RSHUTDOWN, first half: an active session is written. an exception or

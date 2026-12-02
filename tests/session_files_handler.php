@@ -8,7 +8,13 @@ set_error_handler(function ($no, $str) {
 });
 ini_set('session.gc_probability', '0');
 $base = sys_get_temp_dir() . '/zphp_sess_files';
-@mkdir($base);
+function rrmdir($d) {
+    foreach (glob("$d/*") as $f) is_dir($f) ? rrmdir($f) : unlink($f);
+    rmdir($d);
+}
+// what an interrupted run left
+if (is_dir($base)) rrmdir($base);
+mkdir($base);
 
 // one level of subdirectories, files created with mode 0640
 umask(0);
@@ -91,8 +97,4 @@ session_save_path("x;y;z;$base");
 var_dump(session_start());
 session_abort();
 
-function rrmdir($d) {
-    foreach (glob("$d/*") as $f) is_dir($f) ? rrmdir($f) : unlink($f);
-    rmdir($d);
-}
 rrmdir($base);

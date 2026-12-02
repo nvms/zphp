@@ -7,8 +7,13 @@ set_error_handler(function ($no, $str) {
     echo "[$no] ", preg_replace('/[0-9a-v]{32}/', 'ID', $str), "\n";
     return true;
 });
-$dir = sys_get_temp_dir() . '/zphp_sess_handlers_' . getmypid();
-@mkdir($dir);
+$dir = sys_get_temp_dir() . '/zphp_sess_handlers';
+// what an interrupted run left
+if (is_dir($dir)) {
+    array_map('unlink', glob("$dir/*"));
+    rmdir($dir);
+}
+mkdir($dir);
 ini_set('session.gc_probability', '0');
 
 class Store implements SessionHandlerInterface, SessionIdInterface, SessionUpdateTimestampHandlerInterface
