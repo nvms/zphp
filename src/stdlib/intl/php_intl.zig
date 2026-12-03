@@ -393,7 +393,8 @@ pub const entries = [_]Entry{
     @import("gregoriancalendar_methods.zig").entries ++
     @import("timezone_methods.zig").entries ++
     @import("dateformat.zig").entries ++
-    @import("collator.zig").entries;
+    @import("collator.zig").entries ++
+    @import("locale_methods.zig").entries;
 
 // ---------------------------------------------------------------- registration
 
@@ -420,6 +421,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("dateformat_class.zig").register(vm, a);
     try @import("datepatterngenerator.zig").register(vm, a);
     try @import("collator_class.zig").register(vm, a);
+    try @import("locale_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
