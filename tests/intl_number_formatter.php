@@ -84,3 +84,4 @@ try {
 }
 $h = clone $g;
 var_dump($h->format(2.5));
+var_dump(U_MULTIPLE_DECIMAL_SEPERATORS === U_MULTIPLE_DECIMAL_SEPARATORS);
