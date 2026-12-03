@@ -33,7 +33,7 @@ pub const UStr = opaque {};
 
 // versions and constants
 pub extern fn zphp_icu_version() [*:0]const u8;
-pub extern fn zphp_icu_data_version() [*:0]const u8;
+pub extern fn zphp_icu_data_version() ?[*:0]const u8;
 pub extern fn zphp_icu_version_major() i32;
 pub extern fn zphp_ucal_field_count() i32;
 pub extern fn zphp_icu_constant_count() i32;

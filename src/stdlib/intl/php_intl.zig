@@ -381,7 +381,7 @@ pub fn registerConstants(vm: *VM, a: Allocator) !void {
     const c = &vm.php_constants;
     try c.put(a, "INTL_MAX_LOCALE_LEN", .{ .int = max_locale_len });
     try c.put(a, "INTL_ICU_VERSION", .{ .string = Value.String.borrowed(std.mem.span(icu.zphp_icu_version())) });
-    try c.put(a, "INTL_ICU_DATA_VERSION", .{ .string = Value.String.borrowed(std.mem.span(icu.zphp_icu_data_version())) });
+    if (icu.zphp_icu_data_version()) |v| try c.put(a, "INTL_ICU_DATA_VERSION", .{ .string = Value.String.borrowed(std.mem.span(v)) });
     try c.put(a, "GRAPHEME_EXTR_COUNT", .{ .int = 0 });
     try c.put(a, "GRAPHEME_EXTR_MAXBYTES", .{ .int = 1 });
     try c.put(a, "GRAPHEME_EXTR_MAXCHARS", .{ .int = 2 });

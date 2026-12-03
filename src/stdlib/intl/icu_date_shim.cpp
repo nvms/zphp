@@ -39,7 +39,14 @@ extern "C" {
 // ---------------------------------------------------------------- versions
 
 const char *zphp_icu_version(void) { return U_ICU_VERSION; }
-const char *zphp_icu_data_version(void) { return U_ICU_DATA_VERSION; }
+// older ICUs have no data version
+const char *zphp_icu_data_version(void) {
+#ifdef U_ICU_DATA_VERSION
+    return U_ICU_DATA_VERSION;
+#else
+    return NULL;
+#endif
+}
 int32_t zphp_icu_version_major(void) { return U_ICU_VERSION_MAJOR_NUM; }
 int32_t zphp_ucal_field_count(void) { return UCAL_FIELD_COUNT; }
 
