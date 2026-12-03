@@ -62,40 +62,8 @@ UBool zphp_unorm2_isNormalized(const UNormalizer2* n, const UChar* src, int32_t 
 /* ----- Locale ----- */
 
 const char* zphp_uloc_getDefault(void) { return uloc_getDefault(); }
-UBool zphp_uloc_isRightToLeft(const char* locale) { return uloc_isRightToLeft(locale); }
-
-UListFormatter* zphp_ulistfmt_open(const char* locale, int32_t type, int32_t width, UErrorCode* err) {
-    return ulistfmt_openForType(locale, (UListFormatterType)type, (UListFormatterWidth)width, err);
-}
-void zphp_ulistfmt_close(UListFormatter* f) { ulistfmt_close(f); }
-int32_t zphp_ulistfmt_format(const UListFormatter* f, const UChar* const strings[], const int32_t* lengths,
-                             int32_t count, UChar* result, int32_t cap, UErrorCode* err) {
-    return ulistfmt_format(f, strings, lengths, count, result, cap, err);
-}
-void zphp_uloc_setDefault(const char* locale, UErrorCode* err) { uloc_setDefault(locale, err); }
-int32_t zphp_uloc_getLanguage(const char* loc, char* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getLanguage(loc, buf, cap, err);
-}
-int32_t zphp_uloc_getCountry(const char* loc, char* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getCountry(loc, buf, cap, err);
-}
-int32_t zphp_uloc_getScript(const char* loc, char* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getScript(loc, buf, cap, err);
-}
 int32_t zphp_uloc_canonicalize(const char* loc, char* buf, int32_t cap, UErrorCode* err) {
     return uloc_canonicalize(loc, buf, cap, err);
-}
-int32_t zphp_uloc_getDisplayName(const char* loc, const char* inLocale, UChar* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getDisplayName(loc, inLocale, buf, cap, err);
-}
-int32_t zphp_uloc_getDisplayLanguage(const char* loc, const char* inLocale, UChar* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getDisplayLanguage(loc, inLocale, buf, cap, err);
-}
-int32_t zphp_uloc_getDisplayCountry(const char* loc, const char* inLocale, UChar* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getDisplayCountry(loc, inLocale, buf, cap, err);
-}
-int32_t zphp_uloc_getDisplayScript(const char* loc, const char* inLocale, UChar* buf, int32_t cap, UErrorCode* err) {
-    return uloc_getDisplayScript(loc, inLocale, buf, cap, err);
 }
 
 /* ----- Collator ----- */
@@ -105,31 +73,6 @@ void zphp_ucol_close(UCollator* c) { ucol_close(c); }
 UCollationResult zphp_ucol_strcoll(const UCollator* c, const UChar* a, int32_t aLen, const UChar* b, int32_t bLen) {
     return ucol_strcoll(c, a, aLen, b, bLen);
 }
-void zphp_ucol_setStrength(UCollator* c, UCollationStrength s) { ucol_setStrength(c, s); }
-UCollationStrength zphp_ucol_getStrength(const UCollator* c) { return ucol_getStrength(c); }
-
-/* ----- NumberFormatter ----- */
-
-UNumberFormat* zphp_unum_open(UNumberFormatStyle s, const UChar* pat, int32_t patLen, const char* loc, void* parse_err, UErrorCode* err) {
-    return unum_open(s, pat, patLen, loc, parse_err, err);
-}
-void zphp_unum_close(UNumberFormat* f) { unum_close(f); }
-UNumberFormat* zphp_unum_clone(const UNumberFormat* f, UErrorCode* err) { return unum_clone(f, err); }
-int32_t zphp_unum_formatInt64(const UNumberFormat* f, int64_t v, UChar* buf, int32_t cap, void* pos, UErrorCode* err) {
-    return unum_formatInt64(f, v, buf, cap, pos, err);
-}
-int32_t zphp_unum_formatDouble(const UNumberFormat* f, double v, UChar* buf, int32_t cap, void* pos, UErrorCode* err) {
-    return unum_formatDouble(f, v, buf, cap, pos, err);
-}
-int32_t zphp_unum_formatDoubleCurrency(const UNumberFormat* f, double v, UChar* ccy, UChar* buf, int32_t cap, void* pos, UErrorCode* err) {
-    return unum_formatDoubleCurrency(f, v, ccy, buf, cap, pos, err);
-}
-double zphp_unum_parseDouble(const UNumberFormat* f, const UChar* src, int32_t srcLen, int32_t* parsePos, UErrorCode* err) {
-    return unum_parseDouble(f, src, srcLen, parsePos, err);
-}
-void zphp_unum_setAttribute(UNumberFormat* f, UNumberFormatAttribute attr, int32_t v) { unum_setAttribute(f, attr, v); }
-void zphp_unum_setDoubleAttribute(UNumberFormat* f, UNumberFormatAttribute attr, double v) { unum_setDoubleAttribute(f, attr, v); }
-int32_t zphp_unum_getAttribute(const UNumberFormat* f, UNumberFormatAttribute attr) { return unum_getAttribute(f, attr); }
 
 /* ----- Transliterator ----- */
 

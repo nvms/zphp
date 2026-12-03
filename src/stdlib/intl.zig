@@ -43,17 +43,6 @@ extern fn zphp_unorm2_getNFKCCasefoldInstance(err: *UErrorCode) ?*const UNormali
 extern fn zphp_unorm2_normalize(n: *const UNormalizer2, src: [*]const UChar, srcLen: i32, dest: [*]UChar, cap: i32, err: *UErrorCode) i32;
 extern fn zphp_unorm2_isNormalized(n: *const UNormalizer2, src: [*]const UChar, srcLen: i32, err: *UErrorCode) u8;
 
-extern fn zphp_uloc_getDefault() [*:0]const u8;
-extern fn zphp_uloc_isRightToLeft(loc: [*:0]const u8) i8;
-extern fn zphp_uloc_setDefault(loc: [*:0]const u8, err: *UErrorCode) void;
-extern fn zphp_uloc_getLanguage(loc: [*:0]const u8, buf: [*]u8, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_getCountry(loc: [*:0]const u8, buf: [*]u8, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_getScript(loc: [*:0]const u8, buf: [*]u8, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_canonicalize(loc: [*:0]const u8, buf: [*]u8, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_getDisplayName(loc: [*:0]const u8, inLoc: [*:0]const u8, buf: [*]UChar, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_getDisplayLanguage(loc: [*:0]const u8, inLoc: [*:0]const u8, buf: [*]UChar, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_getDisplayCountry(loc: [*:0]const u8, inLoc: [*:0]const u8, buf: [*]UChar, cap: i32, err: *UErrorCode) i32;
-extern fn zphp_uloc_getDisplayScript(loc: [*:0]const u8, inLoc: [*:0]const u8, buf: [*]UChar, cap: i32, err: *UErrorCode) i32;
 
 extern fn zphp_ucol_open(loc: [*:0]const u8, err: *UErrorCode) ?*UCollator;
 extern fn zphp_ucol_close(c: *UCollator) void;
