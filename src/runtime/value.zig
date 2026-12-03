@@ -1415,8 +1415,12 @@ pub const NativeHandle = struct {
         // an Io\Poll\Context's and an Io\Poll\Watcher's state (io_poll.zig)
         poll_context,
         poll_watcher,
-        // an OpenSSLCertificate's X509 (xp_ssl.zig)
+        // an OpenSSLCertificate's X509, an OpenSSLCertificateSigningRequest's
+        // X509_REQ, an OpenSSLAsymmetricKey's EVP_PKEY with aux 1 for a
+        // private key (openssl/openssl.zig)
         x509,
+        x509_request,
+        openssl_pkey,
         // a Uri\Rfc3986\Uri's or Uri\WhatWg\Url's parsed uri (uri.zig)
         uri,
         // a constructed BcMath\Number (bcmath.zig): no pointer, the value is

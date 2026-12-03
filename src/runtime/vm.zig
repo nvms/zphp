@@ -1918,6 +1918,9 @@ pub const VM = struct {
     // error and the constructors' settings override, made on first use and
     // freed with the request
     intl_globals: ?*anyopaque = null,
+    // ext/openssl's error queue (openssl/openssl.zig), kept across requests
+    // as php keeps its module globals
+    openssl_globals: ?*anyopaque = null,
     // the slot_names of the top script frame (frame[0]). global_slot_names
     // is temporarily overridden during require/include to point at the inner
     // file's slot_names; writebacks to frame[0]'s locals must use the top
@@ -3269,7 +3272,7 @@ pub const VM = struct {
 
         try @import("../stdlib/hash.zig").register(vm, allocator);
         try @import("../stdlib/zlib_context.zig").register(vm, allocator);
-        try @import("../stdlib/xp_ssl.zig").register(vm, allocator);
+        try @import("../stdlib/openssl/openssl.zig").register(vm, allocator);
 
         // the class unserialize() gives objects of classes it can't load
         // (ext/standard/incomplete_class.c); its accesses are refused in the
@@ -3463,8 +3466,6 @@ pub const VM = struct {
         // FD_SETSIZE as php is built: the system's, 256 in php's windows build
         try c.put(a, "PHP_FD_SETSIZE", .{ .int = if (@import("builtin").os.tag == .windows) 256 else 1024 });
         try c.put(a, "ICONV_VERSION", .{ .string = Value.String.borrowed("1.11") });
-        try c.put(a, "OPENSSL_VERSION_TEXT", .{ .string = Value.String.borrowed("OpenSSL 3") });
-        try c.put(a, "OPENSSL_VERSION_NUMBER", .{ .int = 0x30000000 });
         try c.put(a, "GD_VERSION", .{ .string = Value.String.borrowed("2.3.3") });
         try c.put(a, "GMP_VERSION", .{ .string = Value.String.borrowed("6.3.0") });
         try c.put(a, "LIBXML_DOTTED_VERSION", .{ .string = Value.String.borrowed("2.9.13") });
@@ -3966,16 +3967,6 @@ pub const VM = struct {
         try c.put(a, "PATHINFO_EXTENSION", .{ .int = 4 });
         try c.put(a, "PATHINFO_FILENAME", .{ .int = 8 });
         try c.put(a, "PATHINFO_ALL", .{ .int = 15 });
-        try c.put(a, "OPENSSL_ALGO_SHA1", .{ .int = 1 });
-        try c.put(a, "OPENSSL_ALGO_MD5", .{ .int = 2 });
-        try c.put(a, "OPENSSL_ALGO_SHA224", .{ .int = 6 });
-        try c.put(a, "OPENSSL_ALGO_SHA256", .{ .int = 7 });
-        try c.put(a, "OPENSSL_ALGO_SHA384", .{ .int = 8 });
-        try c.put(a, "OPENSSL_ALGO_SHA512", .{ .int = 9 });
-        try c.put(a, "OPENSSL_RAW_DATA", .{ .int = 1 });
-        try c.put(a, "OPENSSL_ZERO_PADDING", .{ .int = 2 });
-        try c.put(a, "OPENSSL_PKCS1_PADDING", .{ .int = 1 });
-        try c.put(a, "OPENSSL_NO_PADDING", .{ .int = 3 });
         try c.put(a, "DATE_ATOM", .{ .string = Value.String.borrowed("Y-m-d\\TH:i:sP") });
         try c.put(a, "DATE_ISO8601", .{ .string = Value.String.borrowed("Y-m-d\\TH:i:sO") });
         try c.put(a, "DATE_ISO8601_EXPANDED", .{ .string = Value.String.borrowed("X-m-d\\TH:i:sP") });
@@ -4034,7 +4025,6 @@ pub const VM = struct {
             .{ "STREAM_CRYPTO_PROTO_TLSv1_2", 32 },          .{ "STREAM_CRYPTO_PROTO_TLSv1_3", 64 },          .{ "STREAM_CRYPTO_STATUS_NONE", 0 },
             .{ "STREAM_CRYPTO_STATUS_WANT_READ", 1 },        .{ "STREAM_CRYPTO_STATUS_WANT_WRITE", 2 },
         }) |k| try c.put(a, k[0], .{ .int = k[1] });
-        try c.put(a, "OPENSSL_DEFAULT_STREAM_CIPHERS", .{ .string = Value.String.borrowed(@import("../stdlib/xp_ssl.zig").default_ciphers) });
         try c.put(a, "STREAM_CLIENT_PERSISTENT", .{ .int = 1 });
         try c.put(a, "STREAM_CLIENT_ASYNC_CONNECT", .{ .int = 2 });
         try c.put(a, "STREAM_SERVER_BIND", .{ .int = 4 });
@@ -4299,7 +4289,7 @@ pub const VM = struct {
         @import("../stdlib/hash.zig").cleanupResources(self.objects);
         @import("../stdlib/uri.zig").cleanupResources(self.objects);
         @import("../stdlib/zlib_context.zig").cleanupResources(self.objects);
-        @import("../stdlib/xp_ssl.zig").cleanupResources(self.objects);
+        @import("../stdlib/openssl/openssl.zig").cleanupResources(self.objects);
         @import("../stdlib/workers.zig").cleanupResources(self.objects);
         @import("../stdlib/channel.zig").cleanupResources(self.objects);
         @import("../stdlib/buffer.zig").cleanupResources(self.objects);
@@ -4459,6 +4449,7 @@ pub const VM = struct {
         @import("../stdlib/session.zig").deinit(self);
         @import("../stdlib/mbstring/globals.zig").deinit(self);
         @import("../stdlib/intl/php_intl.zig").requestShutdown(self);
+        @import("../stdlib/openssl/openssl.zig").deinitGlobals(self);
         if (self.sapi_mimetype) |m| self.allocator.free(m);
         self.sensitive_params.deinit(self.allocator);
         self.fcc_cache.deinit(self.allocator);

@@ -829,9 +829,13 @@ fn native_base64_encode(ctx: *NativeContext, args: []const Value) RuntimeError!N
     if (args.len == 0) return NativeResult.literal("");
     const s = if (args[0] == .string) args[0].string.bytes() else return NativeResult.literal("");
     if (s.len == 0) return NativeResult.literal("");
+    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, try base64Encode(ctx.allocator, s)));
+}
 
+// php_base64_encode
+pub fn base64Encode(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     const out_len = ((s.len + 2) / 3) * 4;
-    const buf = try ctx.allocator.alloc(u8, out_len);
+    const buf = try allocator.alloc(u8, out_len);
     var di: usize = 0;
     var si: usize = 0;
     while (si + 3 <= s.len) {
@@ -857,7 +861,44 @@ fn native_base64_encode(ctx: *NativeContext, args: []const Value) RuntimeError!N
         buf[di + 2] = base64_chars[@intCast((n >> 6) & 0x3f)];
         buf[di + 3] = '=';
     }
-    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, buf));
+    return buf;
+}
+
+// php_base64_decode (not strict): unknown bytes and padding are skipped
+pub fn base64DecodeLoose(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var buf = try allocator.alloc(u8, (s.len / 4) * 3 + 3);
+    var j: usize = 0;
+    var i: usize = 0;
+    for (s) |c| {
+        const v: u8 = switch (c) {
+            'A'...'Z' => c - 'A',
+            'a'...'z' => c - 'a' + 26,
+            '0'...'9' => c - '0' + 52,
+            '+' => 62,
+            '/' => 63,
+            else => continue,
+        };
+        switch (i % 4) {
+            0 => buf[j] = v << 2,
+            1 => {
+                buf[j] |= v >> 4;
+                j += 1;
+                buf[j] = (v & 0x0f) << 4;
+            },
+            2 => {
+                buf[j] |= v >> 2;
+                j += 1;
+                buf[j] = (v & 0x03) << 6;
+            },
+            else => {
+                buf[j] |= v;
+                j += 1;
+            },
+        }
+        i += 1;
+    }
+    buf = try allocator.realloc(buf, j);
+    return buf;
 }
 
 // php_base64_decode_impl: whitespace (tab, lf, cr, space) is always

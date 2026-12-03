@@ -1297,7 +1297,7 @@ fn initServerRenegLimit(ctx: *NativeContext, obj: *PhpObject, t: *Tls) void {
 fn capturePeerCerts(ctx: *NativeContext, t: *Tls, context: *PhpObject, peer: *c.X509) RuntimeError!bool {
     var captured = false;
     if (optionTrue(context, "capture_peer_cert")) {
-        const cert = try certificateObject(ctx, peer);
+        const cert = try @import("openssl/openssl.zig").certificateObject(ctx, @ptrCast(peer));
         captured = true;
         defer ctx.vm.releaseValue(.{ .object = cert });
         try network.setContextOption(ctx, context, "ssl", "peer_certificate", .{ .object = cert });
@@ -1311,50 +1311,13 @@ fn capturePeerCerts(ctx: *NativeContext, t: *Tls, context: *PhpObject, peer: *c.
             arr.retain();
             for (0..@intCast(count)) |i| {
                 const x: *c.X509 = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(chain), @intCast(i)).?));
-                const cert = try certificateObject(ctx, c.X509_dup(x).?);
+                const cert = try @import("openssl/openssl.zig").certificateObject(ctx, @ptrCast(c.X509_dup(x).?));
                 try arr.append(ctx.allocator, .{ .object = cert });
             }
             try network.setContextOption(ctx, context, "ssl", "peer_certificate_chain", .{ .array = arr });
         } else try network.setContextOption(ctx, context, "ssl", "peer_certificate_chain", .null);
     }
     return captured;
-}
-
-// --- OpenSSLCertificate -------------------------------------------------------------
-
-pub const certificate_class = "OpenSSLCertificate";
-
-// a new OpenSSLCertificate owning x509 (one reference, the caller's)
-pub fn certificateObject(ctx: *NativeContext, x509: *c.X509) RuntimeError!*PhpObject {
-    const obj = ctx.createObject(certificate_class) catch |err| {
-        c.X509_free(x509);
-        return err;
-    };
-    obj.native = .{ .kind = .x509, .ptr = @intFromPtr(x509) };
-    return obj;
-}
-
-pub fn certificateOf(obj: *PhpObject) ?*c.X509 {
-    return obj.native.get(c.X509, .x509);
-}
-
-fn cleanupCertificate(obj: *PhpObject) bool {
-    if (certificateOf(obj)) |x| c.X509_free(x);
-    obj.native = .{};
-    return true;
-}
-
-pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
-    for (objects.items) |obj| {
-        if (obj.pooled or obj.native.kind != .x509) continue;
-        _ = cleanupCertificate(obj);
-    }
-}
-
-pub fn register(vm: *VM, a: std.mem.Allocator) !void {
-    var def = ClassDef{ .name = certificate_class, .is_final = true, .uncloneable = true, .native_cleanup = cleanupCertificate };
-    def.slot_layout = try vm.buildSlotLayout(&def);
-    try vm.classes.put(a, certificate_class, def);
 }
 
 // --- reads and writes ---------------------------------------------------------------
