@@ -12,6 +12,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ZPHP="$(realpath "${ZPHP:-$SCRIPT_DIR/../../zig-out/bin/zphp}")"
 SRC="$SCRIPT_DIR/php-src"
 [ -f "$ZPHP" ] || { echo "zphp not found at $ZPHP"; exit 1; }
+# ext/pdo's own tests run against sqlite, as php's ci runs them
+export PDOTEST_DSN="${PDOTEST_DSN:-sqlite::memory:}"
 # php-src's tests signal and kill processes: outside github's runners they
 # run only inside the sandbox container, where nothing else is reachable
 if [ -z "${ZPHP_PHPT_SANDBOX:-}" ] && [ -z "${GITHUB_ACTIONS:-}" ]; then
