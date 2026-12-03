@@ -86,6 +86,10 @@ pub const Stream = struct {
     // url's media type and parameters), owned
     meta: Value = .null,
     backend_cache: ?Backend = null,
+    // the ops of a stream an extension moves the bytes of itself, and their
+    // data (php_stream_alloc's ops and abstract)
+    native_ops: ?*const NativeOps = null,
+    native_data: ?*anyopaque = null,
     // a read may wait (a pipe, a socket, a terminal): php's cli has written
     // every echo by then, so zphp flushes its output first
     may_block: bool = false,
@@ -184,6 +188,7 @@ pub fn memoryOf(obj: *PhpObject) ?*Memory {
 // frees the native state when the resource object goes away
 pub fn release(obj: *PhpObject) void {
     const s = get(obj) orelse return;
+    closeNative(s);
     @import("io_poll.zig").streamReleased(s);
     filters.releaseChain(&s.readfilters);
     filters.releaseChain(&s.writefilters);
@@ -236,7 +241,26 @@ pub const Backend = union(enum) {
     // a write-only accumulator (compress.zlib:// writes, popen "w")
     accumulate,
     fd: fs.StreamIo,
+    native: *Stream,
 };
+
+// php_stream_ops for a stream an extension implements (pdo_sqlite's blobs):
+// read and write give a byte count or -1, seek the new position or null
+pub const NativeOps = struct {
+    read: *const fn (ctx: *NativeContext, data: *anyopaque, s: *Stream, dest: []u8) RuntimeError!isize,
+    write: *const fn (ctx: *NativeContext, data: *anyopaque, s: *Stream, src: []const u8) RuntimeError!isize,
+    seek: *const fn (data: *anyopaque, s: *Stream, offset: i64, whence: u2) ?i64,
+    close: *const fn (data: *anyopaque) void,
+};
+
+// a native stream's ops->close, once
+pub fn closeNative(s: *Stream) void {
+    const ops = s.native_ops orelse return;
+    s.native_ops = null;
+    s.backend_cache = null;
+    ops.close(s.native_data.?);
+    s.native_data = null;
+}
 
 // what moves the stream's bytes, worked out once per stream: the
 // properties that say it don't change while the stream is open
@@ -250,6 +274,7 @@ pub fn backend(obj: *PhpObject) Backend {
 
 fn findBackend(obj: *PhpObject) Backend {
     if (fs.fileHandleWrapper(obj)) |w| return .{ .user = w };
+    if (get(obj)) |s| if (s.native_ops != null) return .{ .native = s };
     if (get(obj)) |s| if (s.mem) |m| return .{ .memory = m };
     if (fs.isAccumulating(obj)) return .accumulate;
     if (fs.streamIo(obj)) |io| return .{ .fd = io };
@@ -314,6 +339,7 @@ pub fn rawRead(ctx: *NativeContext, obj: *PhpObject, s: *Stream, dest: []u8) Run
             if (io.socket and n > 0) try progressIncrement(ctx, contextOf(obj), @intCast(n));
             return @intCast(n);
         },
+        .native => |n| return n.native_ops.?.read(ctx, n.native_data.?, s, dest),
         .accumulate, .none => return -1,
     }
 }
@@ -344,6 +370,7 @@ pub fn rawWrite(ctx: *NativeContext, obj: *PhpObject, s: *Stream, data: []const 
             return @intCast(data.len);
         },
         .accumulate => return @intCast(try fs.accumulate(ctx, obj, data)),
+        .native => |n| return n.native_ops.?.write(ctx, n.native_data.?, s, data),
         .fd => |io| {
             if (io.socket) if (xp_ssl.activeOf(obj, s)) |t| return xp_ssl.write(ctx, obj, s, t, data);
             return fs.fdWrite(ctx, obj, io, data);
@@ -386,13 +413,14 @@ pub fn rawSeek(ctx: *NativeContext, obj: *PhpObject, s: *Stream, offset: i64, wh
             }
             return @intCast(platform.getPos(io.file) catch return null);
         },
+        .native => |n| return n.native_ops.?.seek(n.native_data.?, s, offset, whence),
         .accumulate, .none => return null,
     }
 }
 
 fn hasSeek(obj: *PhpObject) bool {
     return switch (backend(obj)) {
-        .user, .memory => true,
+        .user, .memory, .native => true,
         .fd => |io| !io.socket,
         else => false,
     };

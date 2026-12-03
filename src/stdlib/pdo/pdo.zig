@@ -259,9 +259,9 @@ pub fn register(vm: *VM, a: Allocator) !void {
         .{ "IGNORE", 2 },
     });
     const sqlite_methods = .{
-        .{ "createAggregate", pdo_sqlite.createAggregate }, .{ "createCollation", pdo_sqlite.createCollation },
-        .{ "createFunction", pdo_sqlite.createFunction },   .{ "loadExtension", pdo_sqlite.loadExtension },
-        .{ "setAuthorizer", pdo_sqlite.setAuthorizer },
+        .{ "createAggregate", pdo_sqlite.createAggregate },   .{ "createCollation", pdo_sqlite.createCollation },
+        .{ "createFunction", pdo_sqlite.createFunction },     .{ "loadExtension", pdo_sqlite.loadExtension },
+        .{ "openBlob", @import("sqlite/blob.zig").openBlob }, .{ "setAuthorizer", pdo_sqlite.setAuthorizer },
     };
     inline for (sqlite_methods) |m| {
         try sqlite_def.methods.put(a, m[0], .{ .name = m[0], .arity = 0 });

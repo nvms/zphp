@@ -3572,6 +3572,12 @@ fn encloseTempInner(ctx: *NativeContext, outer: *PhpObject) RuntimeError!void {
 fn closeHandle(ctx: *NativeContext, obj: *PhpObject) RuntimeError!bool {
     const inner = obj.get("__inner");
     if (inner == .resource) inner.resource.set(ctx.allocator, "__open", .{ .bool = false }) catch {};
+    // an extension's stream closes through its own ops
+    if (streams.get(obj)) |s| if (s.native_ops != null) {
+        streams.closeNative(s);
+        obj.set(ctx.allocator, "__open", .{ .bool = false }) catch {};
+        return true;
+    };
     if (fileHandleWrapper(obj)) |wrapper| {
         obj.set(ctx.allocator, "__open", .{ .bool = false }) catch {};
         if (streams.get(obj)) |s| s.in_free = true;
