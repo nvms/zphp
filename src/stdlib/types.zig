@@ -1953,7 +1953,7 @@ pub fn noBuiltinDefault(name: []const u8) bool {
         .{"sqlite3.extension_dir"}, .{"sys_temp_dir"},             .{"unserialize_callback_func"}, .{"upload_tmp_dir"},
         .{"user_agent"},          .{"user_dir"},                   .{"zend.script_encoding"},
         .{"mbstring.detect_order"}, .{"mbstring.http_input"},      .{"mbstring.http_output"},  .{"mbstring.internal_encoding"},
-        .{"mbstring.substitute_character"},
+        .{"mbstring.substitute_character"}, .{"intl.default_locale"},
     });
     return names.has(name);
 }
@@ -2082,6 +2082,8 @@ pub fn iniDefault(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "mbstring.regex_retry_limit")) return "1000000";
     if (std.mem.eql(u8, name, "mbstring.regex_stack_limit")) return "100000";
     if (std.mem.eql(u8, name, "mbstring.strict_detection")) return "0";
+    if (std.mem.eql(u8, name, "intl.error_level")) return "0";
+    if (std.mem.eql(u8, name, "intl.use_exceptions")) return "0";
     if (std.mem.eql(u8, name, "openssl.libctx")) return "custom";
     if (std.mem.eql(u8, name, "output_buffering")) return "0";
     if (std.mem.eql(u8, name, "phar.cache_list")) return "";
@@ -2165,7 +2167,7 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
         else => {},
     }
     // PHP rejects unknown directives. Only allow known names.
-    const previous: []const u8 = if (ctx.vm.ini_settings.get(name)) |s| s else if (iniDefault(name)) |d| d else if (std.mem.startsWith(u8, name, "mbstring.") and noBuiltinDefault(name)) "" else return NativeResult.scalar(Value{ .bool = false });
+    const previous: []const u8 = if (ctx.vm.ini_settings.get(name)) |s| s else if (iniDefault(name)) |d| d else if ((std.mem.startsWith(u8, name, "mbstring.") or std.mem.eql(u8, name, "intl.default_locale")) and noBuiltinDefault(name)) "" else return NativeResult.scalar(Value{ .bool = false });
     // max_memory_limit can only be set at startup, and so can the mail
     // and syslog settings (PHP_INI_SYSTEM)
     if (std.mem.eql(u8, name, "max_memory_limit") or @import("mail.zig").isSystemIni(name) or std.mem.eql(u8, name, "syslog.facility") or std.mem.eql(u8, name, "syslog.ident") or std.mem.eql(u8, name, "arg_separator.input")) return NativeResult.scalar(Value{ .bool = false });
@@ -2228,6 +2230,9 @@ fn native_ini_set(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
         try ctx.vm.emitWarning("fiber.stack_size must be a positive number");
         return NativeResult.scalar(Value{ .bool = false });
     }
+    // intl's OnUpdateStringUnempty and OnUpdateErrorLevel
+    if (std.mem.eql(u8, name, "intl.default_locale") and buf.items.len == 0) return NativeResult.scalar(Value{ .bool = false });
+    if (std.mem.eql(u8, name, "intl.error_level")) try @import("intl/php_intl.zig").iniUpdateErrorLevel(ctx.vm, buf.items);
     // bcmath's OnUpdateScale: a quantity from 0 to INT_MAX
     if (std.mem.eql(u8, name, "bcmath.scale") and !try @import("bcmath.zig").iniUpdateScale(ctx.vm, ctx.allocator, buf.items)) {
         return NativeResult.scalar(Value{ .bool = false });

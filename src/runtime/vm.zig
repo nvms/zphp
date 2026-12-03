@@ -1905,14 +1905,10 @@ pub const VM = struct {
     string_pool: @import("string_pool.zig") = .{ .backing = undefined },
     global_slot_names: []const []const u8 = &.{},
     script_strict_types: bool = false,
-    // most recent ICU UErrorCode from any intl native call. reset to 0 on entry
-    // to each intl call (except intl_get_error_*/intl_is_failure/intl_error_name)
-    // and bumped to the failing status when an op fails
-    last_intl_error_code: i32 = 0,
-    // intl_error_set_custom_msg's text (static), shown before the code's name
-    last_intl_error_msg: []const u8 = "",
-    // the function that set it, named before it (static)
-    last_intl_error_fn: []const u8 = "",
+    // intl's module globals (stdlib/intl/php_intl.zig Globals): the global
+    // error and the constructors' settings override, made on first use and
+    // freed with the request
+    intl_globals: ?*anyopaque = null,
     // the slot_names of the top script frame (frame[0]). global_slot_names
     // is temporarily overridden during require/include to point at the inner
     // file's slot_names; writebacks to frame[0]'s locals must use the top
@@ -3243,6 +3239,7 @@ pub const VM = struct {
         try @import("../stdlib/xmlwriter.zig").register(vm, allocator);
         try @import("../stdlib/xml_parser.zig").register(vm, allocator);
         try @import("../stdlib/intl.zig").register(vm, allocator);
+        try @import("../stdlib/intl/php_intl.zig").register(vm, allocator);
         try @import("../stdlib/gmp.zig").register(vm, allocator);
         try @import("../stdlib/workers.zig").register(vm, allocator);
         try @import("../stdlib/channel.zig").register(vm, allocator);
@@ -3460,7 +3457,6 @@ pub const VM = struct {
         try c.put(a, "OPENSSL_VERSION_NUMBER", .{ .int = 0x30000000 });
         try c.put(a, "GD_VERSION", .{ .string = Value.String.borrowed("2.3.3") });
         try c.put(a, "GMP_VERSION", .{ .string = Value.String.borrowed("6.3.0") });
-        try c.put(a, "INTL_ICU_VERSION", .{ .string = Value.String.borrowed("77.1") });
         try c.put(a, "LIBXML_DOTTED_VERSION", .{ .string = Value.String.borrowed("2.9.13") });
         try c.put(a, "SODIUM_LIBRARY_VERSION", .{ .string = Value.String.borrowed("1.0.21") });
         try c.put(a, "ZLIB_VERSION", .{ .string = Value.String.borrowed("1.2.12") });
@@ -4289,6 +4285,7 @@ pub const VM = struct {
         @import("../stdlib/xmlreader.zig").cleanupResources(self.objects);
         @import("../stdlib/xmlwriter.zig").cleanupResources(self.objects);
         @import("../stdlib/intl.zig").cleanupResources(self.objects);
+        @import("../stdlib/intl/php_intl.zig").cleanupResources(self.objects);
         @import("../stdlib/gmp.zig").cleanupResources(self.objects);
         @import("../stdlib/hash.zig").cleanupResources(self.objects);
         @import("../stdlib/uri.zig").cleanupResources(self.objects);
@@ -4452,6 +4449,7 @@ pub const VM = struct {
     pub fn deinit(self: *VM) void {
         @import("../stdlib/session.zig").deinit(self);
         @import("../stdlib/mbstring/globals.zig").deinit(self);
+        @import("../stdlib/intl/php_intl.zig").requestShutdown(self);
         if (self.sapi_mimetype) |m| self.allocator.free(m);
         self.sensitive_params.deinit(self.allocator);
         self.fcc_cache.deinit(self.allocator);
@@ -4922,8 +4920,7 @@ pub const VM = struct {
         self.strtok_pos = 0;
         self.clearLastError();
         self.last_dt.deinit(self.allocator);
-        self.last_intl_error_code = 0;
-        self.last_intl_error_msg = "";
+        @import("../stdlib/intl/php_intl.zig").requestShutdown(self);
         self.exit_code = 0;
         self.statics.clearRetainingCapacity();
         self.statics_cells.clearRetainingCapacity();

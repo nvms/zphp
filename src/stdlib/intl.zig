@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 const strings_mod = @import("strings.zig");
 const NativeResult = @import("../runtime/native_result.zig").NativeResult;
+const intl_error = @import("intl/intl_error.zig");
 
 // libicu uses preprocessor macros to rename its API per ABI version
 // (u_strFromUTF8 -> u_strFromUTF8_77 on linux distros). zig's @cImport doesn't
@@ -166,7 +167,6 @@ extern fn zphp_uidna_info_init(info: *anyopaque) void;
 
 // ---------------- helpers ----------------
 
-
 fn dupZ(ctx: *NativeContext, s: []const u8) ![:0]const u8 {
     return ctx.vm.transientZ(s);
 }
@@ -220,13 +220,10 @@ const closeCollator = closeHook(UCollator, .collator, zphp_ucol_close);
 const closeNumFmt = closeHook(UNumberFormat, .number_formatter, zphp_unum_close);
 const closeTranslit = closeHook(UTransliterator, .transliterator, zphp_utrans_close);
 const closeListFmt = closeHook(UListFormatter, .list_formatter, zphp_ulistfmt_close);
-const closeCal = closeHook(UCalendar, .calendar, zphp_ucal_close);
 const closeBrk = closeHook(ZphpBrk, .break_iterator, zphp_ubrk_close);
 
 const cloneNumFmt = cloneHook(UNumberFormat, .number_formatter, zphp_unum_clone, zphp_unum_close);
 const cloneTranslit = cloneHook(UTransliterator, .transliterator, zphp_utrans_clone, zphp_utrans_close);
-const cloneDateFmt = cloneHook(UDateFormat, .date_formatter, zphp_udat_clone, zphp_udat_close);
-const cloneCal = cloneHook(UCalendar, .calendar, zphp_ucal_clone, zphp_ucal_close);
 const cloneBrk = cloneHook(ZphpBrk, .break_iterator, zphp_ubrk_clone, zphp_ubrk_close);
 
 // utf-8 → utf-16. shrinks to actual length so caller can free the returned slice
@@ -654,121 +651,6 @@ fn transTransliterate(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
     return try u16ToResult(ctx, buf[0..@intCast(text_len)]);
 }
 
-// ---------------- IntlDateFormatter ----------------
-
-fn getDateFmt(obj: *const PhpObject) ?*UDateFormat {
-    return obj.native.get(UDateFormat, .date_formatter);
-}
-
-fn openDateFmt(ctx: *NativeContext, locale: []const u8, date_style: i32, time_style: i32, tz: ?[]const u8, pattern: ?[]const u8) !?*UDateFormat {
-    const loc_z = try dupZ(ctx, locale);
-    const tz_u16: ?[]u16 = if (tz) |t| try utf8ToU16(ctx, t) else null;
-    defer if (tz_u16) |b| ctx.allocator.free(b);
-    const pat_u16: ?[]u16 = if (pattern) |p| try utf8ToU16(ctx, p) else null;
-    defer if (pat_u16) |b| ctx.allocator.free(b);
-
-    const tz_ptr: ?[*]const UChar = if (tz_u16) |b| b.ptr else null;
-    const tz_len: i32 = if (tz_u16) |b| @intCast(b.len) else -1;
-    const pat_ptr: ?[*]const UChar = if (pat_u16) |b| b.ptr else null;
-    const pat_len: i32 = if (pat_u16) |b| @intCast(b.len) else -1;
-
-    // when a pattern is supplied PHP forces both styles to UDAT_PATTERN (-2);
-    // otherwise honor the requested style constants
-    const t_style: i32 = if (pat_u16 != null) -2 else time_style;
-    const d_style: i32 = if (pat_u16 != null) -2 else date_style;
-
-    var status: UErrorCode = U_ZERO_ERROR;
-    const f = zphp_udat_open(t_style, d_style, loc_z.ptr, tz_ptr, tz_len, pat_ptr, pat_len, &status);
-    if (intlRecord(ctx.vm, status)) return null;
-    return f;
-}
-
-fn defaultTzName(ctx: *NativeContext) []const u8 {
-    return ctx.vm.default_tz_name;
-}
-
-fn dfConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 3 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
-    const date_style: i32 = if (args[1] == .int) @intCast(args[1].int) else 0;
-    const time_style: i32 = if (args[2] == .int) @intCast(args[2].int) else 0;
-    const tz_opt: ?[]const u8 = if (args.len > 3 and args[3] == .string and args[3].string.bytes().len > 0) args[3].string.bytes() else defaultTzName(ctx);
-    // skip args[4] (calendar) for now
-    const pat_opt: ?[]const u8 = if (args.len > 5 and args[5] == .string and args[5].string.bytes().len > 0) args[5].string.bytes() else null;
-
-    const f = (try openDateFmt(ctx, args[0].string.bytes(), date_style, time_style, tz_opt, pat_opt)) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.date_formatter, f);
-    return NativeResult.scalar(.null);
-}
-
-fn dfCreateStatic(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 3 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = try ctx.createObject("IntlDateFormatter");
-    const date_style: i32 = if (args[1] == .int) @intCast(args[1].int) else 0;
-    const time_style: i32 = if (args[2] == .int) @intCast(args[2].int) else 0;
-    const tz_opt: ?[]const u8 = if (args.len > 3 and args[3] == .string and args[3].string.bytes().len > 0) args[3].string.bytes() else defaultTzName(ctx);
-    const pat_opt: ?[]const u8 = if (args.len > 5 and args[5] == .string and args[5].string.bytes().len > 0) args[5].string.bytes() else null;
-    const f = (try openDateFmt(ctx, args[0].string.bytes(), date_style, time_style, tz_opt, pat_opt)) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.date_formatter, f);
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn dfFormat(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getDateFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const millis: f64 = switch (args[0]) {
-        .int => |i| @as(f64, @floatFromInt(i)) * 1000.0,
-        .float => |fl| fl * 1000.0,
-        .object => |o| blk: {
-            // DateTime, DateTimeImmutable: pull the unix timestamp
-            const ts_v = o.get("__timestamp");
-            if (ts_v == .int) break :blk @as(f64, @floatFromInt(ts_v.int)) * 1000.0;
-            if (ts_v == .float) break :blk ts_v.float * 1000.0;
-            return NativeResult.scalar(.{ .bool = false });
-        },
-        else => return NativeResult.scalar(.{ .bool = false }),
-    };
-    var buf: [256]UChar = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const n = zphp_udat_format(f, millis, &buf, @intCast(buf.len), null, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(n)]);
-}
-
-fn dfParse(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getDateFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-    var pos: i32 = 0;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const millis = zphp_udat_parse(f, u16src.ptr, @intCast(u16src.len), &pos, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .int = Value.dvalToLval(millis / 1000.0) });
-}
-
-fn dfGetPattern(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getDateFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var buf: [256]UChar = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const n = zphp_udat_toPattern(f, 0, &buf, @intCast(buf.len), &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(n)]);
-}
-
-fn dfSetPattern(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getDateFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-    zphp_udat_applyPattern(f, 0, u16src.ptr, @intCast(u16src.len));
-    return NativeResult.scalar(.{ .bool = true });
-}
-
 // ---------------- IDNA (idn_to_ascii / idn_to_utf8) ----------------
 
 fn idnConvert(ctx: *NativeContext, args: []const Value, to_ascii: bool) RuntimeError!NativeResult {
@@ -935,306 +817,6 @@ fn mfGetLocale(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult 
     return try NativeResult.copyString(ctx.allocator, "");
 }
 
-// ---------------- IntlCalendar ----------------
-
-fn getCal(obj: *const PhpObject) ?*UCalendar {
-    return obj.native.get(UCalendar, .calendar);
-}
-
-fn openCalendar(ctx: *NativeContext, tz_opt: ?[]const u8, locale: []const u8, cal_type: c_int) !?*UCalendar {
-    var status: UErrorCode = U_ZERO_ERROR;
-    const loc_z = try dupZ(ctx, locale);
-    const tz_u16: ?[]u16 = if (tz_opt) |t| try utf8ToU16(ctx, t) else null;
-    defer if (tz_u16) |b| ctx.allocator.free(b);
-    const tz_ptr: ?[*]const UChar = if (tz_u16) |b| b.ptr else null;
-    const tz_len: i32 = if (tz_u16) |b| @intCast(b.len) else 0;
-    const cal = zphp_ucal_open(tz_ptr, tz_len, loc_z.ptr, cal_type, &status);
-    if (intlRecord(ctx.vm, status)) return null;
-    return cal;
-}
-
-fn calCreateInstance(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    var tz_opt: ?[]const u8 = null;
-    if (args.len > 0 and args[0] == .string) tz_opt = args[0].string.bytes();
-    var locale: []const u8 = "";
-    if (args.len > 1 and args[1] == .string) locale = args[1].string.bytes();
-    if (locale.len == 0) {
-        const def = zphp_uloc_getDefault();
-        locale = def[0..cstrLen(def)];
-    }
-    const cal = (try openCalendar(ctx, tz_opt, locale, 0)) orelse return NativeResult.scalar(.null);
-    const obj = try ctx.createObject("IntlGregorianCalendar");
-    obj.native = handle(.calendar, cal);
-    try obj.setCopiedString(ctx.allocator, "__locale", locale);
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn calConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    // PHP: new IntlGregorianCalendar(...) supports several arg shapes:
-    //   ()                          - default tz, default locale
-    //   (string $tz, string $loc)   - explicit
-    //   (int y, int m, int d)       - by-date
-    //   (int y, int m, int d, int h, int mi, int s)
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
-
-    // tz/locale form
-    if (args.len <= 2 and (args.len == 0 or args[0] == .string or args[0] == .null)) {
-        var tz_opt: ?[]const u8 = null;
-        if (args.len > 0 and args[0] == .string) tz_opt = args[0].string.bytes();
-        var locale: []const u8 = "";
-        if (args.len > 1 and args[1] == .string) locale = args[1].string.bytes();
-        if (locale.len == 0) {
-            const def = zphp_uloc_getDefault();
-            locale = def[0..cstrLen(def)];
-        }
-        const cal = (try openCalendar(ctx, tz_opt, locale, 0)) orelse return NativeResult.scalar(.null);
-        obj.native = handle(.calendar, cal);
-        try obj.setCopiedString(ctx.allocator, "__locale", locale);
-        return NativeResult.scalar(.null);
-    }
-
-    // integer form: y, m, d, [h, mi, s]
-    const def_locale_ptr = zphp_uloc_getDefault();
-    const def_locale = def_locale_ptr[0..cstrLen(def_locale_ptr)];
-    const cal = (try openCalendar(ctx, null, def_locale, 0)) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.calendar, cal);
-    try obj.setCopiedString(ctx.allocator, "__locale", def_locale);
-    if (args.len >= 3 and args[0] == .int and args[1] == .int and args[2] == .int) {
-        var status: UErrorCode = U_ZERO_ERROR;
-        if (args.len >= 6 and args[3] == .int and args[4] == .int and args[5] == .int) {
-            zphp_ucal_setDateTime(cal, @intCast(args[0].int), @intCast(args[1].int), @intCast(args[2].int), @intCast(args[3].int), @intCast(args[4].int), @intCast(args[5].int), &status);
-        } else {
-            zphp_ucal_setDate(cal, @intCast(args[0].int), @intCast(args[1].int), @intCast(args[2].int), &status);
-        }
-    }
-    return NativeResult.scalar(.null);
-}
-
-fn calGet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    const r = zphp_ucal_get(cal, @intCast(args[0].int), &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .int = @intCast(r) });
-}
-
-fn calSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2) return NativeResult.scalar(.{ .bool = false });
-    for (args) |a| if (a != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    // PHP overloads: set(field, value) | set(y, m, d) | set(y, m, d, h, i) |
-    // set(y, m, d, h, i, s). matches ICU's ucal_setDateTime convenience helpers
-    // by setting each field individually
-    if (args.len == 2) {
-        zphp_ucal_set(cal, @intCast(args[0].int), @intCast(args[1].int));
-        return NativeResult.scalar(.{ .bool = true });
-    }
-    // year/month/day positional form
-    const UCAL_YEAR: i32 = 1;
-    const UCAL_MONTH: i32 = 2;
-    const UCAL_DATE: i32 = 5;
-    const UCAL_HOUR_OF_DAY: i32 = 11;
-    const UCAL_MINUTE: i32 = 12;
-    const UCAL_SECOND: i32 = 13;
-    zphp_ucal_set(cal, UCAL_YEAR, @intCast(args[0].int));
-    zphp_ucal_set(cal, UCAL_MONTH, @intCast(args[1].int));
-    if (args.len >= 3) zphp_ucal_set(cal, UCAL_DATE, @intCast(args[2].int));
-    if (args.len >= 4) zphp_ucal_set(cal, UCAL_HOUR_OF_DAY, @intCast(args[3].int));
-    if (args.len >= 5) zphp_ucal_set(cal, UCAL_MINUTE, @intCast(args[4].int));
-    if (args.len >= 6) zphp_ucal_set(cal, UCAL_SECOND, @intCast(args[5].int));
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn calAdd(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .int or args[1] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_ucal_add(cal, @intCast(args[0].int), @intCast(args[1].int), &status);
-    return NativeResult.scalar(.{ .bool = status <= U_ZERO_ERROR });
-}
-
-fn calRoll(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const amount: i32 = switch (args[1]) {
-        .int => |i| @intCast(i),
-        .bool => |b| if (b) 1 else -1,
-        else => return NativeResult.scalar(.{ .bool = false }),
-    };
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_ucal_roll(cal, @intCast(args[0].int), amount, &status);
-    return NativeResult.scalar(.{ .bool = status <= U_ZERO_ERROR });
-}
-
-fn calGetTime(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    const millis = zphp_ucal_getMillis(cal, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .float = millis });
-}
-
-fn calSetTime(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const millis: f64 = switch (args[0]) {
-        .int => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => return NativeResult.scalar(.{ .bool = false }),
-    };
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_ucal_setMillis(cal, millis, &status);
-    return NativeResult.scalar(.{ .bool = status <= U_ZERO_ERROR });
-}
-
-fn calInDaylightTime(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    return NativeResult.scalar(.{ .bool = zphp_ucal_inDaylightTime(cal, &status) != 0 });
-}
-
-fn calIsSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .bool = zphp_ucal_isSet(cal, @intCast(args[0].int)) != 0 });
-}
-
-fn calClear(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    if (args.len > 0 and args[0] == .int) {
-        zphp_ucal_clearField(cal, @intCast(args[0].int));
-    } else {
-        zphp_ucal_clear(cal);
-    }
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn calGetTimeZoneId(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var buf: [128]UChar = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const n = zphp_ucal_getTimeZoneID(cal, &buf, @intCast(buf.len), &status);
-    if (status > U_ZERO_ERROR or n <= 0) return try NativeResult.copyString(ctx.allocator, "");
-    return try u16ToResult(ctx, buf[0..@intCast(n)]);
-}
-
-fn calSetTimeZone(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_ucal_setTimeZone(cal, u16src.ptr, @intCast(u16src.len), &status);
-    return NativeResult.scalar(.{ .bool = status <= U_ZERO_ERROR });
-}
-
-fn calGetFirstDayOfWeek(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .int = 0 });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .int = 0 });
-    var status: UErrorCode = U_ZERO_ERROR;
-    return NativeResult.scalar(.{ .int = @intCast(zphp_ucal_getFirstDayOfWeek(cal, &status)) });
-}
-
-fn calSetFirstDayOfWeek(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    zphp_ucal_setFirstDayOfWeek(cal, @intCast(args[0].int));
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn calIsWeekend(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    const date: f64 = if (args.len > 0) switch (args[0]) {
-        .int => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => zphp_ucal_getMillis(cal, &status),
-    } else zphp_ucal_getMillis(cal, &status);
-    return NativeResult.scalar(.{ .bool = zphp_ucal_isWeekend(cal, date, &status) != 0 });
-}
-
-fn calGetType(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var buf: [64]u8 = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const n = zphp_ucal_getType(cal, &buf, @intCast(buf.len), &status);
-    if (status > U_ZERO_ERROR or n <= 0) return try NativeResult.copyString(ctx.allocator, "");
-    return try NativeResult.copyString(ctx.allocator, buf[0..@intCast(n)]);
-}
-
-fn calGetLocale(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var buf: [128]u8 = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const ltype: c_int = if (args.len > 0 and args[0] == .int) @intCast(args[0].int) else 0;
-    const n = zphp_ucal_getLocaleByType(cal, ltype, &buf, @intCast(buf.len), &status);
-    if (status > U_ZERO_ERROR or n <= 0) return try NativeResult.copyString(ctx.allocator, "");
-    return try NativeResult.copyString(ctx.allocator, buf[0..@intCast(n)]);
-}
-
-fn calGetActualMaximum(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    // UCAL_ACTUAL_MAXIMUM = 5: this-calendar's actual maximum for the field
-    // (e.g. 29 for Feb in a leap year). UCAL_LEAST_MAXIMUM (3) would return
-    // 28 across all years which is the wrong thing
-    return NativeResult.scalar(.{ .int = @intCast(zphp_ucal_getLimit(cal, @intCast(args[0].int), 5, &status)) });
-}
-
-fn calGetActualMinimum(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    // UCAL_ACTUAL_MINIMUM = 4
-    return NativeResult.scalar(.{ .int = @intCast(zphp_ucal_getLimit(cal, @intCast(args[0].int), 4, &status)) });
-}
-
-fn calIsLenient(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .bool = zphp_ucal_getLenient(cal) != 0 });
-}
-
-fn calSetLenient(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .bool) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const cal = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    zphp_ucal_setLenient(cal, if (args[0].bool) 1 else 0);
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn calEquals(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    // PHP's IntlCalendar::equals compares calendars by their effective wall
-    // time. ucal_equivalentTo is the wrong check - it tests calendar-type
-    // and tz equivalence which is stricter than what PHP does
-    if (args.len < 1 or args[0] != .object) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const a = getCal(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const b = getCal(args[0].object) orelse return NativeResult.scalar(.{ .bool = false });
-    var s1: UErrorCode = U_ZERO_ERROR;
-    var s2: UErrorCode = U_ZERO_ERROR;
-    return NativeResult.scalar(.{ .bool = zphp_ucal_getMillis(a, &s1) == zphp_ucal_getMillis(b, &s2) });
-}
-
 // ---------------- IntlBreakIterator ----------------
 
 fn getBrk(obj: *const PhpObject) ?*ZphpBrk {
@@ -1399,10 +981,7 @@ fn brkGetLocale(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
 
 const NativeFn = *const fn (*NativeContext, []const Value) RuntimeError!NativeResult;
 
-// every intl op resets vm.last_intl_error_code on entry so a successful call
-// surfaces "U_ZERO_ERROR" through intl_get_error_*. failures record the failing
-// UErrorCode via intlRecord. the four error-query natives (get_error_code,
-// get_error_message, is_failure, error_name) do NOT reset
+// every intl op resets the global error on entry (intl_error_reset)
 // intl functions refuse input that is not UTF-8, recording the conversion
 // error; their wrapper turns the refusal into the function's failure value
 fn rejectIllFormed(ctx: *NativeContext, s: []const u8) RuntimeError!void {
@@ -1421,8 +1000,7 @@ fn intlWrap(comptime inner: NativeFn) NativeFn {
 fn intlWrapFailing(comptime inner: NativeFn, comptime failure: Value) NativeFn {
     return struct {
         fn wrapped(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-            ctx.vm.last_intl_error_code = 0;
-            ctx.vm.last_intl_error_msg = "";
+            intl_error.reset(ctx.vm, null);
             return inner(ctx, args) catch |err| {
                 if (!ctx.input_rejected or ctx.vm.pending_exception != null) return err;
                 ctx.input_rejected = false;
@@ -1432,83 +1010,14 @@ fn intlWrapFailing(comptime inner: NativeFn, comptime failure: Value) NativeFn {
     }.wrapped;
 }
 
+// the status as the global error, without a message
 pub fn intlRecord(vm: *@import("../runtime/vm.zig").VM, status: UErrorCode) bool {
-    vm.last_intl_error_code = @intCast(status);
-    vm.last_intl_error_msg = "";
+    intl_error.reset(vm, null);
+    intl_error.setCode(vm, null, status);
     return status > U_ZERO_ERROR;
 }
 
-fn errorNameForCode(code: i32) []const u8 {
-    return switch (code) {
-        0 => "U_ZERO_ERROR",
-        1 => "U_ILLEGAL_ARGUMENT_ERROR",
-        2 => "U_MISSING_RESOURCE_ERROR",
-        3 => "U_INVALID_FORMAT_ERROR",
-        4 => "U_FILE_ACCESS_ERROR",
-        5 => "U_INTERNAL_PROGRAM_ERROR",
-        6 => "U_MESSAGE_PARSE_ERROR",
-        7 => "U_MEMORY_ALLOCATION_ERROR",
-        8 => "U_INDEX_OUTOFBOUNDS_ERROR",
-        9 => "U_PARSE_ERROR",
-        10 => "U_INVALID_CHAR_FOUND",
-        11 => "U_TRUNCATED_CHAR_FOUND",
-        12 => "U_ILLEGAL_CHAR_FOUND",
-        13 => "U_INVALID_TABLE_FORMAT",
-        14 => "U_INVALID_TABLE_FILE",
-        15 => "U_BUFFER_OVERFLOW_ERROR",
-        16 => "U_UNSUPPORTED_ERROR",
-        17 => "U_RESOURCE_TYPE_MISMATCH",
-        18 => "U_ILLEGAL_ESCAPE_SEQUENCE",
-        19 => "U_UNSUPPORTED_ESCAPE_SEQUENCE",
-        20 => "U_NO_SPACE_AVAILABLE",
-        21 => "U_CE_NOT_FOUND_ERROR",
-        22 => "U_PRIMARY_TOO_LONG_ERROR",
-        23 => "U_STATE_TOO_OLD_ERROR",
-        24 => "U_TOO_MANY_ALIASES_ERROR",
-        25 => "U_ENUM_OUT_OF_SYNC_ERROR",
-        26 => "U_INVARIANT_CONVERSION_ERROR",
-        27 => "U_INVALID_STATE_ERROR",
-        28 => "U_COLLATOR_VERSION_MISMATCH",
-        29 => "U_USELESS_COLLATOR_ERROR",
-        30 => "U_NO_WRITE_PERMISSION",
-        else => "U_ERROR",
-    };
-}
-
-// intl_error_get_message: the custom message a function set, then the name
-fn intlGetErrorMessage(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const name = errorNameForCode(ctx.vm.last_intl_error_code);
-    if (ctx.vm.last_intl_error_msg.len == 0) return try NativeResult.copyString(ctx.allocator, name);
-    const func = ctx.vm.last_intl_error_fn;
-    const text = if (func.len > 0)
-        try std.fmt.allocPrint(ctx.allocator, "{s}(): {s}: {s}", .{ func, ctx.vm.last_intl_error_msg, name })
-    else
-        try std.fmt.allocPrint(ctx.allocator, "{s}: {s}", .{ ctx.vm.last_intl_error_msg, name });
-    defer ctx.allocator.free(text);
-    return try NativeResult.copyString(ctx.allocator, text);
-}
-
-fn intlGetErrorCode(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    return NativeResult.scalar(.{ .int = ctx.vm.last_intl_error_code });
-}
-
-fn intlIsFailure(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1) return NativeResult.scalar(.{ .bool = false });
-    const c = Value.toInt(args[0]);
-    return NativeResult.scalar(.{ .bool = c > 0 });
-}
-
-fn intlErrorName(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1) return NativeResult.literal("U_ZERO_ERROR");
-    const c: i32 = @intCast(Value.toInt(args[0]));
-    return try NativeResult.copyString(ctx.allocator, errorNameForCode(c));
-}
-
 pub const entries = .{
-    .{ "intl_get_error_message", intlGetErrorMessage },
-    .{ "intl_get_error_code", intlGetErrorCode },
-    .{ "intl_is_failure", intlIsFailure },
-    .{ "intl_error_name", intlErrorName },
     .{ "locale_get_default", intlWrap(localeGetDefault) },
     .{ "locale_is_right_to_left", intlWrap(localeIsRightToLeft) },
     .{ "locale_set_default", intlWrap(localeSetDefault) },
@@ -2030,7 +1539,7 @@ fn listFmtErrorCode(ctx: *NativeContext, _: []const Value) RuntimeError!NativeRe
 
 fn listFmtErrorMessage(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const this = getThis(ctx) orelse return NativeResult.literal("U_ZERO_ERROR");
-    return NativeResult.copyString(ctx.allocator, errorNameForCode(@as(i32, @bitCast(@as(u32, @truncate(this.native.extra))))));
+    return NativeResult.copyString(ctx.allocator, std.mem.span(@import("intl/icu.zig").zphp_u_error_name(@as(i32, @bitCast(@as(u32, @truncate(this.native.extra)))))));
 }
 
 // procedural shim: accepts a Transliterator instance or an ID string
@@ -2081,12 +1590,9 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try registerNumberFormatterClass(vm, a);
     try registerTransliteratorClass(vm, a);
     try registerListFormatterClass(vm, a);
-    try registerDateFormatterClass(vm, a);
     try registerMessageFormatterClass(vm, a);
-    try registerIntlCalendarClass(vm, a);
     try registerBreakIteratorClass(vm, a);
     try @import("intlchar.zig").register(vm, a);
-    try registerConstants(vm, a);
 }
 
 fn registerBreakIteratorClass(vm: *VM, a: Allocator) !void {
@@ -2154,92 +1660,6 @@ fn registerBreakIteratorClass(vm: *VM, a: Allocator) !void {
     }
 }
 
-fn registerIntlCalendarClass(vm: *VM, a: Allocator) !void {
-    inline for (.{ "IntlCalendar", "IntlGregorianCalendar" }) |cls_name| {
-        var def = ClassDef{ .name = cls_name, .native_cleanup = closeCal, .native_clone = cloneCal };
-        if (comptime std.mem.eql(u8, cls_name, "IntlGregorianCalendar")) {
-            def.parent = "IntlCalendar";
-        }
-        try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 0 });
-        try def.methods.put(a, "createInstance", .{ .name = "createInstance", .arity = 0, .is_static = true });
-        try def.methods.put(a, "get", .{ .name = "get", .arity = 1 });
-        try def.methods.put(a, "set", .{ .name = "set", .arity = 6 });
-        try def.methods.put(a, "add", .{ .name = "add", .arity = 2 });
-        try def.methods.put(a, "roll", .{ .name = "roll", .arity = 2 });
-        try def.methods.put(a, "getTime", .{ .name = "getTime", .arity = 0 });
-        try def.methods.put(a, "setTime", .{ .name = "setTime", .arity = 1 });
-        try def.methods.put(a, "inDaylightTime", .{ .name = "inDaylightTime", .arity = 0 });
-        try def.methods.put(a, "isSet", .{ .name = "isSet", .arity = 1 });
-        try def.methods.put(a, "clear", .{ .name = "clear", .arity = 0 });
-        try def.methods.put(a, "setTimeZone", .{ .name = "setTimeZone", .arity = 1 });
-        try def.methods.put(a, "getFirstDayOfWeek", .{ .name = "getFirstDayOfWeek", .arity = 0 });
-        try def.methods.put(a, "setFirstDayOfWeek", .{ .name = "setFirstDayOfWeek", .arity = 1 });
-        try def.methods.put(a, "isWeekend", .{ .name = "isWeekend", .arity = 0 });
-        try def.methods.put(a, "getType", .{ .name = "getType", .arity = 0 });
-        try def.methods.put(a, "getLocale", .{ .name = "getLocale", .arity = 0 });
-        try def.methods.put(a, "getActualMaximum", .{ .name = "getActualMaximum", .arity = 1 });
-        try def.methods.put(a, "getActualMinimum", .{ .name = "getActualMinimum", .arity = 1 });
-        try def.methods.put(a, "isLenient", .{ .name = "isLenient", .arity = 0 });
-        try def.methods.put(a, "setLenient", .{ .name = "setLenient", .arity = 1 });
-        try def.methods.put(a, "equals", .{ .name = "equals", .arity = 1 });
-
-        // calendar field constants. these double as both class constants and
-        // PHP integer values the user passes to get()/set()/add()
-        const fields = .{
-            .{ "FIELD_ERA", 0 },                  .{ "FIELD_YEAR", 1 },
-            .{ "FIELD_MONTH", 2 },                .{ "FIELD_WEEK_OF_YEAR", 3 },
-            .{ "FIELD_WEEK_OF_MONTH", 4 },        .{ "FIELD_DATE", 5 },
-            // PHP exposes FIELD_DAY_OF_MONTH as the canonical name (FIELD_DATE
-            // is the ICU spelling); both have value 5
-            .{ "FIELD_DAY_OF_MONTH", 5 },         .{ "FIELD_DAY_OF_YEAR", 6 },
-            .{ "FIELD_DAY_OF_WEEK", 7 },          .{ "FIELD_DAY_OF_WEEK_IN_MONTH", 8 },
-            .{ "FIELD_AM_PM", 9 },                .{ "FIELD_HOUR", 10 },
-            .{ "FIELD_HOUR_OF_DAY", 11 },         .{ "FIELD_MINUTE", 12 },
-            .{ "FIELD_SECOND", 13 },              .{ "FIELD_MILLISECOND", 14 },
-            .{ "FIELD_ZONE_OFFSET", 15 },         .{ "FIELD_DST_OFFSET", 16 },
-            .{ "FIELD_YEAR_WOY", 17 },            .{ "FIELD_DOW_LOCAL", 18 },
-            .{ "FIELD_EXTENDED_YEAR", 19 },       .{ "FIELD_JULIAN_DAY", 20 },
-            .{ "FIELD_MILLISECONDS_IN_DAY", 21 }, .{ "FIELD_IS_LEAP_MONTH", 22 },
-            .{ "DOW_SUNDAY", 1 },                 .{ "DOW_MONDAY", 2 },
-            .{ "DOW_TUESDAY", 3 },                .{ "DOW_WEDNESDAY", 4 },
-            .{ "DOW_THURSDAY", 5 },               .{ "DOW_FRIDAY", 6 },
-            .{ "DOW_SATURDAY", 7 },               .{ "DOW_TYPE_WEEKDAY", 0 },
-            .{ "DOW_TYPE_WEEKEND", 1 },           .{ "DOW_TYPE_WEEKEND_OFFSET", 2 },
-            .{ "DOW_TYPE_WEEKEND_CEASE", 3 },     .{ "WALLTIME_FIRST", 1 },
-            .{ "WALLTIME_LAST", 0 },              .{ "WALLTIME_NEXT_VALID", 2 },
-        };
-        inline for (fields) |k| {
-            try def.constant_order.append(a, k[0]);
-            try def.constants.put(a, k[0], .{ .int = k[1] });
-        }
-
-        try vm.classes.put(a, cls_name, def);
-
-        try vm.native_fns.put(a, cls_name ++ "::__construct", intlWrap(calConstruct));
-        try vm.native_fns.put(a, cls_name ++ "::createInstance", intlWrap(calCreateInstance));
-        try vm.native_fns.put(a, cls_name ++ "::get", intlWrap(calGet));
-        try vm.native_fns.put(a, cls_name ++ "::set", intlWrap(calSet));
-        try vm.native_fns.put(a, cls_name ++ "::add", intlWrap(calAdd));
-        try vm.native_fns.put(a, cls_name ++ "::roll", intlWrap(calRoll));
-        try vm.native_fns.put(a, cls_name ++ "::getTime", intlWrap(calGetTime));
-        try vm.native_fns.put(a, cls_name ++ "::setTime", intlWrap(calSetTime));
-        try vm.native_fns.put(a, cls_name ++ "::inDaylightTime", intlWrap(calInDaylightTime));
-        try vm.native_fns.put(a, cls_name ++ "::isSet", intlWrap(calIsSet));
-        try vm.native_fns.put(a, cls_name ++ "::clear", intlWrap(calClear));
-        try vm.native_fns.put(a, cls_name ++ "::setTimeZone", intlWrap(calSetTimeZone));
-        try vm.native_fns.put(a, cls_name ++ "::getFirstDayOfWeek", intlWrap(calGetFirstDayOfWeek));
-        try vm.native_fns.put(a, cls_name ++ "::setFirstDayOfWeek", intlWrap(calSetFirstDayOfWeek));
-        try vm.native_fns.put(a, cls_name ++ "::isWeekend", intlWrap(calIsWeekend));
-        try vm.native_fns.put(a, cls_name ++ "::getType", intlWrap(calGetType));
-        try vm.native_fns.put(a, cls_name ++ "::getLocale", intlWrap(calGetLocale));
-        try vm.native_fns.put(a, cls_name ++ "::getActualMaximum", intlWrap(calGetActualMaximum));
-        try vm.native_fns.put(a, cls_name ++ "::getActualMinimum", intlWrap(calGetActualMinimum));
-        try vm.native_fns.put(a, cls_name ++ "::isLenient", intlWrap(calIsLenient));
-        try vm.native_fns.put(a, cls_name ++ "::setLenient", intlWrap(calSetLenient));
-        try vm.native_fns.put(a, cls_name ++ "::equals", intlWrap(calEquals));
-    }
-}
-
 fn registerMessageFormatterClass(vm: *VM, a: Allocator) !void {
     var def = ClassDef{ .name = "MessageFormatter" };
     try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 2 });
@@ -2257,40 +1677,6 @@ fn registerMessageFormatterClass(vm: *VM, a: Allocator) !void {
     try vm.native_fns.put(a, "MessageFormatter::getPattern", intlWrap(mfGetPattern));
     try vm.native_fns.put(a, "MessageFormatter::setPattern", intlWrap(mfSetPattern));
     try vm.native_fns.put(a, "MessageFormatter::getLocale", intlWrap(mfGetLocale));
-}
-
-fn cleanupDateFormatter(obj: *PhpObject) bool {
-    if (getDateFmt(obj)) |f| zphp_udat_close(f);
-    obj.native.ptr = 0;
-    return true;
-}
-
-fn registerDateFormatterClass(vm: *VM, a: Allocator) !void {
-    var def = ClassDef{ .name = "IntlDateFormatter", .native_cleanup = cleanupDateFormatter, .native_clone = cloneDateFmt };
-    try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 3 });
-    try def.methods.put(a, "create", .{ .name = "create", .arity = 3, .is_static = true });
-    try def.methods.put(a, "format", .{ .name = "format", .arity = 1 });
-    try def.methods.put(a, "parse", .{ .name = "parse", .arity = 1 });
-    try def.methods.put(a, "getPattern", .{ .name = "getPattern", .arity = 0 });
-    try def.methods.put(a, "setPattern", .{ .name = "setPattern", .arity = 1 });
-
-    const dfs = .{
-        .{ "FULL", 0 },            .{ "LONG", 1 },            .{ "MEDIUM", 2 },            .{ "SHORT", 3 },            .{ "NONE", -1 },
-        .{ "RELATIVE_FULL", 128 }, .{ "RELATIVE_LONG", 129 }, .{ "RELATIVE_MEDIUM", 130 }, .{ "RELATIVE_SHORT", 131 }, .{ "GREGORIAN", 1 },
-        .{ "TRADITIONAL", 0 },
-    };
-    inline for (dfs) |k| {
-        try def.constant_order.append(a, k[0]);
-        try def.constants.put(a, k[0], .{ .int = k[1] });
-    }
-
-    try vm.classes.put(a, "IntlDateFormatter", def);
-    try vm.native_fns.put(a, "IntlDateFormatter::__construct", intlWrap(dfConstruct));
-    try vm.native_fns.put(a, "IntlDateFormatter::create", intlWrap(dfCreateStatic));
-    try vm.native_fns.put(a, "IntlDateFormatter::format", intlWrap(dfFormat));
-    try vm.native_fns.put(a, "IntlDateFormatter::parse", intlWrap(dfParse));
-    try vm.native_fns.put(a, "IntlDateFormatter::getPattern", intlWrap(dfGetPattern));
-    try vm.native_fns.put(a, "IntlDateFormatter::setPattern", intlWrap(dfSetPattern));
 }
 
 fn registerNormalizerClass(vm: *VM, a: Allocator) !void {
@@ -2331,6 +1717,14 @@ fn registerLocaleClass(vm: *VM, a: Allocator) !void {
     }) |m| {
         try def.methods.put(a, m, .{ .name = m, .arity = 0, .is_static = true });
     }
+    // locale_class's constants (the locale functions are another port's)
+    try def.constants.put(a, "ACTUAL_LOCALE", .{ .int = 0 });
+    try def.constants.put(a, "VALID_LOCALE", .{ .int = 1 });
+    try def.constants.put(a, "DEFAULT_LOCALE", .null);
+    inline for (.{ .{ "LANG_TAG", "language" }, .{ "EXTLANG_TAG", "extlang" }, .{ "SCRIPT_TAG", "script" }, .{ "REGION_TAG", "region" }, .{ "VARIANT_TAG", "variant" }, .{ "GRANDFATHERED_LANG_TAG", "grandfathered" }, .{ "PRIVATE_TAG", "private" } }) |c| {
+        try def.constants.put(a, c[0], .{ .string = Value.String.borrowed(c[1]) });
+    }
+    inline for (.{ "ACTUAL_LOCALE", "VALID_LOCALE", "DEFAULT_LOCALE", "LANG_TAG", "EXTLANG_TAG", "SCRIPT_TAG", "REGION_TAG", "VARIANT_TAG", "GRANDFATHERED_LANG_TAG", "PRIVATE_TAG" }) |n| try def.constant_order.append(a, n);
     try vm.classes.put(a, "Locale", def);
     try vm.native_fns.put(a, "Locale::getDefault", intlWrap(localeGetDefault));
     try vm.native_fns.put(a, "Locale::isRightToLeft", intlWrap(localeIsRightToLeft));
@@ -2575,64 +1969,6 @@ fn registerTransliteratorClass(vm: *VM, a: Allocator) !void {
     try vm.classes.put(a, "Transliterator", def);
     try vm.native_fns.put(a, "Transliterator::create", intlWrap(transCreateStatic));
     try vm.native_fns.put(a, "Transliterator::transliterate", intlWrap(transTransliterate));
-
-    // IntlTimeZone - minimal API for createTimeZone/getID/getRawOffset.
-    // backing storage: __id (timezone identifier string)
-    var itz_def = ClassDef{ .name = "IntlTimeZone" };
-    try itz_def.methods.put(a, "createTimeZone", .{ .name = "createTimeZone", .arity = 1, .is_static = true });
-    try itz_def.methods.put(a, "createDefault", .{ .name = "createDefault", .arity = 0, .is_static = true });
-    try itz_def.methods.put(a, "getID", .{ .name = "getID", .arity = 0 });
-    try itz_def.methods.put(a, "getRawOffset", .{ .name = "getRawOffset", .arity = 0 });
-    try vm.classes.put(a, "IntlTimeZone", itz_def);
-    try vm.native_fns.put(a, "IntlTimeZone::createTimeZone", intlTimeZoneCreate);
-    try vm.native_fns.put(a, "IntlTimeZone::createDefault", intlTimeZoneCreateDefault);
-    try vm.native_fns.put(a, "IntlTimeZone::getID", intlTimeZoneGetId);
-    try vm.native_fns.put(a, "IntlTimeZone::getRawOffset", intlTimeZoneGetRawOffset);
-}
-
-fn intlTimeZoneCreate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = try ctx.createObject("IntlTimeZone");
-    try obj.set(ctx.allocator, "__id", .{ .string = args[0].string });
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn intlTimeZoneCreateDefault(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = try ctx.createObject("IntlTimeZone");
-    try obj.set(ctx.allocator, "__id", .{ .string = Value.String.borrowed(ctx.vm.default_tz_name) });
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn intlTimeZoneGetId(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const this = ctx.vm.currentFrame().vars.get("$this") orelse return NativeResult.scalar(.{ .bool = false });
-    if (this != .object) return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.share(this.object.get("__id"));
-}
-
-fn intlTimeZoneGetRawOffset(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    // raw offset (ignoring DST) in milliseconds; zphp's tz table tracks
-    // std_offset in seconds. UTC fallback when unknown
-    _ = ctx;
-    return NativeResult.scalar(.{ .int = 0 });
-}
-
-fn registerConstants(vm: *VM, a: Allocator) !void {
-    const cs = .{
-        .{ "INTL_MAX_LOCALE_LEN", 80 },
-        // grapheme_extract() $type modes. zphp reports intl loaded, so the
-        // symfony grapheme polyfill returns early expecting these to exist
-        .{ "GRAPHEME_EXTR_COUNT", 0 },
-        .{ "GRAPHEME_EXTR_MAXBYTES", 1 },
-        .{ "GRAPHEME_EXTR_MAXCHARS", 2 },
-        .{ "U_USING_FALLBACK_WARNING", -128 },
-        .{ "U_USING_DEFAULT_WARNING", -127 },
-        .{ "U_SAFECLONE_ALLOCATED_WARNING", -126 },
-        .{ "U_STATE_OLD_WARNING", -125 },
-        .{ "U_STRING_NOT_TERMINATED_WARNING", -124 },
-    };
-    inline for (cs) |k| {
-        try vm.php_constants.put(a, k[0], .{ .int = k[1] });
-    }
 }
 
 pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
@@ -2642,8 +1978,6 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .collator => if (getCollator(obj)) |c| zphp_ucol_close(c),
             .number_formatter => if (getNumFmt(obj)) |f| zphp_unum_close(f),
             .transliterator => if (getTranslit(obj)) |t| zphp_utrans_close(t),
-            .date_formatter => _ = cleanupDateFormatter(obj),
-            .calendar => if (getCal(obj)) |c| zphp_ucal_close(c),
             .break_iterator => if (getBrk(obj)) |w| zphp_ubrk_close(w),
             .list_formatter => if (obj.native.get(UListFormatter, .list_formatter)) |f| zphp_ulistfmt_close(f),
             else => {},

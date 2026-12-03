@@ -527,6 +527,11 @@ fn addIcuShim(b: *std.Build, mod: *std.Build.Module) void {
         .file = b.path("src/stdlib/icu_msg_shim.cpp"),
         .flags = cpp_flags.items,
     });
+    // intl's date stack (calendar, time zone, date format) is ICU's C++ API
+    mod.addCSourceFile(.{
+        .file = b.path("src/stdlib/intl/icu_date_shim.cpp"),
+        .flags = cpp_flags.items,
+    });
     mod.link_libcpp = true;
 }
 

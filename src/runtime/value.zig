@@ -1382,6 +1382,11 @@ pub const NativeHandle = struct {
         channel,
         buffer,
         list_formatter,
+        // intl's IntlTimeZone, IntlDatePatternGenerator and IntlIterator
+        // (stdlib/intl/): ptr is the object's state
+        intl_timezone,
+        intl_date_pattern_generator,
+        intl_iterator,
         // a WeakReference: ptr is its target until the target is freed
         weak_reference,
         // a Closure: ptr and aux are the instance name the vm keys the

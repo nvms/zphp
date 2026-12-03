@@ -14,6 +14,7 @@ const NativeResult = @import("../runtime/native_result.zig").NativeResult;
 const callables = @import("../runtime/callables.zig");
 const sic = @import("spl_iterator_classes.zig");
 const intl = @import("intl.zig");
+const intl_error = @import("intl/intl_error.zig");
 
 const Allocator = std.mem.Allocator;
 const RuntimeError = error{ RuntimeError, OutOfMemory };
@@ -161,15 +162,12 @@ pub fn register(vm: *VM, a: Allocator) !void {
 
 // intl_error_set_code with intl_error_set_custom_msg
 fn setError(vm: *VM, code: UErrorCode, msg: []const u8) void {
-    _ = intl.intlRecord(vm, code);
-    vm.last_intl_error_msg = msg;
+    intl_error.set(vm, null, code, msg) catch {};
 }
 
 // every method starts with intl_error_reset
 fn reset(vm: *VM) void {
-    vm.last_intl_error_code = 0;
-    vm.last_intl_error_msg = "";
-    vm.last_intl_error_fn = "";
+    intl_error.reset(vm, null);
 }
 
 const Codepoint = union(enum) { string: []const u8, int: i64 };
@@ -207,7 +205,6 @@ fn string(ctx: *NativeContext, label: []const u8, args: []const Value, i: usize,
 // every method checks its argument count first: the name it gives is the
 // one intl_error_set_custom_msg puts before a message
 fn count(ctx: *NativeContext, label: []const u8, args: []const Value, min: usize, max: usize) RuntimeError!void {
-    ctx.vm.last_intl_error_fn = label;
     if (!try sic.argCount(ctx, label, args.len, min, max)) return error.RuntimeError;
 }
 
@@ -406,7 +403,7 @@ fn charName(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     const written = zphp_u_charName(cp, @truncate(choice), buf.ptr, @intCast(buf.len), &err);
     _ = intl.intlRecord(ctx.vm, err);
     if (err > U_ZERO_ERROR) {
-        ctx.vm.last_intl_error_msg = "Failure getting character name";
+        intl_error.setCustomMsg(ctx.vm, null, "Failure getting character name") catch {};
         return NativeResult.scalar(.null);
     }
     return NativeResult.copyString(ctx.allocator, buf[0..@intCast(@max(written, 0))]);
@@ -570,7 +567,7 @@ fn getFcNfkcClosure(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
     const written = zphp_u_getFC_NFKC_Closure(cp, units.ptr, len, &err);
     _ = intl.intlRecord(ctx.vm, err);
     if (err > U_ZERO_ERROR) {
-        ctx.vm.last_intl_error_msg = "Failed getting closure";
+        intl_error.setCustomMsg(ctx.vm, null, "Failed getting closure") catch {};
         return NativeResult.scalar(.{ .bool = false });
     }
     const text = std.unicode.utf16LeToUtf8Alloc(ctx.allocator, units[0..@intCast(written)]) catch {

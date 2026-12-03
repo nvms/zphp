@@ -1183,6 +1183,44 @@ fn objZone(obj: *PhpObject) ?ParseZone {
     return ParseZone.of(v.string.bytes(), k == .int and k.int == dp.ZONETYPE_ID);
 }
 
+// what intl's timezone_convert_datetimezone reads of a date or DateTimeZone
+// object: its zone type (php's TIMELIB_ZONETYPE_*), the id or abbreviation,
+// and the offset in seconds. null when it was never initialized
+pub const ZoneInfo = struct { kind: u8, name: []const u8, offset: i64 };
+
+pub fn zoneInfo(obj: *PhpObject) ?ZoneInfo {
+    const v = obj.get("__timezone");
+    if (v != .string) return null;
+    const zone = objZone(obj).?;
+    return .{ .kind = zone.kind, .name = v.string.bytes(), .offset = switch (zone.kind) {
+        dp.ZONETYPE_OFFSET => zone.z,
+        dp.ZONETYPE_ABBR => zone.z + zone.dst * 3600,
+        else => 0,
+    } };
+}
+
+// a date object's microseconds (php's time->us)
+pub fn microseconds(obj: *PhpObject) i64 {
+    const v = obj.get("__microseconds");
+    return if (v == .int) v.int else 0;
+}
+
+// whether a date object was initialized (php's dateobj->time)
+pub fn initialized(obj: *PhpObject) bool {
+    return obj.get("__timestamp") != .null;
+}
+
+// a DateTimeZone of a fixed offset, as intl builds one by hand (the
+// constructor doesn't take every offset form)
+pub fn offsetTimeZone(ctx: *NativeContext, seconds: i64) RuntimeError!*PhpObject {
+    const obj = try ctx.createObject("DateTimeZone");
+    var b: [16]u8 = undefined;
+    var zone = ParseZone{ .kind = dp.ZONETYPE_OFFSET, .z = seconds };
+    zone.setName(offsetName(&b, seconds));
+    try setObjZone(ctx, obj, &zone);
+    return obj;
+}
+
 fn objZoneOr(ctx: *NativeContext, obj: *PhpObject) ParseZone {
     return objZone(obj) orelse defaultZone(ctx);
 }

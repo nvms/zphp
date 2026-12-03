@@ -185,7 +185,7 @@ pub const ScalarParams = struct {
     pub const Kind = enum(u2) { int, float, bool, string };
 
     pub fn kind(self: ScalarParams, i: usize) Kind {
-        return @enumFromInt(@as(u2, @truncate(self.kinds >> @intCast(i * 2))));
+        return @fromBackingInt(@intCast(@as(u2, @truncate(self.kinds >> @intCast(i * 2)))));
     }
 
     pub fn has(self: ScalarParams, i: usize) bool {
@@ -230,7 +230,7 @@ pub fn scalarParams(name: []const u8) ScalarParams {
         const bit = @as(u32, 1) << @intCast(i);
         out.positions |= bit;
         if (nullable) out.nullable |= bit;
-        out.kinds |= @as(u64, @intFromEnum(k)) << @intCast(i * 2);
+        out.kinds |= @as(u64, @backingInt(k)) << @intCast(i * 2);
     }
     return out;
 }
@@ -281,6 +281,10 @@ pub const Arity = struct {
         if (variadic_callbacks.get(name)) |min| return .{ .min = min, .max = unbounded };
         // tries several argument lists and words its own TypeError
         if (std.mem.eql(u8, name, "DatePeriod::__construct")) return .{};
+        // count their own arguments ("Too many arguments")
+        if (std.mem.eql(u8, name, "IntlGregorianCalendar::__construct") or std.mem.eql(u8, name, "intlgregcal_create_instance")) return .{};
+        // deprecates more than two arguments before it counts them
+        if (std.mem.eql(u8, name, "IntlCalendar::set")) return .{};
         // parses no parameters at all: it throws whatever it is given
         if (std.mem.eql(u8, name, "FiberError::__construct") or std.mem.eql(u8, name, "ReflectionAttribute::__construct")) return .{};
         // refuses an abstract method before it parses its arguments

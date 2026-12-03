@@ -2363,6 +2363,7 @@ pub const foreach_dllist: u8 = 2;
 pub const foreach_fixedarray: u8 = 3;
 pub const foreach_period: u8 = 4;
 pub const foreach_pdo: u8 = 5;
+pub const foreach_intl: u8 = 6;
 
 pub fn foreachDirect(vm: *VM, obj: *PhpObject) u8 {
     if (vm.isInstanceOf(obj.class_name, "SplDoublyLinkedList") and !userIterated(vm, obj.class_name)) return foreach_dllist;
@@ -2372,6 +2373,9 @@ pub fn foreachDirect(vm: *VM, obj: *PhpObject) u8 {
     if (vm.isInstanceOf(obj.class_name, "DatePeriod") and !userMethod(vm, obj.class_name, "getIterator")) return foreach_period;
     // PDOStatement's get_iterator (pdo_stmt_iter_get)
     if (vm.isInstanceOf(obj.class_name, "PDOStatement") and !userMethod(vm, obj.class_name, "getIterator")) return foreach_pdo;
+    // IntlIterator's get_iterator (common_enum.cpp), unless a subclass
+    // overrides a method
+    if (vm.isInstanceOf(obj.class_name, "IntlIterator") and !@import("intl/common_enum.zig").userIterated(vm, obj.class_name)) return foreach_intl;
     if (!ownIterator(vm, obj)) return 0;
     const r = recRaw(obj) orelse return 0;
     return if (r.levels() != null) foreach_recursive else 0;
@@ -2403,6 +2407,19 @@ pub fn foreachStep(vm: *VM, obj: *PhpObject, marker: *PhpObject, comptime step: 
             .current => result = pdo.iterCurrent(marker),
             .key => result = pdo.iterKey(marker),
             .next => try pdo.iterNext(&ctx, obj, marker),
+        }
+        if (pending(&ctx)) return error.RuntimeError;
+        return result;
+    }
+    if (marker.native.extra == foreach_intl) {
+        const intl_enum = @import("intl/common_enum.zig");
+        var result: Value = .null;
+        switch (step) {
+            .rewind => try intl_enum.iterRewind(&ctx, obj),
+            .valid => result = .{ .bool = intl_enum.iterValid(obj) },
+            .current => result = try intl_enum.iterCurrent(&ctx, obj),
+            .key => result = intl_enum.iterKey(obj),
+            .next => try intl_enum.iterNext(&ctx, obj),
         }
         if (pending(&ctx)) return error.RuntimeError;
         return result;

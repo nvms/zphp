@@ -137,6 +137,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
         .{ "DateMalformedIntervalStringException", "DateException" },
         .{ "DateMalformedPeriodStringException", "DateException" },
         .{ "SodiumException", "Exception" },
+        .{ "IntlException", "Exception" },
     };
 
     inline for (subclasses) |entry| {
