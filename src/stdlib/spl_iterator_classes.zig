@@ -2553,7 +2553,7 @@ fn iteratorApply(ctx: *NativeContext, subject: Value, kind: ApplyKind, out: ?*Ph
 // zend_object_iterator is an object of its own (a handle), freed as the
 // walk ends; no getIterator() call
 fn intlIteratorApply(ctx: *NativeContext, obj: *PhpObject, f: *const @import("intl/php_intl.zig").ObjectIterator, kind: ApplyKind, out: ?*PhpArray, callback: Value, cb_args: []const Value) RuntimeError!i64 {
-    const it = try ctx.vm.allocObject(.{ .class_name = "InternalIterator" });
+    const it = if (f.fresh) try ctx.vm.allocObject(.{ .class_name = "InternalIterator" }) else obj;
     VM.retainValue(.{ .object = it });
     defer ctx.vm.releaseValue(.{ .object = it });
     try f.init(ctx, obj, it);

@@ -4,17 +4,22 @@
 // by the ICU zphp links
 
 const std = @import("std");
-const value_mod = @import("../runtime/value.zig");
+const value_mod = @import("../../runtime/value.zig");
 const Value = value_mod.Value;
-const vm_mod = @import("../runtime/vm.zig");
+const vm_mod = @import("../../runtime/vm.zig");
 const VM = vm_mod.VM;
 const NativeContext = vm_mod.NativeContext;
 const ClassDef = vm_mod.ClassDef;
-const NativeResult = @import("../runtime/native_result.zig").NativeResult;
-const callables = @import("../runtime/callables.zig");
-const sic = @import("spl_iterator_classes.zig");
-const intl = @import("intl.zig");
-const intl_error = @import("intl/intl_error.zig");
+const NativeResult = @import("../../runtime/native_result.zig").NativeResult;
+const callables = @import("../../runtime/callables.zig");
+const sic = @import("../spl_iterator_classes.zig");
+const intl_error = @import("intl_error.zig");
+
+// the status as the global error, without a message
+fn intlRecord(vm: *VM, status: UErrorCode) void {
+    intl_error.reset(vm, null);
+    intl_error.setCode(vm, null, status);
+}
 
 const Allocator = std.mem.Allocator;
 const RuntimeError = error{ RuntimeError, OutOfMemory };
@@ -401,7 +406,7 @@ fn charName(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     defer ctx.allocator.free(buf);
     err = U_ZERO_ERROR;
     const written = zphp_u_charName(cp, @truncate(choice), buf.ptr, @intCast(buf.len), &err);
-    _ = intl.intlRecord(ctx.vm, err);
+    intlRecord(ctx.vm, err);
     if (err > U_ZERO_ERROR) {
         intl_error.setCustomMsg(ctx.vm, null, "Failure getting character name") catch {};
         return NativeResult.scalar(.null);
@@ -420,7 +425,7 @@ fn charFromName(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
     defer ctx.allocator.free(z);
     var err: UErrorCode = U_ZERO_ERROR;
     const cp = zphp_u_charFromName(@truncate(choice), z.ptr, &err);
-    _ = intl.intlRecord(ctx.vm, err);
+    intlRecord(ctx.vm, err);
     if (err > U_ZERO_ERROR) return NativeResult.scalar(.null);
     return NativeResult.scalar(.{ .int = cp });
 }
@@ -448,7 +453,7 @@ fn enumCharNames(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     var err: UErrorCode = U_ZERO_ERROR;
     zphp_u_enumCharNames(start, end, charNamesCallback, &state, @truncate(choice), &err);
     if (state.failed and ctx.vm.pending_exception != null) return error.RuntimeError;
-    _ = intl.intlRecord(ctx.vm, err);
+    intlRecord(ctx.vm, err);
     if (err > U_ZERO_ERROR) return NativeResult.scalar(.{ .bool = false });
     return NativeResult.scalar(.{ .bool = true });
 }
@@ -565,7 +570,7 @@ fn getFcNfkcClosure(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
     defer ctx.allocator.free(units);
     err = U_ZERO_ERROR;
     const written = zphp_u_getFC_NFKC_Closure(cp, units.ptr, len, &err);
-    _ = intl.intlRecord(ctx.vm, err);
+    intlRecord(ctx.vm, err);
     if (err > U_ZERO_ERROR) {
         intl_error.setCustomMsg(ctx.vm, null, "Failed getting closure") catch {};
         return NativeResult.scalar(.{ .bool = false });

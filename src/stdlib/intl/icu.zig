@@ -1,6 +1,7 @@
-// the ICU entry points the intl port calls: the C ABI of icu_date_shim.cpp
-// (ICU's C++ calendar, time zone and date format classes) and the unversioned
-// C wrappers of icu_shim.c. libicu renames its symbols per version
+// the ICU entry points the intl port calls: the C ABI of the C++ shims
+// (icu_date_shim.cpp, icu_locale_shim.cpp, icu_fmt_shim.cpp, icu_brk_shim.cpp)
+// and the unversioned C wrappers of icu_shim.c and icu_text_shim.c. libicu
+// renames its symbols per version
 // (u_strFromUTF8 -> u_strFromUTF8_78), so nothing here names ICU directly
 
 pub const UChar = u16;
@@ -399,6 +400,8 @@ pub extern fn zphp_brkx_is_rbbi(bi: *const UBreakIterator) i32;
 pub extern fn zphp_brkx_next_n(bi: *UBreakIterator, n: i32) i32;
 pub extern fn zphp_brkx_equals(a: *const UBreakIterator, b: *const UBreakIterator) i32;
 pub extern fn zphp_brkx_get_rules(bi: *const UBreakIterator) *UStr;
+pub extern fn zphp_brkx_get_locale(bi: *const UBreakIterator, t: i32, buf: [*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_brkx_icu_namespace() [*:0]const u8;
 
 // string search
 pub const UStringSearch = opaque {};

@@ -1,5 +1,6 @@
 // php's ext/intl/common/common_enum.cpp: IntlIterator over an ICU
-// StringEnumeration
+// StringEnumeration, or (IntlPartsIterator, breakiterator_iterators.cpp)
+// over the parts of a break iterator's text
 const std = @import("std");
 const icu = @import("icu.zig");
 const php_intl = @import("php_intl.zig");
@@ -19,13 +20,18 @@ const RuntimeError = error{ RuntimeError, OutOfMemory };
 pub const class_name = "IntlIterator";
 
 // IntlIterator_object with its zoi_with_current: the enumeration, the
-// current element (null once past the end) and the index
+// current element (null once past the end) and the index. a parts
+// iterator's break iterator object is its __parts_bi property
 pub const IteratorObject = struct {
     a: Allocator,
     err: IntlError = .{},
     se: ?*icu.StringEnumeration = null,
+    parts: ?Parts = null,
     current: ?[]u8 = null,
     index: i64 = 0,
+
+    // zoi_break_iter_parts
+    pub const Parts = struct { key_type: i64, index_right: i64 = 0 };
 
     fn invalidateCurrent(self: *IteratorObject) void {
         if (self.current) |c| self.a.free(c);
@@ -47,7 +53,87 @@ pub fn fromStringEnumeration(ctx: *NativeContext, se: *icu.StringEnumeration) Ru
     const s = try ctx.vm.allocator.create(IteratorObject);
     s.* = .{ .a = ctx.vm.allocator, .se = se };
     obj.native = .{ .kind = .intl_iterator, .ptr = @intFromPtr(s) };
+    try holdIteratorHandle(ctx, obj);
     return .{ .object = obj };
+}
+
+// zend_iterator_init: php's zend_object_iterator is an object of its own,
+// whose handle the IntlIterator holds until it goes
+fn holdIteratorHandle(ctx: *NativeContext, obj: *PhpObject) RuntimeError!void {
+    const iter = try ctx.vm.allocObject(.{ .class_name = "InternalIterator" });
+    try obj.set(ctx.allocator, "__ii_iter", .{ .object = iter });
+}
+
+// IntlIterator_from_BreakIterator_parts
+pub fn fromBreakIteratorParts(ctx: *NativeContext, break_iter: *PhpObject, key_type: i64) RuntimeError!*PhpObject {
+    const obj = try ctx.createObject("IntlPartsIterator");
+    const s = try ctx.vm.allocator.create(IteratorObject);
+    s.* = .{ .a = ctx.vm.allocator, .parts = .{ .key_type = key_type } };
+    obj.native = .{ .kind = .intl_iterator, .ptr = @intFromPtr(s) };
+    try holdIteratorHandle(ctx, obj);
+    try obj.set(ctx.allocator, "__parts_bi", .{ .object = break_iter });
+    return obj;
+}
+
+// the break iterator a parts iterator walks
+pub fn partsBreakIterator(obj: *PhpObject) ?*PhpObject {
+    const v = obj.get("__parts_bi");
+    return if (v == .object) v.object else null;
+}
+
+const bc = @import("breakiterator_class.zig");
+const parts_key_left = 1;
+const parts_key_right = 2;
+
+// _breakiterator_parts_move_forward
+fn partsMoveForward(ctx: *NativeContext, obj: *PhpObject, ii: *IteratorObject) RuntimeError!void {
+    ii.invalidateCurrent();
+    const bi_obj = partsBreakIterator(obj) orelse return;
+    const bio = bc.state(bi_obj) orelse return;
+    const biter = bio.biter orelse return;
+    const cur = biter.current();
+    if (cur == bc.DONE) return;
+    const next_pos = biter.next();
+    if (next_pos == bc.DONE) return;
+    const parts = &ii.parts.?;
+    if (parts.key_type == parts_key_left) {
+        ii.index = cur;
+    } else if (parts.key_type == parts_key_right) {
+        ii.index = next_pos;
+        parts.index_right = next_pos;
+    }
+    const text: []const u8 = if (bio.text) |t| t.bytes() else "";
+    const lo: usize = @intCast(cur);
+    const hi: usize = @intCast(@min(@as(usize, @intCast(next_pos)), text.len));
+    ii.current = try ii.a.dupe(u8, text[@min(lo, hi)..hi]);
+    _ = ctx;
+}
+
+// _breakiterator_parts_rewind
+fn partsRewind(ctx: *NativeContext, obj: *PhpObject, ii: *IteratorObject) RuntimeError!void {
+    ii.invalidateCurrent();
+    const bi_obj = partsBreakIterator(obj) orelse return;
+    const bio = bc.state(bi_obj) orelse return;
+    if (bio.biter) |b| _ = b.first();
+    try partsMoveForward(ctx, obj, ii);
+}
+
+// _breakiterator_parts_get_current_key: the engine resets the index after
+// rewinding, so KEY_RIGHT keeps the first key aside
+fn partsKey(ii: *IteratorObject) i64 {
+    if (ii.parts.?.key_type == parts_key_right and ii.index == 0) return ii.parts.?.index_right;
+    return ii.index;
+}
+
+// the iterator's move_forward and rewind, by what it walks
+fn iterMoveForward(ctx: *NativeContext, obj: *PhpObject, ii: *IteratorObject) RuntimeError!void {
+    if (ii.parts != null) return partsMoveForward(ctx, obj, ii);
+    return moveForward(ctx.vm, ii);
+}
+
+fn iterRewindFn(ctx: *NativeContext, obj: *PhpObject, ii: *IteratorObject) RuntimeError!void {
+    if (ii.parts != null) return partsRewind(ctx, obj, ii);
+    return rewindEnum(ctx.vm, ii);
 }
 
 // string_enum_current_move_forward
@@ -91,19 +177,20 @@ fn current(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
 
 fn key(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const ii = try fetch(ctx);
+    if (ii.parts != null) return php_intl.longResult(partsKey(ii));
     return php_intl.longResult(ii.index);
 }
 
 fn next(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const ii = try fetch(ctx);
-    try moveForward(ctx.vm, ii);
+    try iterMoveForward(ctx, php_intl.thisObject(ctx).?, ii);
     ii.index += 1;
     return NativeResult.scalar(.null);
 }
 
 fn rewind(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
     const ii = try fetch(ctx);
-    try rewindEnum(ctx.vm, ii);
+    try iterRewindFn(ctx, php_intl.thisObject(ctx).?, ii);
     return NativeResult.scalar(.null);
 }
 
@@ -126,10 +213,12 @@ fn iterState(ctx: *NativeContext, obj: *PhpObject) RuntimeError!*IteratorObject 
     return state(obj) orelse php_intl.throwError(ctx, "Exception", "The IntlIterator is not properly constructed", .{});
 }
 
+// FE_RESET: the rewind, then the index from 0
 pub fn iterRewind(ctx: *NativeContext, obj: *PhpObject) RuntimeError!void {
     const ii = try iterState(ctx, obj);
     ii.index = 0;
-    try rewindEnum(ctx.vm, ii);
+    try iterRewindFn(ctx, obj, ii);
+    ii.index = 0;
 }
 
 pub fn iterValid(obj: *PhpObject) bool {
@@ -145,14 +234,53 @@ pub fn iterCurrent(ctx: *NativeContext, obj: *PhpObject) RuntimeError!Value {
 
 pub fn iterKey(obj: *PhpObject) Value {
     const ii = state(obj) orelse return .null;
+    if (ii.parts != null) return .{ .int = partsKey(ii) };
     return .{ .int = ii.index };
 }
 
+// FE_FETCH: the index moves first, then the iterator (a parts iterator's
+// move may set the index itself)
 pub fn iterNext(ctx: *NativeContext, obj: *PhpObject) RuntimeError!void {
     const ii = try iterState(ctx, obj);
-    try moveForward(ctx.vm, ii);
     ii.index += 1;
+    try iterMoveForward(ctx, obj, ii);
 }
+
+// IntlIterator_get_iterator for spl_iterator_apply (iterator_to_array and
+// friends): the object's own iterator, its state on the object itself
+fn applyInit(ctx: *NativeContext, obj: *PhpObject, _: *PhpObject) RuntimeError!void {
+    _ = try iterState(ctx, obj);
+}
+
+fn applyRewind(ctx: *NativeContext, obj: *PhpObject, _: *PhpObject) RuntimeError!void {
+    try iterRewind(ctx, obj);
+}
+
+fn applyValid(_: *NativeContext, obj: *PhpObject, _: *PhpObject) RuntimeError!bool {
+    return iterValid(obj);
+}
+
+fn applyCurrent(ctx: *NativeContext, obj: *PhpObject, _: *PhpObject) RuntimeError!Value {
+    return iterCurrent(ctx, obj);
+}
+
+fn applyKey(_: *NativeContext, obj: *PhpObject, _: *PhpObject) RuntimeError!Value {
+    return iterKey(obj);
+}
+
+fn applyNext(ctx: *NativeContext, obj: *PhpObject, _: *PhpObject) RuntimeError!void {
+    try iterNext(ctx, obj);
+}
+
+pub const object_funcs = php_intl.ObjectIterator{
+    .init = applyInit,
+    .rewind = applyRewind,
+    .valid = applyValid,
+    .current = applyCurrent,
+    .key = applyKey,
+    .next = applyNext,
+    .fresh = false,
+};
 
 pub fn cleanup(obj: *PhpObject) bool {
     const ii = state(obj) orelse {

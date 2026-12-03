@@ -317,15 +317,25 @@ pub const ObjectIterator = struct {
     current: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!Value,
     key: ?*const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!Value = null,
     next: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!void,
+    // get_iterator makes a new zend_object_iterator (a handle of its own);
+    // false when it hands out one the object keeps
+    fresh: bool = true,
 };
 
 // the intl class whose get_iterator an object uses: none once a subclass
 // declares its own getIterator() (zend_implement_aggregate switches to the
 // user's)
 pub fn objectIterator(vm: *VM, obj: *PhpObject) ?*const ObjectIterator {
+    // an IntlIterator (not an aggregate) is its own, unless a subclass
+    // overrides a method
+    const common_enum = @import("common_enum.zig");
+    if (vm.isInstanceOf(obj.class_name, common_enum.class_name)) {
+        return if (common_enum.userIterated(vm, obj.class_name)) null else &common_enum.object_funcs;
+    }
     const Provider = struct { []const u8, *const ObjectIterator };
     const providers = [_]Provider{
         .{ "ResourceBundle", &@import("resourcebundle_iterator.zig").funcs },
+        .{ "IntlBreakIterator", &@import("breakiterator_iterators.zig").funcs },
     };
     for (providers) |p| {
         if (!vm.isInstanceOf(obj.class_name, p[0])) continue;
@@ -465,6 +475,9 @@ pub fn registerConstants(vm: *VM, a: Allocator) !void {
 pub fn register(vm: *VM, a: Allocator) !void {
     try registerConstants(vm, a);
     try @import("common_enum.zig").register(vm, a);
+    try @import("breakiterator_class.zig").register(vm, a);
+    try @import("breakiterator_iterators.zig").registerParts(vm, a);
+    try @import("uchar.zig").register(vm, a);
     try @import("timezone_class.zig").register(vm, a);
     try @import("calendar_class.zig").register(vm, a);
     try @import("dateformat_class.zig").register(vm, a);
@@ -501,6 +514,7 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .intl_spoofchecker => _ = @import("spoofchecker_class.zig").cleanup(obj),
             .intl_resource_bundle => _ = @import("resourcebundle_class.zig").cleanup(obj),
             .intl_converter => _ = @import("converter.zig").cleanup(obj),
+            .break_iterator => _ = @import("breakiterator_class.zig").cleanup(obj),
             else => {},
         }
     }
