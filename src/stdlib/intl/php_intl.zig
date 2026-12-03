@@ -397,7 +397,8 @@ pub const entries = [_]Entry{
     @import("locale_methods.zig").entries ++
     @import("formatter.zig").entries ++
     @import("msgformat.zig").entries ++
-    @import("normalizer_normalize.zig").entries;
+    @import("normalizer_normalize.zig").entries ++
+    @import("idn.zig").entries;
 
 // ---------------------------------------------------------------- registration
 

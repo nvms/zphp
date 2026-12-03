@@ -255,40 +255,6 @@ fn transTransliterate(ctx: *NativeContext, args: []const Value) RuntimeError!Nat
 
 // ---------------- IDNA (idn_to_ascii / idn_to_utf8) ----------------
 
-fn idnConvert(ctx: *NativeContext, args: []const Value, to_ascii: bool) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    var status: UErrorCode = U_ZERO_ERROR;
-    const idna = zphp_uidna_openUTS46(0, &status) orelse return NativeResult.scalar(.{ .bool = false });
-    defer zphp_uidna_close(idna);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-
-    const info_size = zphp_uidna_info_size();
-    const info_buf = try ctx.allocator.alloc(u8, info_size);
-    defer ctx.allocator.free(info_buf);
-    zphp_uidna_info_init(@ptrCast(info_buf.ptr));
-
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-    var dest: [512]UChar = undefined;
-    status = U_ZERO_ERROR;
-    const n = if (to_ascii)
-        zphp_uidna_nameToASCII(idna, u16src.ptr, @intCast(u16src.len), &dest, @intCast(dest.len), @ptrCast(info_buf.ptr), &status)
-    else
-        zphp_uidna_nameToUnicode(idna, u16src.ptr, @intCast(u16src.len), &dest, @intCast(dest.len), @ptrCast(info_buf.ptr), &status);
-    if (status > U_ZERO_ERROR or n < 0) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, dest[0..@intCast(n)]);
-}
-
-fn idnToAscii(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    return idnConvert(ctx, args, true);
-}
-
-fn idnToUtf8(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    return idnConvert(ctx, args, false);
-}
-
-// ---------------- IntlBreakIterator ----------------
-
 fn getBrk(obj: *const PhpObject) ?*ZphpBrk {
     return obj.native.get(ZphpBrk, .break_iterator);
 }
@@ -484,8 +450,6 @@ pub fn intlRecord(vm: *@import("../runtime/vm.zig").VM, status: UErrorCode) bool
 }
 
 pub const entries = .{
-    .{ "idn_to_ascii", intlWrap(idnToAscii) },
-    .{ "idn_to_utf8", intlWrap(idnToUtf8) },
     .{ "transliterator_transliterate", intlWrap(transliteratorTransliterate) },
     .{ "transliterator_create", intlWrap(transCreateStatic) },
     .{ "grapheme_strlen", intlWrapFailing(graphemeStrlen, .null) },
