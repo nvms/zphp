@@ -446,6 +446,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("rangeformatter_class.zig").register(vm, a);
     try @import("normalizer_class.zig").register(vm, a);
     try @import("transliterator_class.zig").register(vm, a);
+    try @import("spoofchecker_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
@@ -464,6 +465,7 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .list_formatter => _ = @import("listformatter_class.zig").cleanup(obj),
             .intl_range_formatter => _ = @import("rangeformatter_class.zig").cleanup(obj),
             .transliterator => _ = @import("transliterator_class.zig").cleanup(obj),
+            .intl_spoofchecker => _ = @import("spoofchecker_class.zig").cleanup(obj),
             else => {},
         }
     }

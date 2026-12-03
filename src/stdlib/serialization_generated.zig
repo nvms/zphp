@@ -97,6 +97,7 @@ pub const classes = std.StaticStringMap(Rule).initComptime(.{
     .{ "SplFileInfo", Rule.always },
     .{ "SplFileObject", Rule.always },
     .{ "SplTempFileObject", Rule.always },
+    .{ "Spoofchecker", Rule.always },
     .{ "StreamPollHandle", Rule.always },
     .{ "Transliterator", Rule.always },
     .{ "WeakMap", Rule.always },

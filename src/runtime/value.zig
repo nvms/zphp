@@ -1390,6 +1390,10 @@ pub const NativeHandle = struct {
         // MessageFormatter and IntlNumberRangeFormatter (stdlib/intl/)
         intl_message_formatter,
         intl_range_formatter,
+        // UConverter, ResourceBundle and Spoofchecker (stdlib/intl/)
+        intl_converter,
+        intl_resource_bundle,
+        intl_spoofchecker,
         // a WeakReference: ptr is its target until the target is freed
         weak_reference,
         // a Closure: ptr and aux are the instance name the vm keys the
