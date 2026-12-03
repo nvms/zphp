@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) void {
     const main_role = b.addOptions();
     main_role.addOption(bool, "fast_loop_object", false);
     main_role.addOption(i64, "build_epoch", build_epoch);
+    // apple's libsqlite3 is built with SQLITE_OMIT_LOAD_EXTENSION; php's
+    // configure then leaves out Pdo\Sqlite::loadExtension
+    const sqlite_load_extension = target.result.os.tag != .macos;
+    fast_loop_role.addOption(bool, "sqlite_load_extension", sqlite_load_extension);
+    main_role.addOption(bool, "sqlite_load_extension", sqlite_load_extension);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

@@ -3,6 +3,7 @@
 // (pdo_stmt.c), sql_parser.zig and sqlstate.zig; sqlite/ is pdo_sqlite.
 // the mysql and pgsql drivers still run their own code (legacy.zig)
 const std = @import("std");
+const build_role = @import("build_role");
 const driver = @import("driver.zig");
 const dbh_mod = @import("dbh.zig");
 const stmt_mod = @import("stmt.zig");
@@ -259,10 +260,10 @@ pub fn register(vm: *VM, a: Allocator) !void {
         .{ "IGNORE", 2 },
     });
     const sqlite_methods = .{
-        .{ "createAggregate", pdo_sqlite.createAggregate },   .{ "createCollation", pdo_sqlite.createCollation },
-        .{ "createFunction", pdo_sqlite.createFunction },     .{ "loadExtension", pdo_sqlite.loadExtension },
-        .{ "openBlob", @import("sqlite/blob.zig").openBlob }, .{ "setAuthorizer", pdo_sqlite.setAuthorizer },
-    };
+        .{ "createAggregate", pdo_sqlite.createAggregate }, .{ "createCollation", pdo_sqlite.createCollation },
+        .{ "createFunction", pdo_sqlite.createFunction },   .{ "openBlob", @import("sqlite/blob.zig").openBlob },
+        .{ "setAuthorizer", pdo_sqlite.setAuthorizer },
+    } ++ if (build_role.sqlite_load_extension) .{.{ "loadExtension", pdo_sqlite.loadExtension }} else .{};
     inline for (sqlite_methods) |m| {
         try sqlite_def.methods.put(a, m[0], .{ .name = m[0], .arity = 0 });
         try vm.native_fns.put(a, "Pdo\\Sqlite::" ++ m[0], m[1]);
