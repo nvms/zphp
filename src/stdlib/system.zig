@@ -1423,7 +1423,8 @@ fn native_get_defined_vars(ctx: *NativeContext, _: []const Value) RuntimeError!N
 
     if (vm.frame_count == 0) return NativeResult.borrowed(.{ .array = result });
     const frame = &vm.frames[vm.frame_count - 1];
-    const global_scope = frame.func == null;
+    // eval'd or included code inside a function lists that function's
+    const global_scope = vm.frameInGlobalScope(frame);
 
     // the global symbol table starts with what php-cli registers before the
     // script runs (php_build_argv, then the auto globals), in that order;
@@ -1439,6 +1440,11 @@ fn native_get_defined_vars(ctx: *NativeContext, _: []const Value) RuntimeError!N
             const key = std.fmt.bufPrint(&buf, "${s}", .{name}) catch unreachable;
             if (vm.globals_cells.get(key)) |cell| if (cell.* != .undef) try result.set(alloc, .{ .string = Value.String.borrowed(name) }, cell.*);
         }
+    }
+
+    if (frame.include_parent != null) {
+        try includedDefinedVars(vm, frame, result, global_scope);
+        return NativeResult.borrowed(.{ .array = result });
     }
 
     // slot-based locals first (compile-time named slots). PHP excludes $this
@@ -1472,6 +1478,43 @@ fn native_get_defined_vars(ctx: *NativeContext, _: []const Value) RuntimeError!N
         try result.set(alloc, .{ .string = Value.String.borrowed(name) }, entry.value_ptr.*);
     }
     return NativeResult.borrowed(.{ .array = result });
+}
+
+// included or eval'd code shares its scope's symbol table, whose order php
+// built as each piece of code was attached: the scope's compiled variables,
+// then each included file's new ones, then the variables made by name
+fn includedDefinedVars(vm: *VM, frame: *VM.CallFrame, result: *PhpArray, global_scope: bool) RuntimeError!void {
+    const alloc = vm.allocator;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    var idx = vm.scopeRootIndex(vm.frame_count - 1);
+    while (idx < vm.frame_count) : (idx += 1) {
+        const fr = &vm.frames[idx];
+        const names = if (fr.func) |func| func.slot_names else fr.slot_names;
+        for (names) |sn| {
+            if (sn.len < 2 or sn[0] != '$') continue;
+            if ((try seen.getOrPut(alloc, sn)).found_existing) continue;
+            const value = vm.frameVariable(frame, sn) orelse continue;
+            if (value == .undef) continue;
+            try putDefinedVar(alloc, result, sn[1..], value, global_scope);
+        }
+    }
+    var iter = frame.vars.iterator();
+    while (iter.next()) |entry| {
+        const raw = entry.key_ptr.*;
+        if (raw.len == 0 or raw[0] != '$') continue;
+        if ((try seen.getOrPut(alloc, raw)).found_existing) continue;
+        const value = vm.frameVariable(frame, raw) orelse continue;
+        if (value == .null or value == .undef) continue;
+        try putDefinedVar(alloc, result, raw[1..], value, global_scope);
+    }
+}
+
+fn putDefinedVar(alloc: std.mem.Allocator, result: *PhpArray, name: []const u8, value: Value, global_scope: bool) RuntimeError!void {
+    if (std.mem.eql(u8, name, "this")) return;
+    // php 8.1's $GLOBALS is no variable of the symbol table
+    if (global_scope and std.mem.eql(u8, name, "GLOBALS")) return;
+    try result.set(alloc, .{ .string = Value.String.borrowed(name) }, value);
 }
 
 fn native_get_defined_classes(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
