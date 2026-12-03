@@ -96,3 +96,6 @@ ftp_wrapper.php: the test forks its ftp server with pcntl_fork, which windows la
 proc_open_child_outlives_script.php: the test drives sh -c, which windows doesn't have
 pdo_core_errors_attributes.php: the runner's php has no pdo_mysql extension, so Pdo\Mysql is an unknown class there
 soap_do_request_override.php: the runner's php has no soap extension
+tls_session_resumption.php: the test forks its servers with pcntl_fork, which windows lacks
+tls_psk_early_data.php: the test forks its servers with pcntl_fork, which windows lacks
+tls_async_connect.php: the test forks its server with pcntl_fork, which windows lacks

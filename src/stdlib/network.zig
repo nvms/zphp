@@ -25,9 +25,9 @@ pub const entries = .{
     .{ "inet_ntop", native_inet_ntop },
     .{ "ip2long", native_ip2long },
     .{ "long2ip", native_long2ip },
-    .{ "fsockopen", native_fsockopen },
-    .{ "pfsockopen", native_fsockopen },
-    .{ "stream_socket_client", native_stream_socket_client },
+    .{ "fsockopen", thrown(native_fsockopen) },
+    .{ "pfsockopen", thrown(native_fsockopen) },
+    .{ "stream_socket_client", thrown(native_stream_socket_client) },
     .{ "stream_context_create", native_stream_context_create },
     .{ "stream_context_get_options", native_stream_context_get_options },
     .{ "stream_context_get_params", native_stream_context_get_params },
@@ -41,13 +41,32 @@ pub const entries = .{
     .{ "dns_get_record", native_dns_get_record },
     .{ "stream_select", native_stream_select },
     .{ "stream_socket_pair", native_stream_socket_pair },
-    .{ "stream_socket_server", native_stream_socket_server },
-    .{ "stream_socket_accept", native_stream_socket_accept },
+    .{ "stream_socket_server", thrown(native_stream_socket_server) },
+    .{ "stream_socket_accept", thrown(native_stream_socket_accept) },
     .{ "stream_socket_get_name", native_stream_socket_get_name },
     .{ "stream_socket_shutdown", native_stream_socket_shutdown },
     .{ "stream_socket_recvfrom", native_stream_socket_recvfrom },
     .{ "stream_socket_sendto", native_stream_socket_sendto },
 };
+
+// a function whose stream's crypto setup threw (a TLS callback, a bad
+// context option) and went on: the exception is what the caller sees, and
+// the stream it made goes away with the discarded result
+fn thrown(comptime inner: fn (*NativeContext, []const Value) RuntimeError!NativeResult) fn (*NativeContext, []const Value) RuntimeError!NativeResult {
+    return struct {
+        fn wrapped(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+            const result = try inner(ctx, args);
+            if (ctx.vm.pending_exception == null) return result;
+            if (result.value == .resource) {
+                const obj = result.value.resource;
+                if (!value_mod.resourceClosed(obj)) _ = filesystem.closeStream(ctx, obj) catch {};
+                obj.retain();
+                ctx.vm.releaseValue(result.value);
+            }
+            return error.RuntimeError;
+        }
+    }.wrapped;
+}
 
 // stream_socket_recvfrom($socket, $length, $flags = 0, &$address = null):
 // php's php_stream_xport_recvfrom, one recvfrom() on the socket with the
@@ -1308,7 +1327,7 @@ fn native_fsockopen(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
             return NativeResult.borrowed(.{ .resource = obj });
         }
     }
-    const result = try connectStream(ctx, args, 2, target, if (args.len > 4) args[4] else null, false, null, "fsockopen");
+    const result = try connectStream(ctx, args, 2, target, if (args.len > 4) args[4] else null, false, persistent, null, "fsockopen");
     if (result.value == .resource and persistent) try keepPersistent(ctx, id_buf.items, result.value.resource);
     return result;
 }
@@ -1367,14 +1386,14 @@ fn native_stream_socket_client(ctx: *NativeContext, args: []const Value) Runtime
             return NativeResult.borrowed(.{ .resource = obj });
         }
     }
-    const result = try connectStream(ctx, args, 1, args[0].string.bytes(), if (args.len > 3) args[3] else null, (flags & 2) != 0, if (args.len > 5) args[5] else null, "stream_socket_client");
+    const result = try connectStream(ctx, args, 1, args[0].string.bytes(), if (args.len > 3) args[3] else null, (flags & 2) != 0, (flags & 1) != 0, if (args.len > 5) args[5] else null, "stream_socket_client");
     // the socket keeps the context it was made with (php_stream_xport_create)
     if (result.value == .resource) try filesystem.attachContext(ctx, result.value.resource, if (args.len > 5) args[5] else null);
     if (result.value == .resource and (flags & 1) != 0) try keepPersistent(ctx, id_buf.items, result.value.resource);
     return result;
 }
 
-fn connectStream(ctx: *NativeContext, args: []const Value, code_index: usize, target: []const u8, timeout: ?Value, async_connect: bool, context_arg: ?Value, comptime func: []const u8) RuntimeError!NativeResult {
+fn connectStream(ctx: *NativeContext, args: []const Value, code_index: usize, target: []const u8, timeout: ?Value, async_connect: bool, persistent: bool, context_arg: ?Value, comptime func: []const u8) RuntimeError!NativeResult {
     net.failed_lookup_reason = null;
     // php clears the error outputs before it connects, so a warning's
     // handler (and its backtrace) sees 0 and ''
@@ -1382,10 +1401,15 @@ fn connectStream(ctx: *NativeContext, args: []const Value, code_index: usize, ta
     const endpoint = try fitUnixPath(ctx, parseEndpoint(ctx.allocator, target) catch |err| return failConnect(ctx, args, code_index, func, target, err), func);
     _ = endpointAddress(endpoint) catch |err| return failConnect(ctx, args, code_index, func, target, err);
     const sock = connectTarget(ctx.allocator, endpoint, target, timeoutMs(ctx, timeout), async_connect) catch |err| return failConnect(ctx, args, code_index, func, target, err);
-    const obj = try endpointStream(ctx, sock, endpoint, !async_connect, target);
+    const context: ?*PhpObject = if (comptime std.mem.eql(u8, func, "fsockopen")) null else try streamContext(ctx, context_arg);
+    // a crypto transport's handshake waits out an asynchronous connect and
+    // leaves the socket blocking, as php's stream always says it is
+    const crypto = endpoint == .tcp and xp_ssl.transportMethod(splitScheme(target)[0], context) != null;
+    const obj = try endpointStream(ctx, sock, endpoint, !async_connect or crypto, target);
+    // the handshake knows a persistent stream, which takes no callbacks
+    if (persistent) try obj.set(ctx.allocator, "__persistent", .{ .bool = true });
     // the socket has its context before the handshake reads it
     try filesystem.attachContext(ctx, obj, context_arg);
-    const context: ?*PhpObject = if (comptime std.mem.eql(u8, func, "fsockopen")) null else try streamContext(ctx, context_arg);
     if (!try startCrypto(ctx, obj, endpoint, target, connectTimeoutUs(ctx, timeout), context)) {
         _ = try filesystem.closeStream(ctx, obj);
         // the handshake's warnings come before the connect's own
@@ -1423,6 +1447,11 @@ fn native_stream_socket_server(ctx: *NativeContext, args: []const Value) Runtime
     if (endpoint == .tcp) {
         const scheme, const resource = splitScheme(target);
         try xp_ssl.initSocket(ctx, obj, xp_ssl.transportMethod(scheme, context), resource, 0);
+        // one sharing its SSL_CTX makes it as it listens
+        if (!try xp_ssl.listen(ctx, obj)) {
+            _ = try filesystem.closeStream(ctx, obj);
+            return failConnect(ctx, args, 1, "stream_socket_server", target, error.CryptoFailed);
+        }
     }
     return NativeResult.borrowed(.{ .resource = obj });
 }
@@ -1542,7 +1571,7 @@ fn native_stream_socket_accept(ctx: *NativeContext, args: []const Value) Runtime
     if (listener_context == .resource) try obj.set(ctx.allocator, "__context", listener_context);
     // a crypto transport's server shakes hands before handing it over
     if (!is_unix) if (xp_ssl.acceptedFrom(listener)) |method| {
-        if (try xp_ssl.setup(ctx, obj, method, null) < 0 or try xp_ssl.enable(ctx, obj, true) < 0) {
+        if (try xp_ssl.setup(ctx, obj, method, xp_ssl.acceptSession(listener)) < 0 or try xp_ssl.enable(ctx, obj, true) < 0) {
             try se.raise(ctx, .{ .code = .ProtocolError, .wrapper = "stream", .func = "stream_socket_accept" }, "Failed to enable crypto", .{});
             _ = try filesystem.closeStream(ctx, obj);
             try se.raise(ctx, .{ .code = .AcceptFailed, .wrapper = "stream", .func = "stream_socket_accept" }, "Accept failed: {s}", .{"Cannot enable crypto"});

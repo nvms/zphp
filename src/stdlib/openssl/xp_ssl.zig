@@ -22,13 +22,27 @@ const streams = @import("../streams.zig");
 const fs = @import("../filesystem.zig");
 const network = @import("../network.zig");
 const open_basedir = @import("../open_basedir.zig");
+const callables = @import("../../runtime/callables.zig");
+const openssl = @import("openssl.zig");
 
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 
 pub const entries = .{
-    .{ "stream_socket_enable_crypto", native_stream_socket_enable_crypto },
+    .{ "stream_socket_enable_crypto", thrown(native_stream_socket_enable_crypto) },
     .{ "stream_socket_get_crypto_status", native_stream_socket_get_crypto_status },
 };
+
+// a handshake whose callbacks or context options threw goes on as php's
+// does; the exception is what the caller sees
+fn thrown(comptime inner: fn (*NativeContext, []const Value) RuntimeError!NativeResult) fn (*NativeContext, []const Value) RuntimeError!NativeResult {
+    return struct {
+        fn wrapped(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+            const result = try inner(ctx, args);
+            if (ctx.vm.pending_exception != null) return error.RuntimeError;
+            return result;
+        }
+    }.wrapped;
+}
 
 // STREAM_CRYPTO_METHOD_* (php_stream_transport.h)
 pub const IS_CLIENT: i64 = 1;
@@ -103,6 +117,14 @@ pub const Tls = struct {
     alpn: ?[]u8 = null,
     url_name: ?[:0]u8 = null,
     state_set: bool = false,
+    // the identity a TLS 1.3 client's PSK went out with, which openssl
+    // reads after psk_use_session_cb returned (psk_identity_buf)
+    psk_identity: ?*[openssl.PSK_MAX_IDENTITY_LEN]u8 = null,
+    // a client's early_data payload and how much of it went out, and where
+    // the 0-RTT part of the handshake stands
+    early_data_send: ?[]u8 = null,
+    early_data_offset: usize = 0,
+    early_data_state: EarlyData = .none,
     // the stream and the call running an openssl operation, for the
     // callbacks openssl makes during it
     stream: ?*PhpObject = null,
@@ -967,6 +989,568 @@ fn alpnProtosParse(a: std.mem.Allocator, in: []const u8) RuntimeError!?[]u8 {
     return out;
 }
 
+// --- sessions, PSKs and early data -------------------------------------------------
+
+// php_openssl_early_data_state_t
+const EarlyData = enum { none, active, done };
+
+// PHP_OPENSSL_EARLY_DATA_CHUNK: what a server's early data callback gets at a time
+const early_data_chunk = 16384;
+
+// the TLS 1.3 cipher suites a PSK session is made for
+const tls13_aes128gcmsha256_id = [_]u8{ 0x13, 0x01 };
+const tls13_aes256gcmsha384_id = [_]u8{ 0x13, 0x02 };
+
+// the SSL_CTX's ex data slot holding the Tls that made it, for the
+// session remove callback (php_openssl_get_ctx_stream_data_index)
+const ctx_data_index = 0;
+
+// the call running an openssl operation on any stream, for the callbacks
+// an SSL_CTX makes without an SSL (the session remove callback)
+threadlocal var active_op: ?*NativeContext = null;
+
+// the callbacks a stream's context options gave it, kept on the stream as
+// php keeps its zend_fcall_info_cache copies; an accepted connection takes
+// its listener's
+const callback_names = [_][]const u8{ "session_new_cb", "session_get_cb", "session_remove_cb", "psk_client_cb", "psk_server_cb", "early_data_cb" };
+
+fn callbackProp(comptime name: []const u8) []const u8 {
+    return "__ssl_" ++ name;
+}
+
+fn callbackOf(obj: *PhpObject, comptime name: []const u8) ?Value {
+    const v = obj.get(callbackProp(name));
+    return if (v == .null) null else v;
+}
+
+fn isPersistent(obj: *PhpObject) bool {
+    const v = obj.get("__persistent");
+    return v == .bool and v.bool;
+}
+
+// zend_type_error and friends from inside a stream operation: one already
+// thrown becomes the new one's previous
+fn throwIn(ctx: *NativeContext, class: []const u8, comptime fmt: []const u8, args: anytype) RuntimeError!void {
+    const msg = try std.fmt.allocPrint(ctx.allocator, fmt, args);
+    defer ctx.allocator.free(msg);
+    try openssl.throwChained(ctx, class, msg);
+}
+
+// throwIn from an openssl callback, which can't return the error
+fn throwFromCallback(t: *Tls, class: []const u8, comptime fmt: []const u8, args: anytype) void {
+    const op = t.op orelse active_op orelse return;
+    throwIn(op, class, fmt, args) catch |e| {
+        t.cb_error = e;
+    };
+}
+
+// php_openssl_validate_and_allocate_*_callback: a persistent stream takes
+// no callbacks, and anything that isn't callable is a TypeError
+fn takeCallback(ctx: *NativeContext, obj: *PhpObject, callable: Value, comptime name: []const u8) RuntimeError!bool {
+    if (isPersistent(obj)) {
+        try warn(ctx, obj, .PersistentNotSupported, name ++ " is not supported for persistent streams", .{});
+        return false;
+    }
+    switch (try callables.resolveCallback(ctx.vm, callable, .{ .deprecations = false })) {
+        .failure => |failure| {
+            var reason: std.ArrayListUnmanaged(u8) = .empty;
+            defer reason.deinit(ctx.allocator);
+            try callables.writeReason(failure, &reason, ctx.allocator);
+            try throwIn(ctx, "TypeError", name ++ " must be a valid callback, {s}", .{reason.items});
+            return false;
+        },
+        .callee => {},
+    }
+    try obj.set(ctx.allocator, callbackProp(name), callable);
+    return true;
+}
+
+// zend_call_known_fcc from an openssl callback: what the php callback
+// returned, or null when it threw, or when an exception already on its way
+// kept php from calling it at all
+fn callUser(t: *Tls, obj: *PhpObject, cb: Value, args: []const Value) ?Value {
+    const op = t.op orelse active_op orelse return null;
+    if (op.vm.pending_exception != null) return null;
+    // the stream is busy under openssl: the callback can't close it
+    const was = obj.get("__no_fclose");
+    obj.set(op.allocator, "__no_fclose", .{ .bool = true }) catch {};
+    defer obj.set(op.allocator, "__no_fclose", was) catch {};
+    return op.invokeCallable(cb, args) catch |err| {
+        if (err == error.OutOfMemory or op.vm.pending_exception == null) t.cb_error = err;
+        return null;
+    };
+}
+
+fn releaseResult(t: *Tls, v: Value) void {
+    const op = t.op orelse active_op orelse return;
+    op.vm.releaseValue(v);
+}
+
+// php_openssl_session_new_cb: the new session, as an Openssl\Session, to
+// session_new_cb
+fn sessionNewCb(ssl: ?*c.SSL, session: ?*c.SSL_SESSION) callconv(.c) c_int {
+    const t = tlsOfSsl(ssl) orelse return 0;
+    const obj = t.stream orelse return 0;
+    const cb = callbackOf(obj, "session_new_cb") orelse return 0;
+    const op = t.op orelse return 0;
+    // the object takes a reference of its own
+    _ = c.SSL_SESSION_up_ref(session);
+    const sess = openssl.sessionObject(op, @ptrCast(session.?)) catch |e| {
+        t.cb_error = e;
+        return 0;
+    };
+    sess.retain();
+    defer op.vm.releaseValue(.{ .object = sess });
+    if (callUser(t, obj, cb, &.{ .{ .resource = obj }, .{ .object = sess } })) |r| op.vm.releaseValue(r);
+    return 0;
+}
+
+// php_openssl_session_get_cb: session_get_cb's Openssl\Session for the id a
+// client wants to resume, with a reference openssl takes over
+fn sessionGetCb(ssl: ?*c.SSL, data: [*c]const u8, len: c_int, copy: [*c]c_int) callconv(.c) ?*c.SSL_SESSION {
+    copy.* = 0;
+    const t = tlsOfSsl(ssl) orelse return null;
+    const obj = t.stream orelse return null;
+    const cb = callbackOf(obj, "session_get_cb") orelse return null;
+    const op = t.op orelse return null;
+    const id = Value.String.create(op.allocator, data[0..@intCast(@max(len, 0))]) catch |e| {
+        t.cb_error = e;
+        return null;
+    };
+    defer id.release();
+    // a callback that threw leaves php's retval undefined, which isn't null
+    const result = callUser(t, obj, cb, &.{ .{ .resource = obj }, .{ .string = id } }) orelse Value.undef;
+    defer releaseResult(t, result);
+    if (openssl.isSession(result)) {
+        const s = openssl.sessionOf(result.object) orelse return null;
+        _ = c.SSL_SESSION_up_ref(@ptrCast(s));
+        return @ptrCast(s);
+    }
+    if (result != .null) throwFromCallback(t, "TypeError", "session_get_cb return type must be null or Openssl\\Session", .{});
+    return null;
+}
+
+// php_openssl_session_remove_cb: the id of a session leaving the cache, to
+// the session_remove_cb of the stream that made the SSL_CTX
+fn sessionRemoveCb(ssl_ctx: ?*c.SSL_CTX, session: ?*c.SSL_SESSION) callconv(.c) void {
+    const p = c.SSL_CTX_get_ex_data(ssl_ctx, ctx_data_index) orelse return;
+    const t: *Tls = @ptrCast(@alignCast(p));
+    const obj = t.stream orelse return;
+    const cb = callbackOf(obj, "session_remove_cb") orelse return;
+    const op = t.op orelse active_op orelse return;
+    var len: c_uint = 0;
+    const data = c.SSL_SESSION_get_id(session, &len);
+    const id = Value.String.create(op.allocator, if (len > 0) data[0..len] else "") catch |e| {
+        t.cb_error = e;
+        return;
+    };
+    defer id.release();
+    if (callUser(t, obj, cb, &.{ .{ .resource = obj }, .{ .string = id } })) |r| op.vm.releaseValue(r);
+}
+
+// php_openssl_psk_build_session: an SSL_SESSION carrying an external PSK
+// for TLS 1.3, for the suite whose digest md is when openssl names one
+fn pskBuildSession(ssl: ?*c.SSL, psk: []const u8, md: ?*const c.EVP_MD) ?*c.SSL_SESSION {
+    var cipher = c.SSL_CIPHER_find(ssl, &tls13_aes128gcmsha256_id) orelse return null;
+    if (md != null and c.SSL_CIPHER_get_handshake_digest(cipher) != md) {
+        // SHA384's suite when SHA256's isn't the one
+        cipher = c.SSL_CIPHER_find(ssl, &tls13_aes256gcmsha384_id) orelse return null;
+        if (c.SSL_CIPHER_get_handshake_digest(cipher) != md) return null;
+    }
+    const sess = c.SSL_SESSION_new() orelse return null;
+    if (c.SSL_SESSION_set1_master_key(sess, psk.ptr, psk.len) == 0 or
+        c.SSL_SESSION_set_cipher(sess, cipher) == 0 or
+        c.SSL_SESSION_set_protocol_version(sess, c.TLS1_3_VERSION) == 0)
+    {
+        c.SSL_SESSION_free(sess);
+        return null;
+    }
+    // 0-RTT for PSK sessions (0 on a client, where it changes nothing)
+    const max_early_data = c.SSL_get_max_early_data(ssl);
+    if (max_early_data > 0) _ = c.SSL_SESSION_set_max_early_data(sess, max_early_data);
+    return sess;
+}
+
+// php_openssl_psk_get_psk / _get_identity: the property as a string, null
+// for anything else; reading one never initialized throws, as
+// zend_read_property does
+fn pskProp(t: *Tls, psk: *PhpObject, comptime name: []const u8) ?[]const u8 {
+    if (psk.rawForScope(name, null) == .undef) {
+        throwFromCallback(t, "Error", "Typed property Openssl\\Psk::$" ++ name ++ " must not be accessed before initialization", .{});
+        return null;
+    }
+    return if (comptime std.mem.eql(u8, name, "psk")) openssl.pskOf(psk) else openssl.pskIdentityOf(psk);
+}
+
+// php_openssl_call_psk_cb: the callback's Openssl\Psk, .null for none, or
+// null after an exception (a TypeError for anything else it returned)
+fn callPskCb(t: *Tls, obj: *PhpObject, cb: Value, identity: ?[]const u8) ?Value {
+    const op = t.op orelse return null;
+    var id: ?Value.String = null;
+    if (identity) |i| id = Value.String.create(op.allocator, i) catch |e| {
+        t.cb_error = e;
+        return null;
+    };
+    defer if (id) |s| s.release();
+    const args = [_]Value{ .{ .resource = obj }, if (id) |s| .{ .string = s } else .null };
+    const result = callUser(t, obj, cb, args[0..if (id != null) 2 else 1]) orelse return null;
+    if (result == .null) return .null;
+    if (!openssl.isPsk(result)) {
+        op.vm.releaseValue(result);
+        throwFromCallback(t, "TypeError", "PSK callback must return Openssl\\Psk or null", .{});
+        return null;
+    }
+    return result;
+}
+
+// php_openssl_psk_client_cb (TLS 1.2 and below)
+fn pskClientCb(ssl: ?*c.SSL, hint: [*c]const u8, identity_out: [*c]u8, max_identity_len: c_uint, psk_out: [*c]u8, max_psk_len: c_uint) callconv(.c) c_uint {
+    // the hint is useless and not passed on
+    _ = hint;
+    const t = tlsOfSsl(ssl) orelse return 0;
+    const obj = t.stream orelse return 0;
+    const cb = callbackOf(obj, "psk_client_cb") orelse return 0;
+    const result = callPskCb(t, obj, cb, null) orelse return 0;
+    if (result == .null) return 0;
+    defer releaseResult(t, result);
+    const psk = pskProp(t, result.object, "psk") orelse return 0;
+    const identity = pskProp(t, result.object, "identity") orelse {
+        throwFromCallback(t, "ValueError", "Client PSK callback must return Openssl\\Psk with a non-null identity", .{});
+        return 0;
+    };
+    // what the object holds is untrusted: unserialize skips the constructor's checks
+    if (identity.len >= max_identity_len) {
+        throwFromCallback(t, "ValueError", "PSK identity must be shorter than {d} bytes", .{max_identity_len});
+        return 0;
+    }
+    if (psk.len > max_psk_len) {
+        throwFromCallback(t, "ValueError", "PSK key must not exceed {d} bytes", .{max_psk_len});
+        return 0;
+    }
+    @memcpy(identity_out[0..identity.len], identity);
+    identity_out[identity.len] = 0;
+    @memcpy(psk_out[0..psk.len], psk);
+    return @intCast(psk.len);
+}
+
+// php_openssl_psk_server_cb (TLS 1.2 and below)
+fn pskServerCb(ssl: ?*c.SSL, identity: [*c]const u8, psk_out: [*c]u8, max_psk_len: c_uint) callconv(.c) c_uint {
+    const t = tlsOfSsl(ssl) orelse return 0;
+    const obj = t.stream orelse return 0;
+    const cb = callbackOf(obj, "psk_server_cb") orelse return 0;
+    if (c.SSL_version(ssl) >= c.TLS1_3_VERSION) return 0;
+    if (identity == null) return 0;
+    const result = callPskCb(t, obj, cb, std.mem.span(identity)) orelse return 0;
+    if (result == .null) return 0;
+    defer releaseResult(t, result);
+    const psk = pskProp(t, result.object, "psk") orelse return 0;
+    if (psk.len > max_psk_len) {
+        throwFromCallback(t, "ValueError", "PSK key must not exceed {d} bytes", .{max_psk_len});
+        return 0;
+    }
+    @memcpy(psk_out[0..psk.len], psk);
+    return @intCast(psk.len);
+}
+
+// php_openssl_psk_use_session_cb (TLS 1.3 client)
+fn pskUseSessionCb(ssl: ?*c.SSL, md: ?*const c.EVP_MD, id: [*c][*c]const u8, idlen: [*c]usize, sess: [*c]?*c.SSL_SESSION) callconv(.c) c_int {
+    id.* = null;
+    idlen.* = 0;
+    sess.* = null;
+    const t = tlsOfSsl(ssl) orelse return 1;
+    const obj = t.stream orelse return 1;
+    const cb = callbackOf(obj, "psk_client_cb") orelse return 1;
+    const result = callPskCb(t, obj, cb, null) orelse return 0;
+    // the user said no: on without a PSK
+    if (result == .null) return 1;
+    defer releaseResult(t, result);
+    const psk = pskProp(t, result.object, "psk") orelse return 0;
+    const identity = pskProp(t, result.object, "identity") orelse {
+        throwFromCallback(t, "ValueError", "Client PSK callback must return Openssl\\Psk with a non-null identity", .{});
+        return 0;
+    };
+    // a digest the server chose that no PSK suite has goes on without one
+    const session = pskBuildSession(ssl, psk, md) orelse return if (md != null) 1 else 0;
+    if (identity.len > openssl.PSK_MAX_IDENTITY_LEN) {
+        throwFromCallback(t, "ValueError", "PSK identity must not exceed {d} bytes", .{openssl.PSK_MAX_IDENTITY_LEN});
+        c.SSL_SESSION_free(session);
+        return 0;
+    }
+    const buf = t.psk_identity orelse blk: {
+        const b = allocator.create([openssl.PSK_MAX_IDENTITY_LEN]u8) catch {
+            c.SSL_SESSION_free(session);
+            t.cb_error = error.OutOfMemory;
+            return 0;
+        };
+        t.psk_identity = b;
+        break :blk b;
+    };
+    @memcpy(buf[0..identity.len], identity);
+    id.* = buf;
+    idlen.* = identity.len;
+    sess.* = session;
+    return 1;
+}
+
+// php_openssl_psk_find_session_cb (TLS 1.3 server)
+fn pskFindSessionCb(ssl: ?*c.SSL, identity: [*c]const u8, identity_len: usize, sess: [*c]?*c.SSL_SESSION) callconv(.c) c_int {
+    sess.* = null;
+    const t = tlsOfSsl(ssl) orelse return 1;
+    const obj = t.stream orelse return 1;
+    const cb = callbackOf(obj, "psk_server_cb") orelse return 1;
+    const result = callPskCb(t, obj, cb, identity[0..identity_len]) orelse return 0;
+    // an unknown identity: the handshake goes on without it
+    if (result == .null) return 1;
+    defer releaseResult(t, result);
+    const psk = pskProp(t, result.object, "psk") orelse return 0;
+    sess.* = pskBuildSession(ssl, psk, null) orelse return 0;
+    return 1;
+}
+
+fn setSessionCacheMode(ssl_ctx: *c.SSL_CTX, mode: c_long) void {
+    _ = c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_SET_SESS_CACHE_MODE, mode, null);
+}
+
+fn sessionCacheMode(ssl_ctx: *c.SSL_CTX) c_long {
+    return c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_GET_SESS_CACHE_MODE, 0, null);
+}
+
+fn verifiesPeer(ssl_ctx: *c.SSL_CTX) bool {
+    return c.SSL_CTX_get_verify_mode(ssl_ctx) & c.SSL_VERIFY_PEER != 0;
+}
+
+// php_openssl_setup_client_session
+fn setupClientSession(ctx: *NativeContext, obj: *PhpObject, context: ?*PhpObject, ssl_ctx: *c.SSL_CTX) RuntimeError!bool {
+    var enable_client_cache = false;
+    if (option(context, "session_data")) |v| {
+        if (openssl.isSession(v)) {
+            enable_client_cache = true;
+        } else if (v != .null) {
+            try throwIn(ctx, "TypeError", "session_data must be an Openssl\\Session instance", .{});
+            return false;
+        }
+    }
+    if (option(context, "session_new_cb")) |v| {
+        if (!try takeCallback(ctx, obj, v, "session_new_cb")) return false;
+        c.SSL_CTX_sess_set_new_cb(ssl_ctx, @ptrCast(&sessionNewCb));
+        enable_client_cache = true;
+    }
+    if (enable_client_cache) setSessionCacheMode(ssl_ctx, c.SSL_SESS_CACHE_CLIENT | c.SSL_SESS_CACHE_NO_INTERNAL);
+    return true;
+}
+
+// php_openssl_is_session_cache_enabled
+fn isSessionCacheEnabled(context: ?*PhpObject, internal_only: bool) bool {
+    if (option(context, "session_cache")) |v| return v.isTruthy();
+    if (internal_only) return false;
+    return option(context, "session_get_cb") != null;
+}
+
+// php_openssl_setup_server_session: an external cache (session_get_cb and
+// session_new_cb), openssl's own, or none
+fn setupServerSession(ctx: *NativeContext, obj: *PhpObject, context: ?*PhpObject, ssl_ctx: *c.SSL_CTX) RuntimeError!bool {
+    var has_get_cb = false;
+    var has_new_cb = false;
+    var has_remove_cb = false;
+    var has_session_id_context = false;
+    if (option(context, "session_get_cb")) |v| {
+        if (!try takeCallback(ctx, obj, v, "session_get_cb")) return false;
+        has_get_cb = true;
+    }
+    if (option(context, "session_id_context")) |v| {
+        if (v != .string or v.string.len == 0) {
+            try throwIn(ctx, "TypeError", "session_id_context must be a non empty string", .{});
+            return false;
+        }
+        const sid = v.string.bytes();
+        _ = c.SSL_CTX_set_session_id_context(ssl_ctx, sid.ptr, @truncate(sid.len));
+        has_session_id_context = true;
+    }
+    if (option(context, "session_new_cb")) |v| {
+        if (!try takeCallback(ctx, obj, v, "session_new_cb")) return false;
+        has_new_cb = true;
+        if (!has_session_id_context and verifiesPeer(ssl_ctx)) {
+            try throwIn(ctx, "ValueError", "session_id_context must be set if session_new_cb is set", .{});
+            return false;
+        }
+    }
+    if (has_get_cb and !has_new_cb) {
+        try throwIn(ctx, "ValueError", "session_new_cb is required when session_get_cb is provided", .{});
+        return false;
+    }
+    if (option(context, "session_remove_cb")) |v| {
+        if (!try takeCallback(ctx, obj, v, "session_remove_cb")) return false;
+        has_remove_cb = true;
+    }
+    if (has_get_cb) {
+        // the external cache, openssl's own off
+        setSessionCacheMode(ssl_ctx, c.SSL_SESS_CACHE_SERVER | c.SSL_SESS_CACHE_NO_INTERNAL);
+        c.SSL_CTX_sess_set_new_cb(ssl_ctx, @ptrCast(&sessionNewCb));
+        c.SSL_CTX_sess_set_get_cb(ssl_ctx, @ptrCast(&sessionGetCb));
+        if (has_remove_cb) c.SSL_CTX_sess_set_remove_cb(ssl_ctx, @ptrCast(&sessionRemoveCb));
+        // tickets wouldn't work with it
+        _ = c.SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TICKET);
+        if (option(context, "no_ticket")) |v| if (!v.isTruthy()) try throwIn(ctx, "ValueError", "Session tickets cannot be enabled when session_get_cb is set", .{});
+    } else if (isSessionCacheEnabled(context, true)) {
+        if (!has_session_id_context and verifiesPeer(ssl_ctx)) try throwIn(ctx, "ValueError", "session_id_context must be set for internal session cache", .{});
+        setSessionCacheMode(ssl_ctx, c.SSL_SESS_CACHE_SERVER);
+        if (option(context, "session_cache_size")) |v| {
+            const size = Value.toInt(v);
+            if (size > 0) {
+                _ = c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_SET_SESS_CACHE_SIZE, @truncate(size), null);
+            } else try throwIn(ctx, "ValueError", "session_cache_size must be positive", .{});
+        } else _ = c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_SET_SESS_CACHE_SIZE, 20480, null);
+        if (option(context, "session_timeout")) |v| {
+            const timeout = Value.toInt(v);
+            if (timeout > 0) {
+                _ = c.SSL_CTX_set_timeout(ssl_ctx, @truncate(timeout));
+            } else try throwIn(ctx, "ValueError", "session_timeout must be positive", .{});
+        } else _ = c.SSL_CTX_set_timeout(ssl_ctx, 300);
+        // a notification for openssl's own cache
+        if (has_new_cb) c.SSL_CTX_sess_set_new_cb(ssl_ctx, @ptrCast(&sessionNewCb));
+    } else setSessionCacheMode(ssl_ctx, c.SSL_SESS_CACHE_OFF);
+    return true;
+}
+
+// php_openssl_apply_client_session_data: the session session_data resumes
+fn applyClientSessionData(ctx: *NativeContext, obj: *PhpObject, t: *Tls) RuntimeError!bool {
+    const v = option(contextOfStream(ctx.vm, obj), "session_data") orelse return true;
+    if (openssl.isSession(v)) {
+        const session = openssl.sessionOf(v.object) orelse {
+            try warn(ctx, obj, .Generic, "Invalid Openssl\\Session object, falling back to full handshake", .{});
+            return false;
+        };
+        // the object keeps its reference; openssl takes one of its own
+        if (c.SSL_set_session(t.ssl, @ptrCast(session)) != 1) {
+            try warn(ctx, obj, .ResumptionFailed, "Failed to set session for resumption, falling back to full handshake", .{});
+            c.ERR_clear_error();
+            return false;
+        }
+    } else if (v != .null) {
+        try throwIn(ctx, "TypeError", "session_data must be an Openssl\\Session instance", .{});
+        return false;
+    }
+    return true;
+}
+
+// php_openssl_setup_client_psk
+fn setupClientPsk(ctx: *NativeContext, obj: *PhpObject, context: ?*PhpObject, ssl_ctx: *c.SSL_CTX) RuntimeError!bool {
+    const v = option(context, "psk_client_cb") orelse return true;
+    if (!try takeCallback(ctx, obj, v, "psk_client_cb")) return false;
+    if (!@hasDecl(c, "OPENSSL_NO_PSK")) c.SSL_CTX_set_psk_client_callback(ssl_ctx, @ptrCast(&pskClientCb));
+    c.SSL_CTX_set_psk_use_session_callback(ssl_ctx, @ptrCast(&pskUseSessionCb));
+    return true;
+}
+
+// php_openssl_setup_server_psk
+fn setupServerPsk(ctx: *NativeContext, obj: *PhpObject, context: ?*PhpObject, ssl_ctx: *c.SSL_CTX) RuntimeError!bool {
+    const v = option(context, "psk_server_cb") orelse return true;
+    if (!try takeCallback(ctx, obj, v, "psk_server_cb")) return false;
+    if (!@hasDecl(c, "OPENSSL_NO_PSK")) c.SSL_CTX_set_psk_server_callback(ssl_ctx, @ptrCast(&pskServerCb));
+    c.SSL_CTX_set_psk_find_session_callback(ssl_ctx, @ptrCast(&pskFindSessionCb));
+    if (option(context, "session_id_context") == null) {
+        const default_psk_sid_ctx = "PHP_PSK";
+        _ = c.SSL_CTX_set_session_id_context(ssl_ctx, default_psk_sid_ctx, default_psk_sid_ctx.len);
+    }
+    return true;
+}
+
+// php_openssl_setup_client_early_data: the payload early_data sends as 0-RTT
+fn setupClientEarlyData(ctx: *NativeContext, context: ?*PhpObject, t: *Tls) RuntimeError!bool {
+    const v = option(context, "early_data") orelse return true;
+    if (v != .string) {
+        try throwIn(ctx, "TypeError", "early_data must be a string", .{});
+        return false;
+    }
+    if (v.string.len > 0) {
+        if (t.early_data_send) |old| allocator.free(old);
+        t.early_data_send = try allocator.dupe(u8, v.string.bytes());
+    }
+    return true;
+}
+
+// php_openssl_setup_server_early_data: how much 0-RTT data a server takes,
+// and the callback it goes to
+fn setupServerEarlyData(ctx: *NativeContext, obj: *PhpObject, context: ?*PhpObject, ssl_ctx: *c.SSL_CTX) RuntimeError!bool {
+    var max_early_data: i64 = 0;
+    if (option(context, "max_early_data")) |v| {
+        max_early_data = Value.toInt(v);
+        if (max_early_data < 0 or max_early_data > std.math.maxInt(u32)) {
+            try throwIn(ctx, "ValueError", "max_early_data must be between 0 and {d}", .{std.math.maxInt(u32)});
+            return false;
+        }
+    }
+    if (option(context, "early_data_cb")) |v| {
+        if (!try takeCallback(ctx, obj, v, "early_data_cb")) return false;
+        // a callback without a limit still turns 0-RTT on
+        if (max_early_data == 0) max_early_data = early_data_chunk;
+    }
+    if (max_early_data > 0) {
+        _ = c.SSL_CTX_set_max_early_data(ssl_ctx, @intCast(max_early_data));
+        // as much as is advertised (openssl takes 16 KB otherwise)
+        _ = c.SSL_CTX_set_recv_max_early_data(ssl_ctx, @intCast(max_early_data));
+        // 0-RTT needs resumption
+        if (sessionCacheMode(ssl_ctx) == c.SSL_SESS_CACHE_OFF) setSessionCacheMode(ssl_ctx, c.SSL_SESS_CACHE_SERVER);
+    }
+    return true;
+}
+
+// php_openssl_is_server_early_data_enabled
+fn isServerEarlyDataEnabled(context: ?*PhpObject) bool {
+    if (option(context, "early_data_cb") != null) return true;
+    const v = option(context, "max_early_data") orelse return false;
+    return Value.toInt(v) > 0;
+}
+
+// php_openssl_handshake_client_early_data: the early data out, then the
+// handshake step; returns as SSL_connect does
+fn handshakeClientEarlyData(t: *Tls) c_int {
+    const ssl = t.ssl.?;
+    const data = t.early_data_send.?;
+    while (t.early_data_state == .active) {
+        var written: usize = 0;
+        const ret = c.SSL_write_early_data(ssl, data[t.early_data_offset..].ptr, data.len - t.early_data_offset, &written);
+        if (ret <= 0) return ret;
+        t.early_data_offset += written;
+        if (t.early_data_offset >= data.len) t.early_data_state = .done;
+    }
+    return c.SSL_connect(ssl);
+}
+
+// php_openssl_handshake_server_early_data: the early data in, chunk by
+// chunk to early_data_cb, then the handshake step; returns as SSL_accept does
+fn handshakeServerEarlyData(obj: *PhpObject, t: *Tls) c_int {
+    const ssl = t.ssl.?;
+    var buf: [early_data_chunk]u8 = undefined;
+    while (t.early_data_state == .active) {
+        var readbytes: usize = 0;
+        const ret = c.SSL_read_early_data(ssl, &buf, buf.len, &readbytes);
+        // the caller asks SSL_get_error whether to wait or give up
+        if (ret == c.SSL_READ_EARLY_DATA_ERROR) return 0;
+        if (ret == c.SSL_READ_EARLY_DATA_SUCCESS) {
+            if (readbytes > 0) if (callbackOf(obj, "early_data_cb")) |cb| {
+                const op = t.op orelse continue;
+                const chunk = Value.String.create(op.allocator, buf[0..readbytes]) catch |e| {
+                    t.cb_error = e;
+                    return 0;
+                };
+                defer chunk.release();
+                if (callUser(t, obj, cb, &.{ .{ .resource = obj }, .{ .string = chunk } })) |r| op.vm.releaseValue(r);
+            };
+            continue;
+        }
+        // SSL_READ_EARLY_DATA_FINISH
+        t.early_data_state = .done;
+    }
+    return c.SSL_accept(ssl);
+}
+
+// php_openssl_do_handshake: one handshake step, the early data first
+fn doHandshake(obj: *PhpObject, t: *Tls) c_int {
+    if (t.early_data_state == .active) return if (t.is_client) handshakeClientEarlyData(t) else handshakeServerEarlyData(obj, t);
+    return if (t.is_client) c.SSL_connect(t.ssl) else c.SSL_accept(t.ssl);
+}
+
 // php_openssl_create_server_ctx: the SSL_CTX the stream's context
 // options describe (for clients too, despite the name)
 fn createCtx(ctx: *NativeContext, obj: *PhpObject, t: *Tls, method_flags_in: i64) RuntimeError!bool {
@@ -976,6 +1560,7 @@ fn createCtx(ctx: *NativeContext, obj: *PhpObject, t: *Tls, method_flags_in: i64
         return false;
     };
     t.ctx = ssl_ctx;
+    _ = c.SSL_CTX_set_ex_data(ssl_ctx, ctx_data_index, t);
     const context = contextOfStream(ctx.vm, obj);
     const min_version: i64 = if (option(context, "min_proto_version")) |v| Value.toInt(v) else 0;
     const max_version: i64 = if (option(context, "max_proto_version")) |v| Value.toInt(v) else 0;
@@ -1045,11 +1630,39 @@ fn createCtx(ctx: *NativeContext, obj: *PhpObject, t: *Tls, method_flags_in: i64
     _ = c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_SET_MIN_PROTO_VERSION, mapProtoVersion(minProtoFlag(method_flags)), null);
     _ = c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_SET_MAX_PROTO_VERSION, mapProtoVersion(maxProtoFlag(method_flags)), null);
 
-    if (!t.is_client) {
+    if (t.is_client) {
+        if (!try setupClientSession(ctx, obj, context, ssl_ctx)) return false;
+        if (!try setupClientPsk(ctx, obj, context, ssl_ctx)) return false;
+        if (!try setupClientEarlyData(ctx, context, t)) return false;
+    } else if (try streamContext(ctx, obj) != null) {
+        if (!try setupServerSession(ctx, obj, context, ssl_ctx)) return false;
+        if (!try setupServerPsk(ctx, obj, context, ssl_ctx)) return false;
+        if (!try setupServerEarlyData(ctx, obj, context, ssl_ctx)) return false;
         if (!try setServerSpecificOpts(ctx, obj, ssl_ctx)) return false;
-        if (!try enableServerSni(ctx, obj, t, ssl_ctx, verify_peer)) return false;
     }
+    if (!t.is_client and !try enableServerSni(ctx, obj, t, ssl_ctx, verify_peer)) return false;
     return true;
+}
+
+// STREAM_XPORT_OP_LISTEN: a crypto server that resumes sessions or takes
+// early data makes its SSL_CTX as it starts listening, so every connection
+// it accepts shares it. false when that failed
+pub fn listen(ctx: *NativeContext, obj: *PhpObject) RuntimeError!bool {
+    const t = of(obj) orelse return true;
+    if (!t.enable_on_connect) return true;
+    const context = try streamContext(ctx, obj);
+    if (!isSessionCacheEnabled(context, false) and !isServerEarlyDataEnabled(context)) return true;
+    t.stream = obj;
+    t.op = ctx;
+    defer t.op = null;
+    return createCtx(ctx, obj, t, t.method);
+}
+
+// the session stream an accepted connection's crypto setup takes: its
+// listener, once that has an SSL_CTX
+pub fn acceptSession(listener: *PhpObject) ?*PhpObject {
+    const t = of(listener) orelse return null;
+    return if (t.ctx != null) listener else null;
 }
 
 fn socketOf(obj: *PhpObject) ?std.posix.socket_t {
@@ -1098,6 +1711,10 @@ pub fn setup(ctx: *NativeContext, obj: *PhpObject, method_in: i64, session: ?*Ph
         if (p.alpn) |alpn| {
             if (t.alpn) |old| allocator.free(old);
             t.alpn = try allocator.dupe(u8, alpn);
+        }
+        // and its session, PSK and early data callbacks
+        inline for (callback_names) |name| {
+            if (callbackOf(parent_obj, name)) |cb| try obj.set(ctx.allocator, callbackProp(name), cb);
         }
         t.ssl = c.SSL_new(t.ctx) orelse {
             try warn(ctx, obj, .CreateFailed, "SSL handle creation failure", .{});
@@ -1184,13 +1801,24 @@ pub fn enable(ctx: *NativeContext, obj: *PhpObject, activate: bool) RuntimeError
         t.stream = obj;
         t.op = ctx;
         defer t.op = null;
+        const outer_op = active_op;
+        active_op = ctx;
+        defer active_op = outer_op;
         if (!t.state_set) {
             if (t.is_client) {
+                if (!try applyClientSessionData(ctx, obj, t)) return -1;
                 try enableClientSni(ctx, obj, t);
                 c.SSL_set_connect_state(ssl);
+                // early data only goes out when the resumed session allows it
+                if (t.early_data_send != null) {
+                    if (c.SSL_get_session(ssl)) |sess| if (c.SSL_SESSION_get_max_early_data(sess) > 0) {
+                        t.early_data_state = .active;
+                    };
+                }
             } else {
                 initServerRenegLimit(ctx, obj, t);
                 c.SSL_set_accept_state(ssl);
+                if (c.SSL_get_max_early_data(ssl) > 0) t.early_data_state = .active;
             }
             t.state_set = true;
         }
@@ -1211,7 +1839,7 @@ pub fn enable(ctx: *NativeContext, obj: *PhpObject, activate: bool) RuntimeError
         var again = false;
         while (true) {
             c.ERR_clear_error();
-            n = if (t.is_client) c.SSL_connect(ssl) else c.SSL_accept(ssl);
+            n = doHandshake(obj, t);
             if (t.cb_error) |e| {
                 t.cb_error = null;
                 _ = setBlocking(obj, blocked);
@@ -1310,6 +1938,10 @@ fn io(ctx: *NativeContext, obj: *PhpObject, s: *streams.Stream, t: *Tls, comptim
     t.stream = obj;
     t.op = ctx;
     defer t.op = null;
+    const outer_op = active_op;
+    active_op = ctx;
+    defer active_op = outer_op;
+    const had_exception = ctx.vm.pending_exception != null;
     // buffered data was already returned: fill more without waiting
     const supplemental = s.has_buffered_data;
     var retry = !supplemental;
@@ -1388,6 +2020,9 @@ fn io(ctx: *NativeContext, obj: *PhpObject, s: *streams.Stream, t: *Tls, comptim
     // a supplemental read that found nothing isn't waiting for anything
     if (reading and supplemental and nr_bytes <= 0 and t.last_status == STATUS_WANT_READ) t.last_status = STATUS_NONE;
     if (began_blocked) _ = setBlocking(obj, true);
+    // a callback that threw (a session_new_cb on a TLS 1.3 ticket) throws
+    // from the read or write that ran it
+    if (!had_exception and ctx.vm.pending_exception != null) return error.RuntimeError;
     return if (nr_bytes < 0) 0 else nr_bytes;
 }
 
@@ -1432,11 +2067,18 @@ pub fn activeOf(obj: *PhpObject, s: *streams.Stream) ?*Tls {
 // PHP_STREAM_OPTION_CHECK_LIVENESS with a zero timeout for an active
 // stream, as feof() asks: false once the peer closed or a fatal error is
 // waiting
-pub fn alive(obj: *PhpObject, t: *Tls) bool {
+pub fn alive(ctx: *NativeContext, obj: *PhpObject, t: *Tls) bool {
     const sock = socketOf(obj) orelse return false;
     var fds = [_]sys.pollfd{.{ .fd = sock, .events = sys.POLL.IN | sys.POLL.PRI, .revents = 0 }};
     const ready = sys.poll(&fds, 0) catch 0;
     if (ready == 0) return true;
+    // the peek reads what came first, a TLS 1.3 ticket for session_new_cb too
+    t.stream = obj;
+    t.op = ctx;
+    defer t.op = null;
+    const outer_op = active_op;
+    active_op = ctx;
+    defer active_op = outer_op;
     var b: [1]u8 = undefined;
     const began_blocked = isBlocked(obj);
     if (began_blocked) _ = setBlocking(obj, false);
@@ -1478,6 +2120,14 @@ pub fn metaData(ctx: *NativeContext, t: *Tls, result: *PhpArray) RuntimeError!vo
     try arr.set(ctx.allocator, key("cipher_bits"), .{ .int = c.SSL_CIPHER_get_bits(cipher, null) });
     try arr.setCopiedString(ctx.allocator, key("cipher_version"), std.mem.span(c.SSL_CIPHER_get_version(cipher)));
     try arr.set(ctx.allocator, key("session_reused"), .{ .bool = c.SSL_session_reused(ssl) != 0 });
+    // the early data outcome, once it was tried
+    if (t.early_data_state == .done) {
+        try arr.setCopiedString(ctx.allocator, key("early_data"), switch (c.SSL_get_early_data_status(ssl)) {
+            c.SSL_EARLY_DATA_ACCEPTED => "accepted",
+            c.SSL_EARLY_DATA_REJECTED => "rejected",
+            else => "not_sent",
+        });
+    }
     var alpn: [*c]const u8 = null;
     var alpn_len: c_uint = 0;
     c.SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
@@ -1492,6 +2142,11 @@ pub fn shutdown(t: *Tls) void {
         if (t.ssl) |ssl| _ = c.SSL_shutdown(ssl);
         t.active = false;
     }
+    // the SSL_CTX may outlive this stream (its accepted connections share
+    // it): its callbacks no longer reach a closed stream
+    if (t.ctx) |x| if (c.SSL_CTX_get_ex_data(x, ctx_data_index) == @as(?*anyopaque, t)) {
+        _ = c.SSL_CTX_set_ex_data(x, ctx_data_index, null);
+    };
 }
 
 // frees what the transport holds (the stream is going away)
@@ -1499,6 +2154,8 @@ pub fn free(t: *Tls) void {
     shutdown(t);
     if (t.ssl) |ssl| c.SSL_free(ssl);
     if (t.ctx) |x| c.SSL_CTX_free(x);
+    if (t.psk_identity) |b| allocator.destroy(b);
+    if (t.early_data_send) |d| allocator.free(d);
     for (t.sni_certs.items) |cert| {
         c.SSL_CTX_free(cert.ctx);
         allocator.free(cert.name);
