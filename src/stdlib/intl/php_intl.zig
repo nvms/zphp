@@ -396,7 +396,8 @@ pub const entries = [_]Entry{
     @import("collator.zig").entries ++
     @import("locale_methods.zig").entries ++
     @import("formatter.zig").entries ++
-    @import("msgformat.zig").entries;
+    @import("msgformat.zig").entries ++
+    @import("normalizer_normalize.zig").entries;
 
 // ---------------------------------------------------------------- registration
 
@@ -428,6 +429,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("msgformat_class.zig").register(vm, a);
     try @import("listformatter_class.zig").register(vm, a);
     try @import("rangeformatter_class.zig").register(vm, a);
+    try @import("normalizer_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes

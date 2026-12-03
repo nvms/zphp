@@ -513,6 +513,12 @@ fn addIcuShim(b: *std.Build, mod: *std.Build.Module) void {
         .file = b.path("src/stdlib/icu_shim.c"),
         .flags = flags.items,
     });
+    // intl's converter, break iterator, transliterator, resource bundle,
+    // spoof checker, grapheme, idn and normalizer parts (ICU's C api)
+    mod.addCSourceFile(.{
+        .file = b.path("src/stdlib/intl/icu_text_shim.c"),
+        .flags = flags.items,
+    });
 
     // intl's C++ shims (ICU's C++ API); link libc++ once for the whole
     // module
@@ -535,6 +541,11 @@ fn addIcuShim(b: *std.Build, mod: *std.Build.Module) void {
     });
     mod.addCSourceFile(.{
         .file = b.path("src/stdlib/intl/icu_fmt_shim.cpp"),
+        .flags = cpp_flags.items,
+    });
+    // the BreakIterator calls the C api lacks (getRules, ==, next(n))
+    mod.addCSourceFile(.{
+        .file = b.path("src/stdlib/intl/icu_brk_shim.cpp"),
         .flags = cpp_flags.items,
     });
     mod.link_libcpp = true;

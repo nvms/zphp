@@ -43,7 +43,6 @@ extern fn zphp_unorm2_getNFKCCasefoldInstance(err: *UErrorCode) ?*const UNormali
 extern fn zphp_unorm2_normalize(n: *const UNormalizer2, src: [*]const UChar, srcLen: i32, dest: [*]UChar, cap: i32, err: *UErrorCode) i32;
 extern fn zphp_unorm2_isNormalized(n: *const UNormalizer2, src: [*]const UChar, srcLen: i32, err: *UErrorCode) u8;
 
-
 extern fn zphp_ucol_open(loc: [*:0]const u8, err: *UErrorCode) ?*UCollator;
 extern fn zphp_ucol_close(c: *UCollator) void;
 extern fn zphp_ucol_strcoll(c: *const UCollator, a: [*]const UChar, aLen: i32, b: [*]const UChar, bLen: i32) i32;
@@ -215,55 +214,6 @@ fn u16ToResult(ctx: *NativeContext, s: []const u16) !NativeResult {
 }
 
 // ---------------- Normalizer ----------------
-
-fn getNormalizer(form: i64) ?*const UNormalizer2 {
-    var status: UErrorCode = U_ZERO_ERROR;
-    // PHP's Normalizer constants:
-    //   NONE = 1, FORM_D = NFD = 2, FORM_KD = NFKD = 3,
-    //   FORM_C = NFC = 4 (default), FORM_KC = NFKC = 5, FORM_KC_CF = 48
-    const n = switch (form) {
-        2 => zphp_unorm2_getNFDInstance(&status),
-        3 => zphp_unorm2_getNFKDInstance(&status),
-        4 => zphp_unorm2_getNFCInstance(&status),
-        5 => zphp_unorm2_getNFKCInstance(&status),
-        48 => zphp_unorm2_getNFKCCasefoldInstance(&status),
-        else => zphp_unorm2_getNFCInstance(&status),
-    };
-    if (status > U_ZERO_ERROR) return null;
-    return n;
-}
-
-fn normalizerNormalize(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const form: i64 = if (args.len > 1 and args[1] == .int) args[1].int else 1;
-    const norm = getNormalizer(form) orelse return NativeResult.scalar(.{ .bool = false });
-
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-
-    const cap: i32 = @intCast(u16src.len * 2 + 8);
-    const buf = try ctx.allocator.alloc(u16, @intCast(cap));
-    defer ctx.allocator.free(buf);
-    var status: UErrorCode = U_ZERO_ERROR;
-    const actual = zphp_unorm2_normalize(norm, u16src.ptr, @intCast(u16src.len), buf.ptr, cap, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-
-    return try u16ToResult(ctx, buf[0..@intCast(actual)]);
-}
-
-fn normalizerIsNormalized(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const form: i64 = if (args.len > 1 and args[1] == .int) args[1].int else 1;
-    const norm = getNormalizer(form) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-    var status: UErrorCode = U_ZERO_ERROR;
-    const ok = zphp_unorm2_isNormalized(norm, u16src.ptr, @intCast(u16src.len), &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .bool = ok != 0 });
-}
-
-// ---------------- Transliterator ----------------
 
 fn getTranslit(obj: *const PhpObject) ?*UTransliterator {
     return obj.native.get(UTransliterator, .transliterator);
@@ -534,8 +484,6 @@ pub fn intlRecord(vm: *@import("../runtime/vm.zig").VM, status: UErrorCode) bool
 }
 
 pub const entries = .{
-    .{ "normalizer_normalize", intlWrap(normalizerNormalize) },
-    .{ "normalizer_is_normalized", intlWrap(normalizerIsNormalized) },
     .{ "idn_to_ascii", intlWrap(idnToAscii) },
     .{ "idn_to_utf8", intlWrap(idnToUtf8) },
     .{ "transliterator_transliterate", intlWrap(transliteratorTransliterate) },
@@ -1000,7 +948,6 @@ fn transliteratorTransliterate(ctx: *NativeContext, args: []const Value) Runtime
 }
 
 pub fn register(vm: *VM, a: Allocator) !void {
-    try registerNormalizerClass(vm, a);
     try registerTransliteratorClass(vm, a);
     try registerBreakIteratorClass(vm, a);
     try @import("intlchar.zig").register(vm, a);
@@ -1069,34 +1016,6 @@ fn registerBreakIteratorClass(vm: *VM, a: Allocator) !void {
         try vm.native_fns.put(a, cls_name ++ "::getRuleStatus", intlWrap(brkGetRuleStatus));
         try vm.native_fns.put(a, cls_name ++ "::getLocale", intlWrap(brkGetLocale));
     }
-}
-
-fn registerNormalizerClass(vm: *VM, a: Allocator) !void {
-    var def = ClassDef{ .name = "Normalizer" };
-    try def.methods.put(a, "normalize", .{ .name = "normalize", .arity = 0, .is_static = true });
-    try def.methods.put(a, "isNormalized", .{ .name = "isNormalized", .arity = 0, .is_static = true });
-
-    const ncs = .{
-        .{ "NONE", 1 },
-        .{ "FORM_D", 2 },
-        .{ "NFD", 2 },
-        .{ "FORM_KD", 3 },
-        .{ "NFKD", 3 },
-        .{ "FORM_C", 4 },
-        .{ "NFC", 4 },
-        .{ "FORM_DEFAULT", 4 },
-        .{ "FORM_KC", 5 },
-        .{ "NFKC", 5 },
-        .{ "FORM_KC_CF", 48 },
-    };
-    inline for (ncs) |k| {
-        try def.constant_order.append(a, k[0]);
-        try def.constants.put(a, k[0], .{ .int = k[1] });
-    }
-
-    try vm.classes.put(a, "Normalizer", def);
-    try vm.native_fns.put(a, "Normalizer::normalize", intlWrap(normalizerNormalize));
-    try vm.native_fns.put(a, "Normalizer::isNormalized", intlWrap(normalizerIsNormalized));
 }
 
 fn registerTransliteratorClass(vm: *VM, a: Allocator) !void {

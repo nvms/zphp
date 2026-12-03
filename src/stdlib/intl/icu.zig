@@ -304,3 +304,180 @@ pub fn ustrSlice(s: *const UStr) []const UChar {
     const p = zphp_ustr_buffer(s, &len) orelse return &.{};
     return p[0..@intCast(len)];
 }
+
+// ---------------------------------------------------------------- icu_text_shim.c
+
+pub const U_INVALID_STATE_ERROR: UErrorCode = 27;
+pub const U_USING_FALLBACK_WARNING: UErrorCode = -128;
+pub const U_USING_DEFAULT_WARNING: UErrorCode = -127;
+pub const U_AMBIGUOUS_ALIAS_WARNING: UErrorCode = -122;
+
+pub extern fn zphp_icu_class_constant_count() i32;
+pub extern fn zphp_icu_class_constant(i: i32, cls: *[*:0]const u8, name: *[*:0]const u8, value: *i64) void;
+
+pub extern fn zphp_icu_uenum_count(e: *UEnumeration, status: *UErrorCode) i32;
+pub extern fn zphp_icu_uenum_next(e: *UEnumeration, len: *i32, status: *UErrorCode) ?[*]const u8;
+pub extern fn zphp_icu_uenum_unext(e: *UEnumeration, len: *i32, status: *UErrorCode) ?[*]const UChar;
+pub extern fn zphp_icu_uenum_reset(e: *UEnumeration, status: *UErrorCode) void;
+pub extern fn zphp_icu_uenum_close(e: *UEnumeration) void;
+
+// converters
+pub const UConverter = opaque {};
+pub extern fn zphp_icu_ucnv_open(name: [*:0]const u8, status: *UErrorCode) ?*UConverter;
+pub extern fn zphp_icu_ucnv_close(cnv: *UConverter) void;
+pub extern fn zphp_icu_ucnv_getName(cnv: *const UConverter, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_icu_ucnv_getType(cnv: *const UConverter) i32;
+pub extern fn zphp_icu_ucnv_setSubstChars(cnv: *UConverter, chars: [*]const u8, len: i8, status: *UErrorCode) void;
+pub extern fn zphp_icu_ucnv_getSubstChars(cnv: *const UConverter, chars: [*]u8, len: *i8, status: *UErrorCode) void;
+pub extern fn zphp_icu_ucnv_toUChars(cnv: *UConverter, dest: ?[*]UChar, cap: i32, src: [*]const u8, len: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_ucnv_fromUChars(cnv: *UConverter, dest: ?[*]u8, cap: i32, src: [*]const UChar, len: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_ucnv_countAvailable() i32;
+pub extern fn zphp_icu_ucnv_getAvailableName(i: i32) [*:0]const u8;
+pub extern fn zphp_icu_ucnv_countAliases(alias: [*:0]const u8, status: *UErrorCode) u16;
+pub extern fn zphp_icu_ucnv_getAlias(alias: [*:0]const u8, i: u16, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_icu_ucnv_countStandards() u16;
+pub extern fn zphp_icu_ucnv_getStandard(i: u16, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_icu_ucnv_setToUCallBack(cnv: *UConverter, f: *const anyopaque, context: ?*const anyopaque, status: *UErrorCode) void;
+pub extern fn zphp_icu_ucnv_setFromUCallBack(cnv: *UConverter, f: *const anyopaque, context: ?*const anyopaque, status: *UErrorCode) void;
+pub extern fn zphp_icu_ucnv_clone(cnv: *const UConverter, status: *UErrorCode) ?*UConverter;
+
+// UConverterToUnicodeArgs and UConverterFromUnicodeArgs (ucnv_err.h)
+pub const ToUnicodeArgs = extern struct {
+    size: u16,
+    flush: i8,
+    converter: ?*UConverter,
+    source: ?[*]const u8,
+    source_limit: ?[*]const u8,
+    target: [*]UChar,
+    target_limit: [*]const UChar,
+    offsets: ?[*]i32,
+};
+pub const FromUnicodeArgs = extern struct {
+    size: u16,
+    flush: i8,
+    converter: ?*UConverter,
+    source: ?[*]const UChar,
+    source_limit: ?[*]const UChar,
+    target: [*]u8,
+    target_limit: [*]const u8,
+    offsets: ?[*]i32,
+};
+
+// break iterators
+pub const UBreakIterator = opaque {};
+pub const UText = opaque {};
+pub const UBRK_CHARACTER: i32 = 0;
+pub const UBRK_WORD: i32 = 1;
+pub const UBRK_LINE: i32 = 2;
+pub const UBRK_SENTENCE: i32 = 3;
+pub const UBRK_TITLE: i32 = 4;
+pub const UBRK_DONE: i32 = -1;
+pub extern fn zphp_icu_ubrk_open(t: i32, locale: [*:0]const u8, status: *UErrorCode) ?*UBreakIterator;
+pub extern fn zphp_icu_ubrk_openRules(rules: [*]const UChar, len: i32, pe: *UParseError, status: *UErrorCode) ?*UBreakIterator;
+pub extern fn zphp_icu_ubrk_openBinaryRules(rules: [*]const u8, len: i32, status: *UErrorCode) ?*UBreakIterator;
+pub extern fn zphp_icu_ubrk_getBinaryRules(bi: *UBreakIterator, buf: ?[*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_ubrk_close(bi: *UBreakIterator) void;
+pub extern fn zphp_icu_ubrk_clone(bi: *const UBreakIterator, status: *UErrorCode) ?*UBreakIterator;
+pub extern fn zphp_icu_ubrk_setText(bi: *UBreakIterator, text: [*]const UChar, len: i32, status: *UErrorCode) void;
+pub extern fn zphp_icu_ubrk_setUText(bi: *UBreakIterator, ut: *UText, status: *UErrorCode) void;
+pub extern fn zphp_icu_ubrk_first(bi: *UBreakIterator) i32;
+pub extern fn zphp_icu_ubrk_last(bi: *UBreakIterator) i32;
+pub extern fn zphp_icu_ubrk_next(bi: *UBreakIterator) i32;
+pub extern fn zphp_icu_ubrk_previous(bi: *UBreakIterator) i32;
+pub extern fn zphp_icu_ubrk_current(bi: *const UBreakIterator) i32;
+pub extern fn zphp_icu_ubrk_following(bi: *UBreakIterator, offset: i32) i32;
+pub extern fn zphp_icu_ubrk_preceding(bi: *UBreakIterator, offset: i32) i32;
+pub extern fn zphp_icu_ubrk_isBoundary(bi: *UBreakIterator, offset: i32) i8;
+pub extern fn zphp_icu_ubrk_getRuleStatus(bi: *UBreakIterator) i32;
+pub extern fn zphp_icu_ubrk_getRuleStatusVec(bi: *UBreakIterator, buf: ?[*]i32, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_ubrk_getLocaleByType(bi: *const UBreakIterator, t: i32, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_icu_utext_openUTF8(s: [*]const u8, len: i64, status: *UErrorCode) ?*UText;
+pub extern fn zphp_icu_utext_close(ut: *UText) void;
+
+// icu_brk_shim.cpp: the BreakIterator calls ICU's C api lacks
+pub extern fn zphp_brkx_is_rbbi(bi: *const UBreakIterator) i32;
+pub extern fn zphp_brkx_next_n(bi: *UBreakIterator, n: i32) i32;
+pub extern fn zphp_brkx_equals(a: *const UBreakIterator, b: *const UBreakIterator) i32;
+pub extern fn zphp_brkx_get_rules(bi: *const UBreakIterator) *UStr;
+
+// string search
+pub const UStringSearch = opaque {};
+pub const USEARCH_DONE: i32 = -1;
+pub extern fn zphp_icu_usearch_open(pattern: [*]const UChar, plen: i32, text: [*]const UChar, tlen: i32, locale: [*:0]const u8, bi: *UBreakIterator, status: *UErrorCode) ?*UStringSearch;
+pub extern fn zphp_icu_usearch_close(s: *UStringSearch) void;
+pub extern fn zphp_icu_usearch_ignore_case(s: *UStringSearch, status: *UErrorCode) void;
+pub extern fn zphp_icu_usearch_setOffset(s: *UStringSearch, pos: i32, status: *UErrorCode) void;
+pub extern fn zphp_icu_usearch_next(s: *UStringSearch, status: *UErrorCode) i32;
+pub extern fn zphp_icu_usearch_last(s: *UStringSearch, status: *UErrorCode) i32;
+pub extern fn zphp_icu_u_countChar32(s: [*]const UChar, len: i32) i32;
+pub extern fn zphp_icu_ucol_open(locale: [*:0]const u8, status: *UErrorCode) ?*UCollator;
+pub extern fn zphp_icu_ucol_close(c: *UCollator) void;
+pub extern fn zphp_icu_ucol_strcoll(c: *const UCollator, a: [*]const UChar, alen: i32, b: [*]const UChar, blen: i32) i32;
+
+// transliterators
+pub const UTransliterator = opaque {};
+pub extern fn zphp_icu_utrans_openU(id: [*]const UChar, idlen: i32, dir: i32, rules: ?[*]const UChar, rlen: i32, pe: *UParseError, status: *UErrorCode) ?*UTransliterator;
+pub extern fn zphp_icu_utrans_openInverse(t: *const UTransliterator, status: *UErrorCode) ?*UTransliterator;
+pub extern fn zphp_icu_utrans_clone(t: *const UTransliterator, status: *UErrorCode) ?*UTransliterator;
+pub extern fn zphp_icu_utrans_close(t: *UTransliterator) void;
+pub extern fn zphp_icu_utrans_getUnicodeID(t: *const UTransliterator, len: *i32) [*]const UChar;
+pub extern fn zphp_icu_utrans_openIDs(status: *UErrorCode) ?*UEnumeration;
+pub extern fn zphp_icu_utrans_transUChars(t: *const UTransliterator, text: [*]UChar, len: *i32, cap: i32, start: i32, limit: *i32, status: *UErrorCode) void;
+
+// resource bundles
+pub const UResourceBundle = opaque {};
+pub const URES_STRING: i32 = 0;
+pub const URES_BINARY: i32 = 1;
+pub const URES_TABLE: i32 = 2;
+pub const URES_INT: i32 = 7;
+pub const URES_ARRAY: i32 = 8;
+pub const URES_INT_VECTOR: i32 = 14;
+pub extern fn zphp_icu_ures_open(path: ?[*:0]const u8, locale: [*:0]const u8, status: *UErrorCode) ?*UResourceBundle;
+pub extern fn zphp_icu_ures_openDirect(path: ?[*:0]const u8, locale: [*:0]const u8, status: *UErrorCode) ?*UResourceBundle;
+pub extern fn zphp_icu_ures_close(rb: *UResourceBundle) void;
+pub extern fn zphp_icu_ures_getByKey(rb: *const UResourceBundle, key: [*:0]const u8, fill: ?*UResourceBundle, status: *UErrorCode) ?*UResourceBundle;
+pub extern fn zphp_icu_ures_getByIndex(rb: *const UResourceBundle, i: i32, fill: ?*UResourceBundle, status: *UErrorCode) ?*UResourceBundle;
+pub extern fn zphp_icu_ures_getType(rb: *const UResourceBundle) i32;
+pub extern fn zphp_icu_ures_getSize(rb: *const UResourceBundle) i32;
+pub extern fn zphp_icu_ures_getKey(rb: *const UResourceBundle) ?[*:0]const u8;
+pub extern fn zphp_icu_ures_getString(rb: *const UResourceBundle, len: *i32, status: *UErrorCode) ?[*]const UChar;
+pub extern fn zphp_icu_ures_getBinary(rb: *const UResourceBundle, len: *i32, status: *UErrorCode) ?[*]const u8;
+pub extern fn zphp_icu_ures_getInt(rb: *const UResourceBundle, status: *UErrorCode) i32;
+pub extern fn zphp_icu_ures_getIntVector(rb: *const UResourceBundle, len: *i32, status: *UErrorCode) ?[*]const i32;
+pub extern fn zphp_icu_ures_getLocaleByType(rb: *const UResourceBundle, t: i32, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_icu_ures_openAvailableLocales(path: ?[*:0]const u8, status: *UErrorCode) ?*UEnumeration;
+
+// spoof checker
+pub const USpoofChecker = opaque {};
+pub const USpoofCheckResult = opaque {};
+pub extern fn zphp_icu_uspoof_open(status: *UErrorCode) ?*USpoofChecker;
+pub extern fn zphp_icu_uspoof_close(sc: *USpoofChecker) void;
+pub extern fn zphp_icu_uspoof_clone(sc: *const USpoofChecker, status: *UErrorCode) ?*USpoofChecker;
+pub extern fn zphp_icu_uspoof_init_checker(sc: *USpoofChecker, status: *UErrorCode) ?*USpoofCheckResult;
+pub extern fn zphp_icu_uspoof_closeCheckResult(r: ?*USpoofCheckResult) void;
+pub extern fn zphp_icu_uspoof_check2UTF8(sc: *const USpoofChecker, text: [*]const u8, len: i32, r: ?*USpoofCheckResult, status: *UErrorCode) i32;
+pub extern fn zphp_icu_uspoof_getCheckResultChecks(r: ?*const USpoofCheckResult, status: *UErrorCode) i32;
+pub extern fn zphp_icu_uspoof_areConfusableUTF8(sc: *const USpoofChecker, a: [*]const u8, alen: i32, b: [*]const u8, blen: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_uspoof_setAllowedLocales(sc: *USpoofChecker, locales: [*:0]const u8, status: *UErrorCode) void;
+pub extern fn zphp_icu_uspoof_setChecks(sc: *USpoofChecker, checks: i32, status: *UErrorCode) void;
+pub extern fn zphp_icu_uspoof_setRestrictionLevel(sc: *USpoofChecker, level: i32) void;
+pub extern fn zphp_icu_uspoof_getSkeletonUTF8(sc: *const USpoofChecker, s: [*]const u8, len: i32, dest: ?[*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_uspoof_getBidiSkeletonUTF8(sc: *const USpoofChecker, direction: i32, s: [*]const u8, len: i32, dest: ?[*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_uspoof_areBidiConfusableUTF8(sc: *const USpoofChecker, direction: i32, a: [*]const u8, alen: i32, b: [*]const u8, blen: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_has_bidi_spoof() i32;
+pub extern fn zphp_icu_uspoof_is_allowed_chars_pattern_option(option: i64) i8;
+pub extern fn zphp_icu_uspoof_allowed_chars_pattern_option_error_message() [*:0]const u8;
+pub extern fn zphp_icu_uspoof_set_allowed_pattern(sc: *USpoofChecker, pattern: [*]const UChar, len: i32, options: u32, status: *UErrorCode) i32;
+
+// normalizer
+pub const UNormalizer2 = opaque {};
+pub extern fn zphp_icu_unorm2_instance(which: i32, status: *UErrorCode) ?*const UNormalizer2;
+pub extern fn zphp_icu_unorm2_normalize(n: *const UNormalizer2, src: [*]const UChar, len: i32, dest: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_icu_unorm2_isNormalized(n: *const UNormalizer2, src: [*]const UChar, len: i32, status: *UErrorCode) i8;
+pub extern fn zphp_icu_unorm2_getRawDecomposition(n: ?*const UNormalizer2, c: i32, dest: [*]UChar, cap: i32, status: *UErrorCode) i32;
+
+// idna
+pub const UIDNA = opaque {};
+pub extern fn zphp_icu_uidna_openUTS46(options: u32, status: *UErrorCode) ?*UIDNA;
+pub extern fn zphp_icu_uidna_close(idna: *UIDNA) void;
+pub extern fn zphp_icu_uidna_name_utf8(idna: *const UIDNA, to_ascii: i32, name: [*]const u8, len: i32, dest: [*]u8, cap: i32, is_transitional_different: *i32, errors: *u32, status: *UErrorCode) i32;
