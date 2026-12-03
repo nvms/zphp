@@ -35205,6 +35205,8 @@ pub const VM = struct {
         if (!scalar) return false;
         return switch (arg) {
             .array, .resource => true,
+            // zpp refuses null for a non-nullable scalar in strict mode
+            .null => param_type.len > 0 and param_type[0] != '?' and self.topFrameStrict(),
             .object => |o| !std.mem.eql(u8, t, "string") or !self.hasMethod(o.class_name, "__toString"),
             else => false,
         };

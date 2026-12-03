@@ -48,7 +48,16 @@ pub fn pending(ctx: *NativeContext) bool {
 pub fn throwError(ctx: *NativeContext, class: []const u8, comptime fmt: []const u8, args: anytype) RuntimeError!void {
     const msg = try std.fmt.allocPrint(ctx.allocator, fmt, args);
     defer ctx.allocator.free(msg);
+    // zend_throw_exception_internal: an exception already thrown becomes
+    // the new one's previous
+    const old = ctx.vm.takePending();
     try ctx.vm.setPendingException(class, msg);
+    if (old) |o| {
+        defer ctx.vm.stackRelease(o);
+        if (o == .object) if (ctx.vm.pending_exception) |new| if (new == .object) {
+            _ = try ctx.vm.chainPrevious(new.object, o.object);
+        };
+    }
 }
 
 // the name php's arginfo gives a parameter of the running function
@@ -176,12 +185,29 @@ pub fn callConstructor(ctx: *NativeContext, obj: *PhpObject, ctor_args: ?*PhpArr
             ctx.vm.releaseValue(r);
             return !pending(ctx);
         }
+        // an element that is a reference is passed as one
         var buf: [16]Value = undefined;
         const args = try ctx.argsFromArray(arr, &buf);
         defer ctx.freeArgs(args, &buf);
-        try ctx.warnValuesForReferencesMask(callee, args.len, &.{});
+        var cells: [16]?*Value = @splat(null);
+        var is_ref: [16]bool = @splat(false);
+        const n = @min(args.len, cells.len);
+        var any_ref = false;
+        for (arr.entries.items[0..n], 0..) |e, i| if (e.ref) |r| {
+            cells[i] = r;
+            is_ref[i] = true;
+            args[i] = r.*;
+            any_ref = true;
+        };
+        try ctx.warnValuesForReferencesMask(callee, args.len, is_ref[0..n]);
         if (pending(ctx)) return false;
-        _ = callables.invoke(ctx.vm, callee, args) catch return false;
+        if (!any_ref) {
+            _ = callables.invoke(ctx.vm, callee, args) catch return false;
+            return !pending(ctx);
+        }
+        ctx.vm.pending_arg_cells = cells[0..n];
+        defer ctx.vm.pending_arg_cells = &.{};
+        _ = callables.invokeRef(ctx.vm, callee, args) catch return false;
         return !pending(ctx);
     }
     _ = callables.invoke(ctx.vm, callee, &.{}) catch return false;

@@ -1640,6 +1640,10 @@ pub fn getIterator(ctx: *NativeContext, _: []const Value) RuntimeError!NativeRes
 const iter_ahead = "__pdo_ahead";
 const iter_key = "__pdo_key";
 
+fn dropAhead(ctx: *NativeContext, holder: *PhpObject) void {
+    if (holder.removeProperty(ctx.allocator, iter_ahead)) |old| ctx.vm.releaseValue(old);
+}
+
 fn iterFetchAhead(ctx: *NativeContext, obj: *PhpObject, holder: *PhpObject) RuntimeError!void {
     if (legacy.owns(obj)) {
         const row = try legacy.iterFetch(ctx, obj);
@@ -1647,7 +1651,7 @@ fn iterFetchAhead(ctx: *NativeContext, obj: *PhpObject, holder: *PhpObject) Runt
             try holder.set(ctx.allocator, iter_ahead, r);
             try holder.set(ctx.allocator, iter_key, .{ .int = holder.get(iter_key).toInt() + 1 });
         } else {
-            _ = holder.removeProperty(ctx.allocator, iter_ahead);
+            dropAhead(ctx, holder);
             try holder.set(ctx.allocator, iter_key, .{ .int = -1 });
         }
         return;
@@ -1656,7 +1660,7 @@ fn iterFetchAhead(ctx: *NativeContext, obj: *PhpObject, holder: *PhpObject) Runt
     var out: Value = .null;
     if (!try doFetch(ctx, stmt, driver.FETCH_USE_DEFAULT, driver.FETCH_ORI_NEXT, 0, null, &out)) {
         try handleStmtErr(ctx, stmt);
-        _ = holder.removeProperty(ctx.allocator, iter_ahead);
+        dropAhead(ctx, holder);
         try holder.set(ctx.allocator, iter_key, .{ .int = -1 });
         return;
     }
@@ -1693,7 +1697,7 @@ pub fn iterKey(holder: *PhpObject) Value {
 }
 
 pub fn iterNext(ctx: *NativeContext, obj: *PhpObject, holder: *PhpObject) RuntimeError!void {
-    _ = holder.removeProperty(ctx.allocator, iter_ahead);
+    dropAhead(ctx, holder);
     try iterFetchAhead(ctx, obj, holder);
 }
 
@@ -1734,7 +1738,8 @@ fn rowPropRead(ctx: *NativeContext, row: *PhpObject, name: []const u8) RuntimeEr
 
 fn rowGet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const row = thisObj(ctx) orelse return NativeResult.scalar(.null);
-    const name = if (args.len > 0 and args[0] == .string) args[0].string.bytes() else return NativeResult.scalar(.null);
+    const name = (try offsetName(ctx, if (args.len > 0) args[0] else .null)) orelse return error.RuntimeError;
+    defer ctx.allocator.free(name);
     const v = try rowPropRead(ctx, row, name);
     if (pending(ctx)) {
         dropValue(ctx.vm, v);
@@ -1767,7 +1772,8 @@ fn rowPropExists(ctx: *NativeContext, row: *PhpObject, name: []const u8, check_e
 
 fn rowIsset(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const row = thisObj(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const name = if (args.len > 0 and args[0] == .string) args[0].string.bytes() else return NativeResult.scalar(.{ .bool = false });
+    const name = (try offsetName(ctx, if (args.len > 0) args[0] else .null)) orelse return error.RuntimeError;
+    defer ctx.allocator.free(name);
     return NativeResult.scalar(.{ .bool = try rowPropExists(ctx, row, name, false) });
 }
 

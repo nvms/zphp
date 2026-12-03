@@ -548,8 +548,9 @@ fn authorizer(arg: ?*anyopaque, access_type: c_int, arg1: [*c]const u8, arg2: [*
     const H: *Handle = @ptrCast(@alignCast(arg));
     const vm = H.vm;
     if (open_basedir.setting(vm) != null and access_type == c.ATTACH) {
-        const name: []const u8 = if (arg1 != null) std.mem.span(@as([*:0]const u8, @ptrCast(arg1))) else "";
-        const safe = makeFilenameSafe(vm, name) catch return c.DENY;
+        // no file name (a bound parameter) is no safe one
+        if (arg1 == null) return c.DENY;
+        const safe = makeFilenameSafe(vm, std.mem.span(@as([*:0]const u8, @ptrCast(arg1)))) catch return c.DENY;
         if (safe) |s| vm.allocator.free(s) else return c.DENY;
     }
     // access is allowed when no callback is set
@@ -605,7 +606,7 @@ fn handleFactory(ctx: *NativeContext, dbh: *Dbh, options: ?*PhpArray) RuntimeErr
     defer dbh.methods = &methods;
 
     const filename = (try makeFilenameSafe(vm, dbh.data_source)) orelse {
-        if (!dbh_mod.pending(ctx)) try dbh_mod.throwError(ctx, "PDOException", "open_basedir prohibits opening {s}", .{dbh.data_source});
+        try dbh_mod.throwError(ctx, "PDOException", "open_basedir prohibits opening {s}", .{dbh.data_source});
         return false;
     };
     defer vm.allocator.free(filename);
