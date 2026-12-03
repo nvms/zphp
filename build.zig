@@ -483,7 +483,7 @@ fn addLibicu(b: *std.Build, mod: *std.Build.Module) void {
 // it through the C preprocessor lets libicu's rename macros (u_strFromUTF8 ->
 // u_strFromUTF8_77) be applied so the resulting object file links to the right
 // versioned symbols. zig's @cImport doesn't apply these renames, which is why
-// intl.zig declares the zphp_* symbols as plain externs instead of @cImport-ing
+// intl/icu.zig declares the zphp_* symbols as plain externs instead of @cImport-ing
 // libicu headers
 // vendored xxhash (single-header); compiled inline so xxh128 doesn't add a
 // system library dependency on every CI runner
