@@ -16,7 +16,7 @@ const network = @import("network.zig");
 const fs = @import("filesystem.zig");
 const se = @import("stream_errors.zig");
 const http = @import("http_wrapper.zig");
-const xp_ssl = @import("xp_ssl.zig");
+const xp_ssl = @import("openssl/xp_ssl.zig");
 const url_mod = @import("url.zig");
 const uri = @import("uri.zig");
 

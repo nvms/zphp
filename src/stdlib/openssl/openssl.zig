@@ -32,7 +32,7 @@ pub const OPENSSL_DONT_ZERO_PAD_KEY: i64 = 4;
 const err_buffer_size = 16;
 
 // the stream transports' default cipher list (xp_ssl.zig)
-pub const OPENSSL_DEFAULT_STREAM_CIPHERS = @import("../xp_ssl.zig").default_ciphers;
+pub const OPENSSL_DEFAULT_STREAM_CIPHERS = @import("xp_ssl.zig").default_ciphers;
 
 // php_openssl_errors: a ring of the codes ERR_get_error gave, kept as
 // php keeps them (int), so a system error's code reads back sign-extended

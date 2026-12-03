@@ -48,7 +48,7 @@ pub fn register(map: *@import("../runtime/vm.zig").NativeTable, allocator: std.m
         @import("openssl/openssl.zig").entries,
         @import("curl.zig").entries,
         @import("network.zig").entries,
-        @import("xp_ssl.zig").entries,
+        @import("openssl/xp_ssl.zig").entries,
         @import("simplexml.zig").entries,
         @import("intl/php_intl.zig").entries,
         @import("bcmath.zig").entries,

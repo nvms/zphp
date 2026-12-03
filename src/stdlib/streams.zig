@@ -18,7 +18,7 @@ const fs = @import("filesystem.zig");
 const filters = @import("stream_filters.zig");
 const user_streams = @import("user_streams.zig");
 const http = @import("http_wrapper.zig");
-const xp_ssl = @import("xp_ssl.zig");
+const xp_ssl = @import("openssl/xp_ssl.zig");
 
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 
@@ -96,7 +96,7 @@ pub const Stream = struct {
     // the Io\Poll\Watchers registered with this stream (io_poll.zig), told
     // when it closes
     poll_watchers: std.ArrayListUnmanaged(usize) = .empty,
-    // a tcp socket's TLS state (xp_ssl.zig), once it has any
+    // a tcp socket's TLS state (openssl/xp_ssl.zig), once it has any
     tls: ?*xp_ssl.Tls = null,
 
     pub fn buffered(self: *const Stream) usize {

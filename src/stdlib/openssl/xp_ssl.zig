@@ -6,22 +6,22 @@
 // SSL_write with php's blocking, timeout and error rules
 const std = @import("std");
 const c = @import("c_tls");
-const platform = @import("../platform.zig");
-const sys = @import("../sys.zig");
-const value_mod = @import("../runtime/value.zig");
+const platform = @import("../../platform.zig");
+const sys = @import("../../sys.zig");
+const value_mod = @import("../../runtime/value.zig");
 const Value = value_mod.Value;
 const PhpObject = value_mod.PhpObject;
 const PhpArray = value_mod.PhpArray;
-const vm_mod = @import("../runtime/vm.zig");
+const vm_mod = @import("../../runtime/vm.zig");
 const VM = vm_mod.VM;
 const NativeContext = vm_mod.NativeContext;
 const ClassDef = vm_mod.ClassDef;
-const NativeResult = @import("../runtime/native_result.zig").NativeResult;
-const se = @import("stream_errors.zig");
-const streams = @import("streams.zig");
-const fs = @import("filesystem.zig");
-const network = @import("network.zig");
-const open_basedir = @import("open_basedir.zig");
+const NativeResult = @import("../../runtime/native_result.zig").NativeResult;
+const se = @import("../stream_errors.zig");
+const streams = @import("../streams.zig");
+const fs = @import("../filesystem.zig");
+const network = @import("../network.zig");
+const open_basedir = @import("../open_basedir.zig");
 
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 
@@ -170,7 +170,7 @@ pub fn initSocket(ctx: *NativeContext, obj: *PhpObject, method: ?i64, resource: 
 // php_openssl_get_url_name: the host php_url_parse finds in the address,
 // trailing dots dropped
 fn urlName(resource: []const u8) RuntimeError!?[:0]u8 {
-    const u = @import("url.zig").parse(resource) orelse return null;
+    const u = @import("../url.zig").parse(resource) orelse return null;
     var host = u.host orelse return null;
     while (host.len > 0 and host[host.len - 1] == '.') host = host[0 .. host.len - 1];
     if (host.len == 0) return null;
@@ -206,7 +206,7 @@ fn contextOfStream(vm: *VM, obj: *PhpObject) ?*PhpObject {
 }
 
 fn option(context: ?*PhpObject, name: []const u8) ?Value {
-    const v = @import("http_wrapper.zig").contextOption(context, "ssl", name) orelse return null;
+    const v = @import("../http_wrapper.zig").contextOption(context, "ssl", name) orelse return null;
     return v;
 }
 
@@ -250,7 +250,7 @@ fn isHttpStream(obj: *PhpObject) bool {
 fn socketErrorText(buf: []u8) []const u8 {
     if (platform.is_windows) {
         const code = sys.ws2.WSAGetLastError();
-        return @import("filesystem_win.zig").systemMessage(buf, @intCast(code));
+        return @import("../filesystem_win.zig").systemMessage(buf, @intCast(code));
     } else return sys.errnoText();
 }
 
@@ -459,7 +459,7 @@ fn expandIpv6(buf: []u8, b: []const u8) []const u8 {
 }
 
 fn parseIpv6(text: []const u8) ?[16]u8 {
-    const addr = @import("../net.zig").Address.parseIp6(text, 0) catch return null;
+    const addr = @import("../../net.zig").Address.parseIp6(text, 0) catch return null;
     return addr.in6.sa.addr;
 }
 
@@ -537,7 +537,7 @@ fn matchesCommonName(ctx: *NativeContext, obj: *PhpObject, peer: *c.X509, subjec
 }
 
 fn fingerprintEqual(ctx: *NativeContext, obj: *PhpObject, peer: *c.X509, method: []const u8, expected: []const u8) RuntimeError!bool {
-    const fp = (try @import("openssl/backend_common.zig").x509Fingerprint(ctx, @ptrCast(peer), method, false, obj)) orelse return false;
+    const fp = (try @import("backend_common.zig").x509Fingerprint(ctx, @ptrCast(peer), method, false, obj)) orelse return false;
     defer fp.release();
     return std.ascii.eqlIgnoreCase(fp.bytes(), expected);
 }
@@ -672,7 +672,7 @@ fn loadStreamCafile(ctx: *NativeContext, obj: *PhpObject, store: ?*c.X509_STORE,
 }
 
 fn iniPath(vm: *VM, name: []const u8) ?[]const u8 {
-    const v = vm.ini_settings.get(name) orelse @import("../ini_config.zig").get(name) orelse return null;
+    const v = vm.ini_settings.get(name) orelse @import("../../ini_config.zig").get(name) orelse return null;
     return if (v.len == 0) null else v;
 }
 
@@ -1278,7 +1278,7 @@ fn initServerRenegLimit(ctx: *NativeContext, obj: *PhpObject, t: *Tls) void {
 fn capturePeerCerts(ctx: *NativeContext, t: *Tls, context: *PhpObject, peer: *c.X509) RuntimeError!bool {
     var captured = false;
     if (optionTrue(context, "capture_peer_cert")) {
-        const cert = try @import("openssl/openssl.zig").certificateObject(ctx, @ptrCast(peer));
+        const cert = try @import("openssl.zig").certificateObject(ctx, @ptrCast(peer));
         captured = true;
         try network.setContextOption(ctx, context, "ssl", "peer_certificate", .{ .object = cert });
     }
@@ -1291,7 +1291,7 @@ fn capturePeerCerts(ctx: *NativeContext, t: *Tls, context: *PhpObject, peer: *c.
             arr.retain();
             for (0..@intCast(count)) |i| {
                 const x: *c.X509 = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(chain), @intCast(i)).?));
-                const cert = try @import("openssl/openssl.zig").certificateObject(ctx, @ptrCast(c.X509_dup(x).?));
+                const cert = try @import("openssl.zig").certificateObject(ctx, @ptrCast(c.X509_dup(x).?));
                 try arr.append(ctx.allocator, .{ .object = cert });
             }
             try network.setContextOption(ctx, context, "ssl", "peer_certificate_chain", .{ .array = arr });
@@ -1552,7 +1552,7 @@ fn native_stream_socket_enable_crypto(ctx: *NativeContext, args: []const Value) 
     if (on) {
         var method: i64 = if (method_given) Value.toInt(args[2]) else 0;
         if (!method_given) {
-            const v = @import("http_wrapper.zig").contextOption(contextOfStream(ctx.vm, obj), "ssl", "crypto_method") orelse {
+            const v = @import("../http_wrapper.zig").contextOption(contextOfStream(ctx.vm, obj), "ssl", "crypto_method") orelse {
                 try ctx.vm.setPendingException("ValueError", "stream_socket_enable_crypto(): Argument #3 ($crypto_method) must be specified when enabling encryption");
                 return error.RuntimeError;
             };

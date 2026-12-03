@@ -532,7 +532,7 @@ pub fn asn1TimeToTimeT(ctx: *NativeContext, timestr: anytype) RuntimeError!i64 {
 // php_openssl_x509_fingerprint: the digest, raw or in lowercase hex. a
 // TLS stream's check warns on the stream, anything else names the function
 pub fn x509Fingerprint(ctx: *NativeContext, peer: *c.X509, method: []const u8, raw: bool, stream: ?*value_mod.PhpObject) RuntimeError!?Value.String {
-    const xp_ssl = @import("../xp_ssl.zig");
+    const xp_ssl = @import("xp_ssl.zig");
     const mdtype = v3.getEvpMdByName(try ctx.vm.transientZ(method)) orelse {
         if (stream) |obj| try xp_ssl.warn(ctx, obj, .Generic, "Unknown digest algorithm", .{}) else try warn(ctx, "Unknown digest algorithm", .{});
         return null;

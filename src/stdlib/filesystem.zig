@@ -3636,7 +3636,7 @@ fn closeHandle(ctx: *NativeContext, obj: *PhpObject) RuntimeError!bool {
             // then, so the output before it goes out first
             ctx.vm.flushOutputToStdout();
             // the TLS session ends before its socket
-            if (streams.get(obj)) |s| if (s.tls) |t| @import("xp_ssl.zig").shutdown(t);
+            if (streams.get(obj)) |s| if (s.tls) |t| @import("openssl/xp_ssl.zig").shutdown(t);
             platform.closeSocket(obj.get("__fd").int);
             // the ftp wrapper's stream_closer, once the data connection is gone
             // (php ignores what it returns)
@@ -4146,7 +4146,7 @@ fn stream_get_meta_data(ctx: *NativeContext, args: []const Value) RuntimeError!N
         for (s.meta.array.entries.items) |e| try result.set(ctx.allocator, e.key, e.value);
     } else {
         // the openssl transport reports its crypto first
-        if (s.tls) |t| try @import("xp_ssl.zig").metaData(ctx, t, result);
+        if (s.tls) |t| try @import("openssl/xp_ssl.zig").metaData(ctx, t, result);
         try result.set(ctx.allocator, key("timed_out"), .{ .bool = obj.get("__timed_out") == .bool and obj.get("__timed_out").bool });
         try result.set(ctx.allocator, key("blocked"), .{ .bool = !(blocking == .bool and !blocking.bool) });
         try result.set(ctx.allocator, key("eof"), .{ .bool = try streams.eof(ctx, obj) });

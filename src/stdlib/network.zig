@@ -14,7 +14,7 @@ const streams = @import("streams.zig");
 const user_streams = @import("user_streams.zig");
 const value_mod = @import("../runtime/value.zig");
 const Args = @import("string_ports.zig").Args;
-const xp_ssl = @import("xp_ssl.zig");
+const xp_ssl = @import("openssl/xp_ssl.zig");
 
 pub const entries = .{
     .{ "gethostbyname", native_gethostbyname },

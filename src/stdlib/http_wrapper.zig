@@ -642,7 +642,7 @@ fn proxyTunnel(ctx: *NativeContext, stream: *PhpObject, context: ?*PhpObject, re
         defer a.free(line);
         if (line.len == 0 or line[0] == '\n' or line[0] == '\r' or line[0] == 0) break;
     }
-    const xp_ssl = @import("xp_ssl.zig");
+    const xp_ssl = @import("openssl/xp_ssl.zig");
     if (try xp_ssl.cryptoSetup(ctx, stream, xp_ssl.SSLv23_CLIENT, null) < 0 or try xp_ssl.cryptoEnable(ctx, stream, true) < 0) {
         try user_streams.logErrorAt(ctx, options, .{ .code = .SslNotSupported, .wrapper = "http" }, "Cannot connect to HTTPS server through proxy", .{});
         _ = try fs.closeStream(ctx, stream);
