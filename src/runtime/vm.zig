@@ -245,7 +245,19 @@ pub const NativeContext = struct {
     fn writeCallerVar(self: *NativeContext, arg_index: usize, arg_count: usize, value: Value) void {
         const vm = self.vm;
         if (vm.pending_ref_args) |args| {
-            if (arg_index < args.len) args[arg_index] = value;
+            if (arg_index < args.len) {
+                // the running call holds its slot (as its arguments and as
+                // the native's copy of them) and lets go of whatever is there
+                // as it returns: those holds move to the new value, which
+                // outlives the call in the release queue for the caller's
+                // write-back
+                const old = args[arg_index];
+                VM.retainValue(value);
+                VM.stackRetain(value);
+                args[arg_index] = value;
+                vm.stackRelease(old);
+                vm.releaseCallArg(old);
+            }
         }
         if (vm.frame_count == 0) return;
         const arg_sources = vm.callerArgSources(arg_count);
