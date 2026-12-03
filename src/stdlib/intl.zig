@@ -12,6 +12,7 @@ const RuntimeError = error{ RuntimeError, OutOfMemory };
 const strings_mod = @import("strings.zig");
 const NativeResult = @import("../runtime/native_result.zig").NativeResult;
 const intl_error = @import("intl/intl_error.zig");
+const php_intl = @import("intl/php_intl.zig");
 
 // libicu uses preprocessor macros to rename its API per ABI version
 // (u_strFromUTF8 -> u_strFromUTF8_77 on linux distros). zig's @cImport doesn't
@@ -313,20 +314,17 @@ fn normalizerIsNormalized(ctx: *NativeContext, args: []const Value) RuntimeError
 
 // ---------------- Locale ----------------
 
+// intl_locale_get_default: intl.default_locale, else ICU's default
 fn localeGetDefault(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const def = zphp_uloc_getDefault();
-    return try NativeResult.copyString(ctx.allocator, def[0..cstrLen(def)]);
+    return try NativeResult.copyString(ctx.allocator, try php_intl.localeGetDefault(ctx.vm));
 }
 
-fn localeSetDefault(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    var buf: [256]u8 = undefined;
-    const n = @min(args[0].string.bytes().len, buf.len - 1);
-    @memcpy(buf[0..n], args[0].string.bytes()[0..n]);
-    buf[n] = 0;
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_uloc_setDefault(@ptrCast(&buf), &status);
-    return NativeResult.scalar(.{ .bool = status <= U_ZERO_ERROR });
+// locale_set_default sets intl.default_locale (ICU's default for "")
+fn localeSetDefault(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const name = try php_intl.Call.init(ctx, args).zpp().path(0, "locale");
+    const value = if (name.len == 0) std.mem.span(zphp_uloc_getDefault()) else name;
+    _ = try ctx.vm.setIni("intl.default_locale", value);
+    return NativeResult.scalar(.{ .bool = true });
 }
 
 // php 8.5: whether a locale's script is written right to left; "" is the
