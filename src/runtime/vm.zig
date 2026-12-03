@@ -2081,26 +2081,31 @@ pub const VM = struct {
         _ = pc.remove(proc);
     }
 
-    // reap every still-live child. an un-reaped pid is SIGKILL'd + waited (one
-    // waitpid per pid - again would ECHILD->unreachable); on windows the
-    // process handle is terminated, waited, and closed. then any parent-side
-    // pipe fd the script never fclose'd is closed. runs at reset (before
-    // freeHeapItems) and deinit; clears the map after
+    // php's proc_open_rsrc_dtor for every process resource still open when a
+    // request ends: its pipes are closed and the child is waited for without
+    // blocking, never killed (a script that wants it gone terminates it).
+    // children still running are retried at each later reset, so serve keeps
+    // no zombies. runs at reset (before freeHeapItems frees the proc objects
+    // the map is keyed by) and deinit
     fn reapProcChildren(self: *VM) void {
-        if (!platform.is_windows) for (self.proc_orphans.items) |pid| {
-            _ = sys.waitpid(pid, std.posix.W.NOHANG);
-        };
-        self.proc_orphans.clearAndFree(self.allocator);
+        if (!platform.is_windows) {
+            var kept: usize = 0;
+            for (self.proc_orphans.items) |pid| {
+                if (stillRunning(pid)) {
+                    self.proc_orphans.items[kept] = pid;
+                    kept += 1;
+                }
+            }
+            self.proc_orphans.shrinkRetainingCapacity(kept);
+        }
         const pc = self.proc_children orelse return;
         var it = pc.valueIterator();
         while (it.next()) |entry| {
             if (platform.is_windows) {
-                reapWindowsChild(entry);
+                closeWindowsChild(entry);
             } else {
-                if (!entry.reaped) {
-                    std.posix.kill(entry.pid, std.posix.SIG.KILL) catch {};
-                    _ = sys.waitpid(entry.pid, 0);
-                }
+                if (!entry.reaped and stillRunning(entry.pid))
+                    self.proc_orphans.append(self.allocator, entry.pid) catch {};
                 for (entry.pipe_fds.items) |*pipe| pipe.close();
             }
             entry.pipe_fds.deinit(self.allocator);
@@ -2108,15 +2113,21 @@ pub const VM = struct {
         pc.clearRetainingCapacity();
     }
 
-    fn reapWindowsChild(entry: *ProcChild) void {
+    // a non-blocking wait that reaps an exited child; false too once the pid
+    // is no child of ours (the script waited it with pcntl_waitpid)
+    fn stillRunning(pid: platform.Pid) bool {
+        var status: c_int = 0;
+        while (true) {
+            const rc = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
+            if (rc == -1 and std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
+            return rc == 0;
+        }
+    }
+
+    fn closeWindowsChild(entry: *ProcChild) void {
         const win32 = @import("../win32.zig");
         if (entry.process != 0) {
-            const handle: win32.HANDLE = @ptrFromInt(entry.process);
-            if (!entry.reaped) {
-                _ = win32.TerminateProcess(handle, 255);
-                _ = win32.WaitForSingleObject(handle, win32.INFINITE);
-            }
-            _ = win32.CloseHandle(handle);
+            _ = win32.CloseHandle(@ptrFromInt(entry.process));
             entry.process = 0;
         }
         for (entry.pipe_fds.items) |*pipe| pipe.close();
@@ -4615,6 +4626,7 @@ pub const VM = struct {
             self.allocator.destroy(pc);
             self.proc_children = null;
         }
+        self.proc_orphans.deinit(self.allocator);
         self.generators.deinit(self.untracked);
         self.fibers.deinit(self.untracked);
         self.ref_cells.deinit(self.untracked);
