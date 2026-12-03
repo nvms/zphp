@@ -395,7 +395,8 @@ pub const entries = [_]Entry{
     @import("dateformat.zig").entries ++
     @import("collator.zig").entries ++
     @import("locale_methods.zig").entries ++
-    @import("formatter.zig").entries;
+    @import("formatter.zig").entries ++
+    @import("msgformat.zig").entries;
 
 // ---------------------------------------------------------------- registration
 
@@ -424,6 +425,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("collator_class.zig").register(vm, a);
     try @import("locale_class.zig").register(vm, a);
     try @import("formatter_class.zig").register(vm, a);
+    try @import("msgformat_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
@@ -438,6 +440,7 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .intl_iterator => _ = @import("common_enum.zig").cleanup(obj),
             .collator => _ = @import("collator_class.zig").cleanup(obj),
             .number_formatter => _ = @import("formatter_class.zig").cleanup(obj),
+            .intl_message_formatter => _ = @import("msgformat_class.zig").cleanup(obj),
             else => {},
         }
     }

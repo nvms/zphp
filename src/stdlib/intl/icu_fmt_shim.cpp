@@ -18,6 +18,7 @@
 #include <unicode/numfmt.h>
 #include <unicode/parsepos.h>
 #include <unicode/rbnf.h>
+#include <unicode/smpdtfmt.h>
 #include <unicode/timezone.h>
 #include <unicode/umsg.h>
 #include <unicode/unistr.h>
@@ -295,6 +296,16 @@ zphp_ustr *zphp_mf_part_substring(const UMessageFormat *f, int32_t i) {
     return new UnicodeString(mp.getSubstring(mp.getPart(i)));
 }
 
+// php's dynamic_cast to DateFormat: ICU's own class ids, since RTTI
+// doesn't cross from the libstdc++-built library to this libc++ object. the
+// date formats MessageFormat makes are SimpleDateFormats
+static DateFormat *asDateFormat(const icu::Format *f) {
+    if (f != nullptr && f->getDynamicClassID() == icu::SimpleDateFormat::getStaticClassID()) {
+        return static_cast<DateFormat *>(const_cast<icu::Format *>(f));
+    }
+    return nullptr;
+}
+
 // umsg_set_timezone's walk: -1 when getFormats has no array, else how many
 // subformats are date formats
 int32_t zphp_mf_date_format_count(const UMessageFormat *f) {
@@ -303,7 +314,7 @@ int32_t zphp_mf_date_format_count(const UMessageFormat *f) {
     if (formats == nullptr) return -1;
     int32_t n = 0;
     for (int32_t i = 0; i < count; i++) {
-        if (dynamic_cast<const DateFormat *>(formats[i]) != nullptr) n++;
+        if (asDateFormat(formats[i]) != nullptr) n++;
     }
     return n;
 }
@@ -313,7 +324,7 @@ void zphp_mf_adopt_time_zone(UMessageFormat *f, const TimeZone *tz) {
     const icu::Format **formats = ((MessageFormat *)f)->getFormats(count);
     if (formats == nullptr) return;
     for (int32_t i = 0; i < count; i++) {
-        DateFormat *df = dynamic_cast<DateFormat *>(const_cast<icu::Format *>(formats[i]));
+        DateFormat *df = asDateFormat(formats[i]);
         if (df != nullptr) df->adoptTimeZone(tz->clone());
     }
 }

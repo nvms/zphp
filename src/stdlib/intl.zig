@@ -77,28 +77,6 @@ extern fn zphp_udat_parse(f: *const UDateFormat, text: [*]const UChar, textLen: 
 extern fn zphp_udat_applyPattern(f: *UDateFormat, localized: u8, pattern: [*]const UChar, patternLen: i32) void;
 extern fn zphp_udat_toPattern(f: *const UDateFormat, localized: u8, result: [*]UChar, resultLen: i32, err: *UErrorCode) i32;
 
-// MessageFormat lives in ICU's C++ API (the C entry points are variadic).
-// icu_msg_shim.cpp wraps the named-args and positional-args formatters
-// behind a stable C ABI. ArgEntry must match the C++ struct byte-for-byte
-const ArgEntry = extern struct {
-    type: i32,
-    _pad: u32 = 0,
-    ival: i64,
-    dval: f64,
-    sval: ?[*]const UChar,
-    slen: i32,
-    _pad2: u32 = 0,
-    name: ?[*]const UChar,
-    name_len: i32,
-    _pad3: u32 = 0,
-};
-const ARG_INT: i32 = 0;
-const ARG_DOUBLE: i32 = 1;
-const ARG_STRING: i32 = 2;
-
-extern fn zphp_msgfmt_format(locale: [*:0]const u8, pattern: [*]const UChar, pat_len: i32, args: [*]const ArgEntry, arg_count: i32, result: [*]UChar, result_cap: i32, err: *UErrorCode) i32;
-extern fn zphp_msgfmt_format_positional(locale: [*:0]const u8, pattern: [*]const UChar, pat_len: i32, args: [*]const ArgEntry, arg_count: i32, result: [*]UChar, result_cap: i32, err: *UErrorCode) i32;
-
 const UIDNA = opaque {};
 const UCalendar = opaque {};
 
@@ -375,138 +353,6 @@ fn idnToUtf8(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult
     return idnConvert(ctx, args, false);
 }
 
-// ---------------- MessageFormatter ----------------
-
-fn buildArgEntries(ctx: *NativeContext, arr: *PhpArray, owned_u16: *std.ArrayListUnmanaged([]u16)) ![]ArgEntry {
-    const out = try ctx.allocator.alloc(ArgEntry, arr.entries.items.len);
-    for (arr.entries.items, 0..) |e, i| {
-        var ent = ArgEntry{ .type = ARG_STRING, .ival = 0, .dval = 0, .sval = null, .slen = 0, .name = null, .name_len = 0 };
-
-        if (e.key == .string) {
-            const name_u16 = try utf8ToU16(ctx, e.key.string.bytes());
-            try owned_u16.append(ctx.allocator, name_u16);
-            ent.name = name_u16.ptr;
-            ent.name_len = @intCast(name_u16.len);
-        }
-
-        switch (e.value) {
-            .int => |n| {
-                ent.type = ARG_INT;
-                ent.ival = n;
-            },
-            .float => |f| {
-                ent.type = ARG_DOUBLE;
-                ent.dval = f;
-            },
-            .string => |s| {
-                ent.type = ARG_STRING;
-                const u16s = try utf8ToU16(ctx, s.bytes());
-                try owned_u16.append(ctx.allocator, u16s);
-                ent.sval = u16s.ptr;
-                ent.slen = @intCast(u16s.len);
-            },
-            .bool => |b| {
-                ent.type = ARG_INT;
-                ent.ival = if (b) 1 else 0;
-            },
-            else => {
-                ent.type = ARG_STRING;
-                const u16s = try utf8ToU16(ctx, "");
-                try owned_u16.append(ctx.allocator, u16s);
-                ent.sval = u16s.ptr;
-                ent.slen = 0;
-            },
-        }
-        out[i] = ent;
-    }
-    return out;
-}
-
-fn msgFormatCommon(ctx: *NativeContext, locale: []const u8, pattern: []const u8, args_val: Value) RuntimeError!NativeResult {
-    if (args_val != .array) return NativeResult.scalar(.{ .bool = false });
-    const arr = args_val.array;
-
-    const loc_z = try localeZ(ctx, locale);
-    const pat_u16 = try utf8ToU16(ctx, pattern);
-    defer ctx.allocator.free(pat_u16);
-
-    var owned_u16 = std.ArrayListUnmanaged([]u16).empty;
-    defer {
-        for (owned_u16.items) |b| ctx.allocator.free(b);
-        owned_u16.deinit(ctx.allocator);
-    }
-
-    const arg_entries = try buildArgEntries(ctx, arr, &owned_u16);
-    defer ctx.allocator.free(arg_entries);
-
-    var any_named = false;
-    for (arr.entries.items) |e| if (e.key == .string) {
-        any_named = true;
-        break;
-    };
-
-    var status: UErrorCode = U_ZERO_ERROR;
-    var buf: [4096]UChar = undefined;
-    const n = if (any_named)
-        zphp_msgfmt_format(loc_z.ptr, pat_u16.ptr, @intCast(pat_u16.len), arg_entries.ptr, @intCast(arg_entries.len), &buf, @intCast(buf.len), &status)
-    else
-        zphp_msgfmt_format_positional(loc_z.ptr, pat_u16.ptr, @intCast(pat_u16.len), arg_entries.ptr, @intCast(arg_entries.len), &buf, @intCast(buf.len), &status);
-
-    if (status > U_ZERO_ERROR or n < 0) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(n)]);
-}
-
-fn mfConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.null);
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
-    try obj.set(ctx.allocator, "__locale", .{ .string = args[0].string });
-    try obj.set(ctx.allocator, "__pattern", .{ .string = args[1].string });
-    return NativeResult.scalar(.null);
-}
-
-fn mfCreate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = try ctx.createObject("MessageFormatter");
-    try obj.set(ctx.allocator, "__locale", .{ .string = args[0].string });
-    try obj.set(ctx.allocator, "__pattern", .{ .string = args[1].string });
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn mfFormat(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const loc = obj.get("__locale");
-    const pat = obj.get("__pattern");
-    if (loc != .string or pat != .string) return NativeResult.scalar(.{ .bool = false });
-    return msgFormatCommon(ctx, loc.string.bytes(), pat.string.bytes(), args[0]);
-}
-
-fn mfFormatMessage(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 3 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    return msgFormatCommon(ctx, args[0].string.bytes(), args[1].string.bytes(), args[2]);
-}
-
-fn mfGetPattern(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return try NativeResult.copyString(ctx.allocator, "");
-    const v = obj.get("__pattern");
-    if (v == .string) return NativeResult.share(v);
-    return try NativeResult.copyString(ctx.allocator, "");
-}
-
-fn mfSetPattern(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    try obj.set(ctx.allocator, "__pattern", .{ .string = args[0].string });
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn mfGetLocale(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return try NativeResult.copyString(ctx.allocator, "");
-    const v = obj.get("__locale");
-    if (v == .string) return NativeResult.share(v);
-    return try NativeResult.copyString(ctx.allocator, "");
-}
-
 // ---------------- IntlBreakIterator ----------------
 
 fn getBrk(obj: *const PhpObject) ?*ZphpBrk {
@@ -710,8 +556,6 @@ pub const entries = .{
     .{ "idn_to_utf8", intlWrap(idnToUtf8) },
     .{ "transliterator_transliterate", intlWrap(transliteratorTransliterate) },
     .{ "transliterator_create", intlWrap(transCreateStatic) },
-    .{ "msgfmt_create", intlWrap(mfCreate) },
-    .{ "msgfmt_format_message", intlWrap(mfFormatMessage) },
     .{ "grapheme_strlen", intlWrapFailing(graphemeStrlen, .null) },
     .{ "grapheme_substr", intlWrap(graphemeSubstr) },
     .{ "grapheme_strpos", intlWrap(graphemeStrpos) },
@@ -1263,7 +1107,6 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try registerNormalizerClass(vm, a);
     try registerTransliteratorClass(vm, a);
     try registerListFormatterClass(vm, a);
-    try registerMessageFormatterClass(vm, a);
     try registerBreakIteratorClass(vm, a);
     try @import("intlchar.zig").register(vm, a);
 }
@@ -1331,25 +1174,6 @@ fn registerBreakIteratorClass(vm: *VM, a: Allocator) !void {
         try vm.native_fns.put(a, cls_name ++ "::getRuleStatus", intlWrap(brkGetRuleStatus));
         try vm.native_fns.put(a, cls_name ++ "::getLocale", intlWrap(brkGetLocale));
     }
-}
-
-fn registerMessageFormatterClass(vm: *VM, a: Allocator) !void {
-    var def = ClassDef{ .name = "MessageFormatter" };
-    try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 2 });
-    try def.methods.put(a, "create", .{ .name = "create", .arity = 2, .is_static = true });
-    try def.methods.put(a, "format", .{ .name = "format", .arity = 1 });
-    try def.methods.put(a, "formatMessage", .{ .name = "formatMessage", .arity = 3, .is_static = true });
-    try def.methods.put(a, "getPattern", .{ .name = "getPattern", .arity = 0 });
-    try def.methods.put(a, "setPattern", .{ .name = "setPattern", .arity = 1 });
-    try def.methods.put(a, "getLocale", .{ .name = "getLocale", .arity = 0 });
-    try vm.classes.put(a, "MessageFormatter", def);
-    try vm.native_fns.put(a, "MessageFormatter::__construct", intlWrap(mfConstruct));
-    try vm.native_fns.put(a, "MessageFormatter::create", intlWrap(mfCreate));
-    try vm.native_fns.put(a, "MessageFormatter::format", intlWrap(mfFormat));
-    try vm.native_fns.put(a, "MessageFormatter::formatMessage", intlWrap(mfFormatMessage));
-    try vm.native_fns.put(a, "MessageFormatter::getPattern", intlWrap(mfGetPattern));
-    try vm.native_fns.put(a, "MessageFormatter::setPattern", intlWrap(mfSetPattern));
-    try vm.native_fns.put(a, "MessageFormatter::getLocale", intlWrap(mfGetLocale));
 }
 
 fn registerNormalizerClass(vm: *VM, a: Allocator) !void {

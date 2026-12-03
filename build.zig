@@ -514,8 +514,8 @@ fn addIcuShim(b: *std.Build, mod: *std.Build.Module) void {
         .flags = flags.items,
     });
 
-    // MessageFormat shim is C++ since ICU's named-arg MessageFormat is only
-    // exposed in the C++ API. link libc++ once for the whole module
+    // intl's C++ shims (ICU's C++ API); link libc++ once for the whole
+    // module
     var cpp_flags = std.ArrayList([]const u8).empty;
     defer cpp_flags.deinit(b.allocator);
     cpp_flags.append(b.allocator, "-std=c++17") catch {};
@@ -523,10 +523,6 @@ fn addIcuShim(b: *std.Build, mod: *std.Build.Module) void {
         const flag = std.fmt.allocPrint(b.allocator, "-I{s}", .{inc}) catch return;
         cpp_flags.append(b.allocator, flag) catch {};
     }
-    mod.addCSourceFile(.{
-        .file = b.path("src/stdlib/icu_msg_shim.cpp"),
-        .flags = cpp_flags.items,
-    });
     // intl's date stack (calendar, time zone, date format) is ICU's C++ API
     mod.addCSourceFile(.{
         .file = b.path("src/stdlib/intl/icu_date_shim.cpp"),
