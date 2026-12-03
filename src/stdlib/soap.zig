@@ -20,6 +20,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
         try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 2 });
         try def.methods.put(a, "__soapCall", .{ .name = "__soapCall", .arity = 5 });
         try def.methods.put(a, "__call", .{ .name = "__call", .arity = 2 });
+        try def.methods.put(a, "__doRequest", .{ .name = "__doRequest", .arity = 6 });
         try def.methods.put(a, "__getLastRequest", .{ .name = "__getLastRequest", .arity = 0 });
         try def.methods.put(a, "__getLastResponse", .{ .name = "__getLastResponse", .arity = 0 });
         try def.methods.put(a, "__getLastRequestHeaders", .{ .name = "__getLastRequestHeaders", .arity = 0 });
@@ -33,6 +34,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
         try vm.classes.put(a, "SoapClient", def);
         try vm.native_fns.put(a, "SoapClient::__construct", soapClientConstruct);
         try vm.native_fns.put(a, "SoapClient::__soapCall", soapClientCall);
+        try vm.native_fns.put(a, "SoapClient::__doRequest", soapClientDoRequest);
         try vm.native_fns.put(a, "SoapClient::__call", soapClientMagicCall);
         try vm.native_fns.put(a, "SoapClient::__getLastRequest", soapClientGetLastRequest);
         try vm.native_fns.put(a, "SoapClient::__getLastResponse", soapClientGetLastResponse);
@@ -557,7 +559,23 @@ fn parseSoapResponse(ctx: *NativeContext, xml: []const u8) RuntimeError!NativeRe
     return try NativeResult.copyString(ctx.allocator, text);
 }
 
+// with the exceptions option false, a fault is the call's result and the
+// client's __soap_fault instead of being thrown
 fn soapClientCall(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const result = try soapCall(ctx, args);
+    const exc = ctx.vm.pending_exception orelse return result;
+    const obj = getThis(ctx) orelse return error.RuntimeError;
+    if (exc != .object or !ctx.vm.isInstanceOf(exc.object.class_name, "SoapFault")) return error.RuntimeError;
+    const opts = obj.get("__options");
+    const exceptions = if (opts == .array) getOpt(opts.array, "exceptions") else Value.null;
+    if (exceptions == .null or exceptions.isTruthy()) return error.RuntimeError;
+    const fault = ctx.vm.takePending().?;
+    try obj.set(ctx.allocator, "__soap_fault", fault);
+    ctx.vm.stackRelease(fault);
+    return NativeResult.borrowed(fault);
+}
+
+fn soapCall(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
     if (args.len < 2 or args[0] != .string or args[1] != .array) return NativeResult.scalar(.null);
     const method = args[0].string.bytes();
@@ -583,17 +601,47 @@ fn soapClientCall(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
 
     try obj.setCopiedString(ctx.allocator, "__last_request", envelope);
 
-    const resp = httpPostSoap(ctx.allocator, location, action, envelope) catch {
-        try ctx.vm.setPendingException("SoapFault", "SOAP HTTP request failed");
+    // php's do_request: the transport is $this->__doRequest(), which a
+    // subclass may replace
+    const version = obj.get("__soap_version");
+    try obj.set(ctx.allocator, "__transport_fault", .null);
+    const request_str = try Value.String.create(ctx.allocator, envelope);
+    defer request_str.release();
+    const location_str = try Value.String.create(ctx.allocator, location);
+    defer location_str.release();
+    const action_str = try Value.String.create(ctx.allocator, action);
+    defer action_str.release();
+    const response = try ctx.vm.callMethod(obj, "__doRequest", &.{
+        .{ .string = request_str },
+        .{ .string = location_str },
+        .{ .string = action_str },
+        .{ .int = if (version == .int) version.int else 1 },
+        .{ .bool = false },
+    });
+    if (ctx.vm.pending_exception != null) return error.RuntimeError;
+    if (response != .string) {
+        const fault = obj.get("__transport_fault");
+        try ctx.vm.setPendingException("SoapFault", if (fault == .string) fault.string.bytes() else "SoapClient::__doRequest() returned non string value");
         return NativeResult.scalar(.{ .bool = false });
+    }
+    try obj.setCopiedString(ctx.allocator, "__last_response", response.string.bytes());
+    return try parseSoapResponse(ctx, response.string.bytes());
+}
+
+// SoapClient::__doRequest: the HTTP transport, null when the request fails
+fn soapClientDoRequest(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
+    if (args.len < 4 or args[0] != .string or args[1] != .string or args[2] != .string) return NativeResult.scalar(.null);
+    const one_way = args.len > 4 and args[4].isTruthy();
+    const resp = httpPostSoap(ctx.allocator, args[1].string.bytes(), args[2].string.bytes(), args[0].string.bytes()) catch {
+        try obj.setCopiedString(ctx.allocator, "__transport_fault", "SOAP HTTP request failed");
+        return NativeResult.scalar(.null);
     };
     defer ctx.allocator.free(resp.body);
     defer ctx.allocator.free(resp.headers);
-
-    try obj.setCopiedString(ctx.allocator, "__last_response", resp.body);
     try obj.setCopiedString(ctx.allocator, "__last_response_headers", resp.headers);
-
-    return try parseSoapResponse(ctx, resp.body);
+    if (one_way) return try NativeResult.copyString(ctx.allocator, "");
+    return try NativeResult.copyString(ctx.allocator, resp.body);
 }
 
 fn soapClientMagicCall(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
