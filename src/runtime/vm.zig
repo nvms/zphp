@@ -764,6 +764,10 @@ pub const ClassDef = struct {
     construct_refusal_class: []const u8 = "Error",
     // an internal class php refuses to clone though it holds no native handle
     uncloneable: bool = false,
+    // php's compare handler is zend_objects_not_comparable (handle classes):
+    // two different instances, or one against anything past null and bool,
+    // compare as uncomparable (1). subclasses inherit it with create_object
+    uncomparable: bool = false,
     native_cleanup: ?*const fn (*PhpObject) bool = null,
     // the part of php's free_obj that runs before the property table goes
     // (zend_object_std_dtor): SplFixedArray's elements
@@ -3327,6 +3331,13 @@ pub const VM = struct {
         }) |name| {
             if (vm.classes.getPtr(name)) |cls| cls.uncloneable = true;
         }
+        // the internal classes whose compare handler is
+        // zend_objects_not_comparable
+        for ([_][]const u8{
+            "AddressInfo", "CurlHandle", "CurlMultiHandle", "CurlShareHandle", "CurlSharePersistentHandle", "DeflateContext", "Directory", "GdImage", "InflateContext", "LDAP\\Connection", "LDAP\\Result", "LDAP\\ResultEntry", "OpenSSLAsymmetricKey", "OpenSSLCertificate", "OpenSSLCertificateSigningRequest", "PDO", "PDORow", "PDOStatement", "PgSql\\Connection", "PgSql\\Lob", "PgSql\\Result", "Shmop", "Socket", "SysvMessageQueue", "SysvSemaphore", "SysvSharedMemory", "XMLParser", "Dba\\Connection", "Odbc\\Connection", "Odbc\\Result", "Soap\\Url", "Soap\\Sdl", "EnchantBroker", "EnchantDictionary", "Openssl\\Session",
+        }) |name| {
+            if (vm.classes.getPtr(name)) |cls| cls.uncomparable = true;
+        }
         // the internal classes only their functions instantiate
         for ([_][2][]const u8{
             .{ "Directory", "Cannot directly construct Directory, use dir() instead" },
@@ -5179,6 +5190,7 @@ pub const VM = struct {
     // rejects falls back to the ordinary object comparison
     fn objectCompareHook(ctx: *anyopaque, a: Value, b: Value) ?i64 {
         const self: *VM = @ptrCast(@alignCast(ctx));
+        if (self.uncomparableOrder(a, b)) |order| return order;
         const native = (a == .object and a.object.native.kind != .none) or (b == .object and b.object.native.kind != .none);
         if (!native) {
             // zend_std_compare_objects: an object with __toString against a
@@ -20726,6 +20738,36 @@ pub const VM = struct {
         return false;
     }
 
+    // a class or an ancestor compares through zend_objects_not_comparable
+    fn classUncomparable(self: *VM, class_name: []const u8) bool {
+        var current: ?[]const u8 = class_name;
+        var depth: usize = 0;
+        while (current) |name| : (depth += 1) {
+            if (depth > 64) return false;
+            const cls = self.classes.getPtr(name) orelse return false;
+            if (cls.uncomparable) return true;
+            current = cls.parent;
+        }
+        return false;
+    }
+
+    // zend_compare with an enum case or an uncomparable handle object on
+    // either side: past the null and bool pairs it settles first, the
+    // handler (or zend_std_compare_objects across classes) says
+    // ZEND_UNCOMPARABLE without converting anything
+    fn uncomparableOrder(self: *VM, a: Value, b: Value) ?i64 {
+        if (a == .object and b == .object) {
+            if (a.object == b.object) return 0;
+            if (a.object.enum_case or b.object.enum_case or self.classUncomparable(a.object.class_name) or self.classUncomparable(b.object.class_name)) return 1;
+            return null;
+        }
+        const obj = if (a == .object) a.object else if (b == .object) b.object else return null;
+        const other = if (a == .object) b else a;
+        if (other == .null or other == .undef or other == .bool) return null;
+        if (obj.enum_case or self.classUncomparable(obj.class_name)) return 1;
+        return null;
+    }
+
     // ZEND_CLONE: a copy of the object (refcount taken) with __clone run on
     // it, in the running scope; an error is left pending
     pub fn cloneValue(self: *VM, val: Value) RuntimeError!Value {
@@ -28924,9 +28966,9 @@ pub const VM = struct {
     // scalar is cast (zend_std_compare_objects), where a failed cast to a
     // number is a notice and 1
     fn compareObjectOperands(self: *VM, a: Value, b: Value) RuntimeError!?i64 {
+        if (self.uncomparableOrder(a, b)) |order| return order;
         if (a == .object and b == .object) {
             if (a.object == b.object) return 0;
-            if (self.isEnumObject(a.object) or self.isEnumObject(b.object)) return 1;
             // zend_std_compare_objects reads a lazy object's property table,
             // which initializes it: the second operand's first, as php's
             // build evaluates the two reads; a proxy compares as its instance
@@ -28951,10 +28993,6 @@ pub const VM = struct {
         const obj = if (object_lhs) a.object else b.object;
         const other = if (object_lhs) b else a;
         const sign: i64 = if (object_lhs) 1 else -1;
-        // an enum's compare handler is zend_objects_not_comparable: past the
-        // null and bool pairs zend_compare settles first, it is
-        // uncomparable (1) either way round, without converting
-        if (obj.enum_case and other != .null and other != .undef and other != .bool) return 1;
         switch (other) {
             .null, .undef => return sign,
             .bool => {
@@ -28973,10 +29011,6 @@ pub const VM = struct {
             .string => return if (obj.native.kind != .none or self.hasMethod(obj.class_name, "__toString")) null else sign,
             else => return null,
         }
-    }
-
-    fn isEnumObject(_: *VM, obj: *PhpObject) bool {
-        return obj.enum_case;
     }
 
     fn compareWithStringableInner(self: *VM, a: Value, b: Value) RuntimeError!i64 {
