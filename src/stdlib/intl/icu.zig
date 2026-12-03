@@ -323,7 +323,7 @@ pub extern fn zphp_icu_uenum_close(e: *UEnumeration) void;
 
 // converters
 pub const UConverter = opaque {};
-pub extern fn zphp_icu_ucnv_open(name: [*:0]const u8, status: *UErrorCode) ?*UConverter;
+pub extern fn zphp_icu_ucnv_open(name: ?[*:0]const u8, status: *UErrorCode) ?*UConverter;
 pub extern fn zphp_icu_ucnv_close(cnv: *UConverter) void;
 pub extern fn zphp_icu_ucnv_getName(cnv: *const UConverter, status: *UErrorCode) ?[*:0]const u8;
 pub extern fn zphp_icu_ucnv_getType(cnv: *const UConverter) i32;

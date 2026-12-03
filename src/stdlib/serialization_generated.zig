@@ -101,6 +101,7 @@ pub const classes = std.StaticStringMap(Rule).initComptime(.{
     .{ "Spoofchecker", Rule.always },
     .{ "StreamPollHandle", Rule.always },
     .{ "Transliterator", Rule.always },
+    .{ "UConverter", Rule.always },
     .{ "WeakMap", Rule.always },
     .{ "WeakReference", Rule.always },
     .{ "XMLParser", Rule.always },

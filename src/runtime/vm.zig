@@ -772,10 +772,19 @@ pub const ClassDef = struct {
     // runs for every object in handle order: the SPL file objects close
     // their streams there, before a later object's destructor uses them
     native_dtor: ?*const fn (*VM, *PhpObject) void = null,
+    // the part of php's free_obj that calls back into php (UConverter's
+    // close callbacks reach the object's own methods): runs once the object
+    // is unreachable, before its native state and properties go, and in the
+    // shutdown sweep; must be safe to run twice
+    native_release: ?*const fn (*VM, *PhpObject) void = null,
     // completes `clone` after the properties are copied: a native handle, or
     // state a built-in class keeps in its properties. a class with a handle
     // and no hook is uncloneable, like php's handle classes
     native_clone: ?*const fn (*VM, *PhpObject, *PhpObject) bool = null,
+    // a clone handler whose work comes before zend_objects_clone_members:
+    // what it makes php code do to the original shows in the copy
+    // (UConverter's clone callbacks)
+    native_clone_before_members: ?*const fn (*VM, *PhpObject, *PhpObject) bool = null,
     // php's get_method handler of the classes that refuse every method call
     // on an object their constructor never set up (RecursiveIteratorIterator,
     // SplFileObject, GlobIterator): the Error's message (the vm's allocation),
@@ -3043,6 +3052,7 @@ pub const VM = struct {
         cleanup: ?*const fn (*PhpObject) bool = null,
         free: ?*const fn (*VM, *PhpObject) void = null,
         dtor: ?*const fn (*VM, *PhpObject) void = null,
+        release: ?*const fn (*VM, *PhpObject) void = null,
     };
 
     fn nativeHooks(self: *VM, class_name: []const u8) NativeHooks {
@@ -3053,6 +3063,7 @@ pub const VM = struct {
             if (hooks.cleanup == null) hooks.cleanup = class.native_cleanup;
             if (hooks.free == null) hooks.free = class.native_free;
             if (hooks.dtor == null) hooks.dtor = class.native_dtor;
+            if (hooks.release == null) hooks.release = class.native_release;
             current = class.parent;
         }
         return hooks;
@@ -5579,6 +5590,7 @@ pub const VM = struct {
                     };
                 }
                 if (self.nativeHooks(obj.class_name).dtor) |dtor| dtor(self, obj);
+                if (self.nativeHooks(obj.class_name).release) |release| self.runNativeRelease(obj, release);
             }
             if (round == 0) while (next_waiting < waiting.items.len) : (next_waiting += 1) self.destroyAtShutdown(waiting.items[next_waiting]);
             if (self.pending_exception != null and self.destructors_after_shutdown) break;
@@ -20765,6 +20777,10 @@ pub const VM = struct {
                 return error.RuntimeError;
             };
             const copy = try self.allocObject(.{ .class_name = src.class_name });
+            if (self.classHook(src.class_name, "native_clone_before_members")) |hook| if (!hook(self, src, copy)) {
+                if (self.pending_exception == null) try self.setUncloneable(src.class_name);
+                return error.RuntimeError;
+            };
             if (src.slots) |src_slots| {
                 const new_slots = try self.allocator.alloc(Value, src_slots.len);
                 for (src_slots, 0..) |sv, i| {
@@ -35573,6 +35589,11 @@ pub const VM = struct {
             }
             return result;
         }
+        // a native method writes its by-reference arguments back into args
+        // (UConverter::toUCallback's $error, from the converter's callback)
+        const saved_ref_args = self.pending_ref_args;
+        self.pending_ref_args = args;
+        defer self.pending_ref_args = saved_ref_args;
         return self.callMethodAs(obj, method_name, registered, args);
     }
 
@@ -37506,6 +37527,7 @@ pub const VM = struct {
             return;
         }
         obj.gc_internal_refs = 0;
+        if (self.nativeHooks(obj.class_name).release) |release| self.runNativeRelease(obj, release);
         // PHP's WeakMap drops entries whose key object is unreachable.
         // walk registered WeakMaps and remove entries keyed by this
         // now-destructed object so iteration / count / offsetGet see
@@ -37648,6 +37670,14 @@ pub const VM = struct {
             }
         }
         if (obj.removeProperty(self.allocator, prop_name)) |removed| self.releaseValue(removed);
+    }
+
+    // a native_release hook, the object held while php code it calls has
+    // it as $this (a release there must not free it again)
+    fn runNativeRelease(self: *VM, obj: *PhpObject, hook: *const fn (*VM, *PhpObject) void) void {
+        obj.refcount += 1;
+        hook(self, obj);
+        obj.refcount -= 1;
     }
 
     pub fn drainPendingDestruct(self: *VM) void {
