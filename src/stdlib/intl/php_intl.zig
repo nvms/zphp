@@ -426,6 +426,8 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("locale_class.zig").register(vm, a);
     try @import("formatter_class.zig").register(vm, a);
     try @import("msgformat_class.zig").register(vm, a);
+    try @import("listformatter_class.zig").register(vm, a);
+    try @import("rangeformatter_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
@@ -441,6 +443,8 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .collator => _ = @import("collator_class.zig").cleanup(obj),
             .number_formatter => _ = @import("formatter_class.zig").cleanup(obj),
             .intl_message_formatter => _ = @import("msgformat_class.zig").cleanup(obj),
+            .list_formatter => _ = @import("listformatter_class.zig").cleanup(obj),
+            .intl_range_formatter => _ = @import("rangeformatter_class.zig").cleanup(obj),
             else => {},
         }
     }

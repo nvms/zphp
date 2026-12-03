@@ -40,6 +40,7 @@ pub const classes = std.StaticStringMap(Rule).initComptime(.{
     .{ "IntlGregorianCalendar", Rule.always },
     .{ "IntlIterator", Rule.always },
     .{ "IntlListFormatter", Rule.always },
+    .{ "IntlNumberRangeFormatter", Rule.always },
     .{ "IntlRuleBasedBreakIterator", Rule.always },
     .{ "IntlTimeZone", Rule.always },
     .{ "Io\\Poll\\Context", Rule.always },
