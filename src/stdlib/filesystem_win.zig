@@ -5,6 +5,7 @@ const std = @import("std");
 const platform = @import("../platform.zig");
 const filesystem = @import("filesystem.zig");
 const proc_win = @import("proc_win.zig");
+const streams = @import("streams.zig");
 const NativeContext = @import("../runtime/vm.zig").NativeContext;
 const Value = @import("../runtime/value.zig").Value;
 const PhpArray = @import("../runtime/value.zig").PhpArray;
@@ -50,26 +51,24 @@ fn native_flock(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
     const obj = try filesystem.streamArg(ctx, args, .{ .func = "flock" });
     const operation = try filesystem.flockOperation(ctx, args);
     if (try filesystem.userLock(ctx, obj, operation.kind, operation.non_block)) |r| return r;
-    const fd = obj.get("__fd");
-    if (fd != .int) return NativeResult.scalar(.{ .bool = false });
-    const file = @import("../platform.zig").fileFromFd(fd.int) orelse return NativeResult.scalar(.{ .bool = false });
-    const op = operation.kind;
-    const non_block = operation.non_block;
-    switch (op) {
-        1, 2 => {
-            // std's tryLock does not compile for windows in zig 0.15.1, so a
-            // non-blocking request waits like a blocking one
-            _ = non_block;
-            const lock: std.Io.File.Lock = if (op == 1) .shared else .exclusive;
-            file.lock(platform.io, lock) catch return NativeResult.scalar(.{ .bool = false });
-            return NativeResult.scalar(.{ .bool = true });
-        },
-        3 => {
-            file.unlock(platform.io);
-            return NativeResult.scalar(.{ .bool = true });
-        },
-        else => return NativeResult.scalar(.{ .bool = false }),
-    }
+    if (streams.memoryOf(obj) != null) return NativeResult.scalar(.{ .bool = false });
+    const file = filesystem.getFileHandle(obj) orelse return NativeResult.scalar(.{ .bool = false });
+    // php's flock_compat.c: LockFileEx over the whole file, failing at once
+    // under LOCK_NB; locks don't nest, so a second lock through one handle
+    // waits on the first
+    const lock: std.Io.File.Lock = switch (operation.kind) {
+        1 => .shared,
+        2 => .exclusive,
+        else => .none,
+    };
+    const granted = if (operation.non_block or lock == .none)
+        file.tryLock(platform.io, lock) catch false
+    else blk: {
+        file.lock(platform.io, lock) catch break :blk false;
+        break :blk true;
+    };
+    if (!granted and operation.non_block and lock != .none and args.len >= 3) ctx.setCallerVar(2, args.len, .{ .int = 1 });
+    return NativeResult.scalar(.{ .bool = granted });
 }
 
 // sockets switch modes; php's own memory and temp streams accept the call;
