@@ -186,7 +186,8 @@ fn posixWrite(vm: *VM, fd: c_int, val: []const u8) RuntimeError!bool {
 
 fn dirOpenError(err: anyerror) struct { text: []const u8, code: i32 } {
     return switch (err) {
-        error.FileNotFound => .{ .text = "No such file or directory", .code = 2 },
+        // windows' crt reports a malformed name (ERROR_INVALID_NAME) as ENOENT
+        error.FileNotFound, error.BadPathName => .{ .text = "No such file or directory", .code = 2 },
         error.AccessDenied, error.PermissionDenied => .{ .text = "Permission denied", .code = 13 },
         error.NotDir => .{ .text = "Not a directory", .code = 20 },
         error.NameTooLong => .{ .text = "File name too long", .code = 36 },
