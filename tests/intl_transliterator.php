@@ -95,3 +95,9 @@ try {
 } catch (Error $ex) {
     echo $ex->getMessage(), "\n";
 }
+
+// a failed create frees its object, so the next one reuses the handle
+$before = spl_object_id(new stdClass);
+Transliterator::create('no such id');
+transliterator_transliterate('Latin-Greek', 'x');
+var_dump(spl_object_id(new stdClass) === $before);
