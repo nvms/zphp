@@ -13,8 +13,8 @@
 #include <unicode/locid.h>
 #include <unicode/messagepattern.h>
 #include <unicode/msgfmt.h>
-#include <unicode/numberformatter.h>
-#include <unicode/numberrangeformatter.h>
+#include <unicode/uformattedvalue.h>
+#include <unicode/unumberrangeformatter.h>
 #include <unicode/numfmt.h>
 #include <unicode/parsepos.h>
 #include <unicode/rbnf.h>
@@ -402,21 +402,25 @@ zphp_ustr *zphp_listfmt_format(const ListFormatter *lf, const UChar *const *item
 
 // ---------------------------------------------------------------- number range formats
 
-typedef icu::number::LocalizedNumberRangeFormatter zphp_rangefmt;
+// through ICU's C api: the C++ builder chain destroys temporaries whose
+// template destructors msys2's ICU dll doesn't export
+typedef UNumberRangeFormatter zphp_rangefmt;
 
 // createFromSkeleton: null with status set when the skeleton is refused
 zphp_rangefmt *zphp_rangefmt_create(const char *skeleton, int32_t skeleton_len, const char *locale, int32_t collapse, int32_t fallback, UErrorCode *status) {
     UnicodeString skeleton_ustr(skeleton, skeleton_len);
-    icu::number::UnlocalizedNumberFormatter nf = icu::number::NumberFormatter::forSkeleton(skeleton_ustr, *status);
-    if (U_FAILURE(*status)) return nullptr;
-    return new zphp_rangefmt(icu::number::NumberRangeFormatter::with()
-                                 .locale(locale)
-                                 .numberFormatterBoth(nf)
-                                 .collapse((UNumberRangeCollapse)collapse)
-                                 .identityFallback((UNumberRangeIdentityFallback)fallback));
+    UParseError perror;
+    zphp_rangefmt *f = unumrf_openForSkeletonWithCollapseAndIdentityFallback(
+        skeleton_ustr.getBuffer(), skeleton_ustr.length(), (UNumberRangeCollapse)collapse,
+        (UNumberRangeIdentityFallback)fallback, locale, &perror, status);
+    if (U_FAILURE(*status)) {
+        if (f) unumrf_close(f);
+        return nullptr;
+    }
+    return f;
 }
 
-void zphp_rangefmt_delete(zphp_rangefmt *f) { delete f; }
+void zphp_rangefmt_delete(zphp_rangefmt *f) { unumrf_close(f); }
 
 static Formattable rangeFormattable(int32_t is_double, double d, int64_t l) {
     Formattable f;
@@ -426,9 +430,23 @@ static Formattable rangeFormattable(int32_t is_double, double d, int64_t l) {
 }
 
 zphp_ustr *zphp_rangefmt_format(const zphp_rangefmt *f, int32_t start_double, double start_d, int64_t start_l, int32_t end_double, double end_d, int64_t end_l, UErrorCode *status) {
-    Formattable a = rangeFormattable(start_double, start_d, start_l);
-    Formattable b = rangeFormattable(end_double, end_d, end_l);
-    return new UnicodeString(f->formatFormattableRange(a, b, *status).toString(*status));
+    Formattable first = rangeFormattable(start_double, start_d, start_l);
+    Formattable second = rangeFormattable(end_double, end_d, end_l);
+    // the digits formatFormattableRange formats (a double's shortest
+    // round-trip form). the C api takes inputs as identical only when both
+    // are the same pointer, where the C++ one compares the Formattables
+    icu::StringPiece a = first.getDecimalNumber(*status);
+    icu::StringPiece b = first == second ? a : second.getDecimalNumber(*status);
+    UFormattedNumberRange *result = unumrf_openResult(status);
+    UnicodeString *out = new UnicodeString();
+    if (U_SUCCESS(*status)) {
+        unumrf_formatDecimalRange(f, a.data(), a.size(), b.data(), b.size(), result, status);
+        int32_t len = 0;
+        const UChar *text = ufmtval_getString(unumrf_resultAsValue(result, status), &len, status);
+        if (U_SUCCESS(*status)) out->setTo(text, len);
+    }
+    if (result) unumrf_closeResult(result);
+    return out;
 }
 
 } // extern "C"

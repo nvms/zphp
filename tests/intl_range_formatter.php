@@ -48,3 +48,8 @@ foreach ([['xx'], ['en', 7], ['en', 0, 7], [str_repeat('a', 200)]] as $args) {
         echo $e->getMessage(), "\n";
     }
 }
+
+// identical inputs format as one value; equal values of different types
+// count as identical only after rounding
+$nrf = IntlNumberRangeFormatter::createFromSkeleton('measure-unit/length-meter', 'en_US', IntlNumberRangeFormatter::COLLAPSE_AUTO, IntlNumberRangeFormatter::IDENTITY_FALLBACK_APPROXIMATELY_OR_SINGLE_VALUE);
+var_dump($nrf->format(5, 5), $nrf->format(5.0001, 5.0001), $nrf->format(5, 5.0), $nrf->format(PHP_INT_MAX, PHP_INT_MAX));
