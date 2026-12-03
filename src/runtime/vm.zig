@@ -29263,6 +29263,11 @@ pub const VM = struct {
             if (try self.throwBuiltinException("ReflectionException", msg)) return .{ .step = .dispatched };
             return error.RuntimeError;
         }
+        // dbstmt_prop_write: a statement's queryString is written once
+        if (std.mem.eql(u8, prop_name, "queryString") and self.isInstanceOf(obj.class_name, "PDOStatement") and obj.rawForScope(prop_name, "PDOStatement") != .undef) {
+            if (try self.throwBuiltinException("Error", "Property queryString is read only")) return .{ .step = .dispatched };
+            return error.RuntimeError;
+        }
 
         // the set-scope gate runs before hooks and __set, but only an
         // asymmetric or readonly declaration can ever deny a write
