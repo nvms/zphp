@@ -372,6 +372,13 @@ pub fn write(vm: *VM, data: *Data, key: []const u8, val: []const u8) RuntimeErro
 pub fn updateTimestamp(vm: *VM, data: *Data, key: []const u8, val: []const u8) RuntimeError!bool {
     var buf: [max_path_len]u8 = undefined;
     const path = pathCreate(&buf, data, key) orelse return false;
+    if (platform.is_windows) {
+        // std sets a path's times only through an open handle there
+        const f = std.Io.Dir.cwd().openFile(platform.io, path, .{ .mode = .write_only }) catch return writeData(vm, data, key, val);
+        defer f.close(platform.io);
+        f.setTimestamps(platform.io, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch return writeData(vm, data, key, val);
+        return true;
+    }
     std.Io.Dir.cwd().setTimestamps(platform.io, path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch {
         return writeData(vm, data, key, val);
     };
