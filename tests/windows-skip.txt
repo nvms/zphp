@@ -94,3 +94,4 @@ tls_transports.php: the test forks its servers with pcntl_fork, which windows la
 https_wrapper.php: the test forks its servers with pcntl_fork, which windows lacks
 ftp_wrapper.php: the test forks its ftp server with pcntl_fork, which windows lacks
 proc_open_child_outlives_script.php: the test drives sh -c, which windows doesn't have
+pdo_core_errors_attributes.php: the runner's php has no pdo_mysql extension, so Pdo\Mysql is an unknown class there
