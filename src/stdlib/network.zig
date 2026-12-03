@@ -1229,13 +1229,15 @@ pub fn resetPersistentStreams() void {
 
 // PHP_STREAM_OPTION_CHECK_LIVENESS with a zero timeout: a peer that shut
 // down, or an error a read would report, ends the socket
-fn socketAlive(obj: *PhpObject) bool {
+pub fn socketAlive(obj: *PhpObject) bool {
     const fd = objectFd(obj) orelse return false;
     if (fd < 0) return false;
     const sock = platform.socketFromInt(fd) orelse return false;
     var buf: [1]u8 = undefined;
-    // winsock has no MSG_DONTWAIT: php polls first there
-    if (platform.is_windows) {
+    // winsock has no MSG_DONTWAIT: php polls first there, as it does for a
+    // listening socket (PHP_STREAM_FLAG_NO_IO)
+    const server = obj.get("__server");
+    if (platform.is_windows or (server == .bool and server.bool)) {
         var pfd = [_]sys.pollfd{.{ .fd = sock, .events = sys.POLL.IN, .revents = 0 }};
         const ready = sys.poll(&pfd, 0) catch return true;
         if (ready == 0) return true;

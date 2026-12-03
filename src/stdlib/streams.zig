@@ -705,6 +705,9 @@ pub fn eof(ctx: *NativeContext, obj: *PhpObject) RuntimeError!bool {
             if (try user_streams.checkLiveness(ctx, obj, s, fs.fileHandleWrapper(obj).?)) s.eof = true;
         } else if (xp_ssl.activeOf(obj, s)) |t| {
             if (!xp_ssl.alive(obj, t)) s.eof = true;
+        } else if (fs.isNetStream(obj)) {
+            // php_sockop_set_option's CHECK_LIVENESS, a zero timeout
+            if (!@import("network.zig").socketAlive(obj)) s.eof = true;
         }
     }
     return s.eof;
