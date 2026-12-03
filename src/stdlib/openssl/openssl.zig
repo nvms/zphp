@@ -384,12 +384,13 @@ pub fn requestOf(obj: *PhpObject) ?*c.X509_REQ {
     return obj.native.get(c.X509_REQ, .x509_request);
 }
 
-// free_obj of the three classes
+// free_obj of the classes with a handle
 fn cleanupObject(obj: *PhpObject) bool {
     switch (obj.native.kind) {
         .openssl_pkey => if (pkeyOf(obj)) |k| c.EVP_PKEY_free(k),
         .x509 => if (certificateOf(obj)) |x| c.X509_free(x),
         .x509_request => if (requestOf(obj)) |r| c.X509_REQ_free(r),
+        .openssl_session => if (sessionOf(obj)) |s| c.SSL_SESSION_free(s),
         else => {},
     }
     obj.native = .{};
@@ -400,10 +401,297 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
     for (objects.items) |obj| {
         if (obj.pooled) continue;
         switch (obj.native.kind) {
-            .openssl_pkey, .x509, .x509_request => _ = cleanupObject(obj),
+            .openssl_pkey, .x509, .x509_request, .openssl_session => _ = cleanupObject(obj),
             else => {},
         }
     }
+}
+
+// ---------------------------------------------------------------- Openssl\Psk
+
+pub const exception_class = "Openssl\\OpensslException";
+pub const psk_class = "Openssl\\Psk";
+pub const session_class = "Openssl\\Session";
+
+// PHP_OPENSSL_PSK_MAX_PSK_LEN and _MAX_IDENTITY_LEN (openssl's PSK_MAX_*)
+pub const PSK_MAX_PSK_LEN: usize = 256;
+pub const PSK_MAX_IDENTITY_LEN: usize = 128;
+
+// php_openssl_is_psk_ce
+pub fn isPsk(v: Value) bool {
+    return v == .object and std.mem.eql(u8, v.object.class_name, psk_class);
+}
+
+// php_openssl_psk_get_psk: null unless the property holds a string
+pub fn pskOf(obj: *PhpObject) ?[]const u8 {
+    const v = obj.get("psk");
+    return if (v == .string) v.string.bytes() else null;
+}
+
+// php_openssl_psk_get_identity: null for a null identity or anything but a string
+pub fn pskIdentityOf(obj: *PhpObject) ?[]const u8 {
+    const v = obj.get("identity");
+    return if (v == .string) v.string.bytes() else null;
+}
+
+fn thisObject(ctx: *NativeContext) ?*PhpObject {
+    const v = ctx.vm.currentFrame().vars.get("$this") orelse return null;
+    return if (v == .object) v.object else null;
+}
+
+fn throwClass(ctx: *NativeContext, class: []const u8, msg: []const u8) RuntimeError!NativeResult {
+    try ctx.vm.setPendingException(class, msg);
+    return error.RuntimeError;
+}
+
+// ZEND_PARSE_PARAMETERS_NONE and friends
+fn checkArgCount(ctx: *NativeContext, label: []const u8, n: usize, min: usize, max: usize) RuntimeError!void {
+    if (!try @import("../spl_iterator_classes.zig").argCount(ctx, label, n, min, max)) return error.RuntimeError;
+}
+
+// zend_throw_exception with one already thrown: that one becomes the new
+// one's previous
+pub fn throwChained(ctx: *NativeContext, class: []const u8, msg: []const u8) RuntimeError!void {
+    const vm = ctx.vm;
+    const previous = vm.takePending();
+    defer if (previous) |p| vm.stackRelease(p);
+    try vm.setPendingException(class, msg);
+    if (previous) |p| try vm.pending_exception.?.object.set(ctx.allocator, "previous", p);
+}
+
+// zend_update_property on an initialized readonly property throws, and
+// the constructor goes on
+fn updateReadonly(ctx: *NativeContext, obj: *PhpObject, comptime class: []const u8, comptime prop: []const u8, v: Value) RuntimeError!void {
+    if (obj.rawForScope(prop, null) == .undef) return obj.set(ctx.allocator, prop, v);
+    try throwChained(ctx, "Error", "Cannot modify readonly property " ++ class ++ "::$" ++ prop);
+}
+
+// Openssl\Psk::__construct(string $psk, ?string $identity = null)
+fn pskConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const label = psk_class ++ "::__construct";
+    try checkArgCount(ctx, label, args.len, 1, 2);
+    const p = Args.init(ctx, label, args);
+    const psk = try p.str(0, "psk");
+    const identity = if (args.len > 1) try p.strOrNull(1, "identity") else null;
+    if (psk.len == 0) return p.valueError(0, "psk", "must not be empty");
+    if (psk.len > PSK_MAX_PSK_LEN) return p.valueError(0, "psk", "must not exceed 256 bytes");
+    if (identity) |id| if (id.len > PSK_MAX_IDENTITY_LEN) return p.valueError(1, "identity", "must not exceed 128 bytes");
+    const this = thisObject(ctx) orelse return NativeResult.scalar(.null);
+    const psk_str = try Value.String.create(ctx.allocator, psk);
+    defer psk_str.release();
+    try updateReadonly(ctx, this, psk_class, "psk", .{ .string = psk_str });
+    if (identity) |id| {
+        const id_str = try Value.String.create(ctx.allocator, id);
+        defer id_str.release();
+        try updateReadonly(ctx, this, psk_class, "identity", .{ .string = id_str });
+    } else try updateReadonly(ctx, this, psk_class, "identity", .null);
+    if (ctx.vm.pending_exception != null) return error.RuntimeError;
+    return NativeResult.scalar(.null);
+}
+
+// ---------------------------------------------------------------- Openssl\Session
+
+// php_openssl_session_object: the SSL_SESSION, one reference the object owns
+pub fn sessionOf(obj: *PhpObject) ?*c.SSL_SESSION {
+    return obj.native.get(c.SSL_SESSION, .openssl_session);
+}
+
+// php_openssl_is_session_ce
+pub fn isSession(v: Value) bool {
+    return v == .object and std.mem.eql(u8, v.object.class_name, session_class);
+}
+
+fn setSessionId(ctx: *NativeContext, obj: *PhpObject, session: *c.SSL_SESSION) RuntimeError!void {
+    var id_len: c_uint = 0;
+    const id = c.SSL_SESSION_get_id(session, &id_len);
+    const s = try Value.String.create(ctx.allocator, if (id_len > 0) id[0..id_len] else "");
+    defer s.release();
+    try obj.set(ctx.allocator, "id", .{ .string = s });
+}
+
+// php_openssl_session_object_init: a new Openssl\Session taking the
+// caller's reference to session
+pub fn sessionObject(ctx: *NativeContext, session: *c.SSL_SESSION) RuntimeError!*PhpObject {
+    const obj = ctx.createObject(session_class) catch |err| {
+        c.SSL_SESSION_free(session);
+        return err;
+    };
+    obj.native = .{ .kind = .openssl_session, .ptr = @intFromPtr(session) };
+    try setSessionId(ctx, obj, session);
+    return obj;
+}
+
+// PHP_OPENSSL_SESSION_CHECK
+fn thisSession(ctx: *NativeContext) RuntimeError!*c.SSL_SESSION {
+    const this = thisObject(ctx) orelse return error.RuntimeError;
+    if (sessionOf(this)) |s| return s;
+    try ctx.vm.setPendingException(exception_class, "Session is not valid");
+    return error.RuntimeError;
+}
+
+// a mem BIO's contents (BIO_get_mem_data)
+fn bioBytes(bio: *c.BIO) []const u8 {
+    var data: [*c]u8 = null;
+    const len = c.BIO_ctrl(bio, c.BIO_CTRL_INFO, 0, @ptrCast(&data));
+    return if (len > 0) data[0..@intCast(len)] else "";
+}
+
+fn sessionExport(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const label = session_class ++ "::export";
+    try checkArgCount(ctx, label, args.len, 0, 1);
+    const format = if (args.len > 0) try Args.init(ctx, label, args).long(0, "format") else backend.ENCODING_PEM;
+    const session = try thisSession(ctx);
+    if (format == backend.ENCODING_DER) {
+        const len = c.i2d_SSL_SESSION(session, null);
+        if (len <= 0) return throwClass(ctx, exception_class, "Failed to export session");
+        const out = try ctx.allocator.alloc(u8, @intCast(len));
+        defer ctx.allocator.free(out);
+        var p: [*c]u8 = out.ptr;
+        _ = c.i2d_SSL_SESSION(session, &p);
+        return NativeResult.copyString(ctx.allocator, out);
+    }
+    if (format == backend.ENCODING_PEM) {
+        const bio = c.BIO_new(c.BIO_s_mem()) orelse return throwClass(ctx, exception_class, "Failed to create BIO");
+        defer _ = c.BIO_free(bio);
+        if (c.PEM_write_bio_SSL_SESSION(bio, session) == 0) return throwClass(ctx, exception_class, "Failed to export session as PEM");
+        return NativeResult.copyString(ctx.allocator, bioBytes(bio));
+    }
+    return Args.init(ctx, label, args).valueError(0, "format", "must be OPENSSL_ENCODING_DER or OPENSSL_ENCODING_PEM");
+}
+
+fn sessionImport(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const label = session_class ++ "::import";
+    try checkArgCount(ctx, label, args.len, 1, 2);
+    const p = Args.init(ctx, label, args);
+    const data = try p.str(0, "data");
+    const format = if (args.len > 1) try p.long(1, "format") else backend.ENCODING_PEM;
+    var session: ?*c.SSL_SESSION = null;
+    if (format == backend.ENCODING_DER) {
+        var ptr: [*c]const u8 = data.ptr;
+        session = c.d2i_SSL_SESSION(null, &ptr, @intCast(@min(data.len, std.math.maxInt(c_long))));
+    } else if (format == backend.ENCODING_PEM) {
+        if (c.BIO_new_mem_buf(data.ptr, @intCast(@min(data.len, std.math.maxInt(c_int))))) |bio| {
+            session = c.PEM_read_bio_SSL_SESSION(bio, null, null, null);
+            _ = c.BIO_free(bio);
+        }
+    } else return p.valueError(1, "format", "must be OPENSSL_ENCODING_DER or OPENSSL_ENCODING_PEM");
+    const s = session orelse return throwClass(ctx, exception_class, "Failed to import session data");
+    return NativeResult.borrowed(.{ .object = try sessionObject(ctx, s) });
+}
+
+fn sessionIsResumable(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::isResumable", args.len, 0, 0);
+    return NativeResult.scalar(.{ .bool = c.SSL_SESSION_is_resumable(try thisSession(ctx)) != 0 });
+}
+
+fn sessionGetTimeout(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::getTimeout", args.len, 0, 0);
+    return NativeResult.scalar(.{ .int = c.SSL_SESSION_get_timeout(try thisSession(ctx)) });
+}
+
+fn sessionGetCreatedAt(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::getCreatedAt", args.len, 0, 0);
+    const session = try thisSession(ctx);
+    // SSL_SESSION_get_time_ex where openssl has it (3.3)
+    const t: i64 = if (@hasDecl(c, "SSL_SESSION_get_time_ex")) @intCast(c.SSL_SESSION_get_time_ex(session)) else c.SSL_SESSION_get_time(session);
+    return NativeResult.scalar(.{ .int = t });
+}
+
+fn sessionGetProtocol(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::getProtocol", args.len, 0, 0);
+    const name: []const u8 = switch (c.SSL_SESSION_get_protocol_version(try thisSession(ctx))) {
+        c.TLS1_3_VERSION => "TLSv1.3",
+        c.TLS1_2_VERSION => "TLSv1.2",
+        c.TLS1_1_VERSION => "TLSv1.1",
+        c.TLS1_VERSION => "TLSv1.0",
+        else => return NativeResult.scalar(.null),
+    };
+    return NativeResult.copyString(ctx.allocator, name);
+}
+
+fn sessionGetCipher(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::getCipher", args.len, 0, 0);
+    const cipher = c.SSL_SESSION_get0_cipher(try thisSession(ctx)) orelse return NativeResult.scalar(.null);
+    return NativeResult.copyString(ctx.allocator, std.mem.span(c.SSL_CIPHER_get_name(cipher)));
+}
+
+fn sessionHasTicket(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::hasTicket", args.len, 0, 0);
+    return NativeResult.scalar(.{ .bool = c.SSL_SESSION_has_ticket(try thisSession(ctx)) != 0 });
+}
+
+fn sessionGetTicketLifetimeHint(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::getTicketLifetimeHint", args.len, 0, 0);
+    const session = try thisSession(ctx);
+    if (c.SSL_SESSION_has_ticket(session) == 0) return NativeResult.scalar(.null);
+    // (zend_long) of an unsigned long
+    return NativeResult.scalar(.{ .int = @bitCast(@as(u64, c.SSL_SESSION_get_ticket_lifetime_hint(session))) });
+}
+
+fn sessionSerialize(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try checkArgCount(ctx, session_class ++ "::__serialize", args.len, 0, 0);
+    const session = try thisSession(ctx);
+    const bio = c.BIO_new(c.BIO_s_mem()) orelse return throwClass(ctx, exception_class, "Failed to serialize session");
+    defer _ = c.BIO_free(bio);
+    if (c.PEM_write_bio_SSL_SESSION(bio, session) == 0) return throwClass(ctx, exception_class, "Failed to serialize session");
+    const arr = try ctx.createArray();
+    try arr.setCopiedString(ctx.allocator, .{ .string = Value.String.borrowed("pem") }, bioBytes(bio));
+    return NativeResult.borrowed(.{ .array = arr });
+}
+
+fn sessionUnserialize(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const label = session_class ++ "::__unserialize";
+    try checkArgCount(ctx, label, args.len, 1, 1);
+    if (args[0] != .array) return Args.init(ctx, label, args).typeError(0, "data", "array");
+    const this = thisObject(ctx) orelse return NativeResult.scalar(.null);
+    if (sessionOf(this) != null) return throwClass(ctx, "Error", "Cannot call Openssl\\Session::__unserialize() on an already-initialized session");
+    const pem = args[0].array.get(.{ .string = Value.String.borrowed("pem") });
+    if (pem != .string) return throwClass(ctx, exception_class, "Invalid serialization data");
+    const bytes = pem.string.bytes();
+    const bio = c.BIO_new_mem_buf(bytes.ptr, @intCast(@min(bytes.len, std.math.maxInt(c_int)))) orelse return throwClass(ctx, exception_class, "Failed to unserialize session");
+    const session = c.PEM_read_bio_SSL_SESSION(bio, null, null, null);
+    _ = c.BIO_free(bio);
+    const s = session orelse return throwClass(ctx, exception_class, "Failed to unserialize session");
+    this.native = .{ .kind = .openssl_session, .ptr = @intFromPtr(s) };
+    try setSessionId(ctx, this, s);
+    return NativeResult.scalar(.null);
+}
+
+fn registerTlsClasses(vm: *VM, a: std.mem.Allocator) !void {
+    try vm.classes.put(a, exception_class, .{ .name = exception_class, .parent = "Exception" });
+
+    var psk = ClassDef{ .name = psk_class, .is_final = true, .no_dynamic_properties = true };
+    inline for (.{ .{ "MAX_PSK_LEN", PSK_MAX_PSK_LEN }, .{ "MAX_IDENTITY_LEN", PSK_MAX_IDENTITY_LEN } }) |k| {
+        try psk.constants.put(a, k[0], .{ .int = k[1] });
+        try psk.constant_order.append(a, k[0]);
+        try psk.constant_types.put(a, k[0], "int");
+    }
+    try psk.properties.append(a, .{ .name = "psk", .default = .undef, .is_readonly = true, .type_str = "string" });
+    try psk.properties.append(a, .{ .name = "identity", .default = .undef, .is_readonly = true, .type_str = "?string" });
+    try psk.methods.put(a, "__construct", .{ .name = "__construct", .arity = 2 });
+    psk.slot_layout = try vm.buildSlotLayout(&psk);
+    try vm.classes.put(a, psk_class, psk);
+    try vm.native_fns.put(a, psk_class ++ "::__construct", pskConstruct);
+
+    var session = ClassDef{ .name = session_class, .is_final = true, .uncloneable = true, .no_dynamic_properties = true, .native_cleanup = cleanupObject };
+    try session.properties.append(a, .{ .name = "id", .default = .undef, .is_readonly = true, .type_str = "string" });
+    const methods = .{
+        .{ "export", 1, sessionExport },
+        .{ "import", 2, sessionImport },
+        .{ "isResumable", 0, sessionIsResumable },
+        .{ "getTimeout", 0, sessionGetTimeout },
+        .{ "getCreatedAt", 0, sessionGetCreatedAt },
+        .{ "getProtocol", 0, sessionGetProtocol },
+        .{ "getCipher", 0, sessionGetCipher },
+        .{ "hasTicket", 0, sessionHasTicket },
+        .{ "getTicketLifetimeHint", 0, sessionGetTicketLifetimeHint },
+        .{ "__serialize", 0, sessionSerialize },
+        .{ "__unserialize", 1, sessionUnserialize },
+    };
+    inline for (methods) |m| try session.methods.put(a, m[0], .{ .name = m[0], .arity = m[1], .is_static = comptime std.mem.eql(u8, m[0], "import") });
+    session.slot_layout = try vm.buildSlotLayout(&session);
+    try vm.classes.put(a, session_class, session);
+    inline for (methods) |m| try vm.native_fns.put(a, session_class ++ "::" ++ m[0], m[2]);
 }
 
 // PHP_MINIT_FUNCTION(openssl): the classes and constants. the classes'
@@ -415,6 +703,7 @@ pub fn register(vm: *VM, a: std.mem.Allocator) !void {
         def.slot_layout = try vm.buildSlotLayout(&def);
         try vm.classes.put(a, name, def);
     }
+    try registerTlsClasses(vm, a);
     try registerConstants(vm, a);
 }
 

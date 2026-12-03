@@ -1421,6 +1421,8 @@ pub const NativeHandle = struct {
         x509,
         x509_request,
         openssl_pkey,
+        // an Openssl\Session's SSL_SESSION (openssl/openssl.zig)
+        openssl_session,
         // a Uri\Rfc3986\Uri's or Uri\WhatWg\Url's parsed uri (uri.zig)
         uri,
         // a constructed BcMath\Number (bcmath.zig): no pointer, the value is
