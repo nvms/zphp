@@ -1280,7 +1280,6 @@ fn capturePeerCerts(ctx: *NativeContext, t: *Tls, context: *PhpObject, peer: *c.
     if (optionTrue(context, "capture_peer_cert")) {
         const cert = try @import("openssl/openssl.zig").certificateObject(ctx, @ptrCast(peer));
         captured = true;
-        defer ctx.vm.releaseValue(.{ .object = cert });
         try network.setContextOption(ctx, context, "ssl", "peer_certificate", .{ .object = cert });
     }
     if (optionTrue(context, "capture_peer_cert_chain")) {
