@@ -556,6 +556,14 @@ pub fn x509Fingerprint(ctx: *NativeContext, peer: *c.X509, method: []const u8, r
     return try Value.String.adopt(ctx.allocator, hex);
 }
 
+// ASN1_ITEM_ptr: openssl 3 hands an item out through a function
+fn asn1ItemPtr(it: anytype) ?*const c.ASN1_ITEM {
+    return switch (@typeInfo(@typeInfo(@TypeOf(it)).pointer.child)) {
+        .@"fn" => it(),
+        else => it,
+    };
+}
+
 fn bioPutAsn1(bio: *c.BIO, prefix: [*:0]const u8, as: anytype) void {
     _ = c.BIO_puts(bio, prefix);
     _ = c.BIO_write(bio, c.ASN1_STRING_get0_data(as), c.ASN1_STRING_length(as));
@@ -564,9 +572,16 @@ fn bioPutAsn1(bio: *c.BIO, prefix: [*:0]const u8, as: anytype) void {
 // openssl_x509v3_subjectAltName (CVE-2013-4073): email, DNS and URI names
 // written out whole, NUL bytes included, the rest through openssl's printer
 pub fn x509v3SubjectAltName(ctx: *NativeContext, bio: *c.BIO, extension: anytype) c_int {
-    if (c.X509V3_EXT_get(extension) == null) return -1;
-    // X509V3_EXT_d2i decodes with the method's item or d2i, as php does
-    const names: ?*c.GENERAL_NAMES = @ptrCast(c.X509V3_EXT_d2i(extension));
+    const method = c.X509V3_EXT_get(extension) orelse return -1;
+    const extension_data = c.X509_EXTENSION_get_data(extension);
+    var p: [*c]const u8 = c.ASN1_STRING_get0_data(extension_data);
+    const length: c_long = c.ASN1_STRING_length(extension_data);
+    const names: ?*c.GENERAL_NAMES = if (method.*.it) |it|
+        @ptrCast(c.ASN1_item_d2i(null, &p, length, asn1ItemPtr(it)))
+    else if (method.*.d2i) |d2i|
+        @ptrCast(@alignCast(d2i(null, &p, length)))
+    else
+        null;
     if (names == null) {
         storeErrors(ctx.vm);
         return -1;
