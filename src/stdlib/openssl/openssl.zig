@@ -119,6 +119,10 @@ fn ensureInit() void {
     init_mutex.lock();
     defer init_mutex.unlock();
     if (initialized) return;
+    // what loading the config leaves in the queue is php's startup, not a
+    // function's; what the script's earlier calls left stays
+    _ = c.ERR_set_mark();
+    defer _ = c.ERR_pop_to_mark();
     // php_openssl_backend_init
     _ = c.OPENSSL_init_ssl(c.OPENSSL_INIT_LOAD_CONFIG, null);
     // php_openssl_backend_init_common
@@ -136,8 +140,6 @@ fn ensureInit() void {
     if (custom_libctx) |lc| {
         _ = c.CONF_modules_load_file_ex(lc, null, null, c.CONF_MFLAGS_DEFAULT_SECTION | c.CONF_MFLAGS_IGNORE_MISSING_FILE | c.CONF_MFLAGS_IGNORE_RETURN_CODES);
     }
-    // what loading the config left in the queue isn't a php function's
-    c.ERR_clear_error();
     @atomicStore(bool, &initialized, true, .release);
 }
 
@@ -417,78 +419,81 @@ fn registerConstants(vm: *VM, a: std.mem.Allocator) !void {
     try cs.put(a, "OPENSSL_VERSION_NUMBER", .{ .int = c.OPENSSL_VERSION_NUMBER });
     try cs.put(a, "OPENSSL_DEFAULT_STREAM_CIPHERS", .{ .string = Value.String.borrowed(OPENSSL_DEFAULT_STREAM_CIPHERS) });
     const longs = .{
-        .{ "X509_PURPOSE_SSL_CLIENT", c.X509_PURPOSE_SSL_CLIENT },
-        .{ "X509_PURPOSE_SSL_SERVER", c.X509_PURPOSE_SSL_SERVER },
-        .{ "X509_PURPOSE_NS_SSL_SERVER", c.X509_PURPOSE_NS_SSL_SERVER },
-        .{ "X509_PURPOSE_SMIME_SIGN", c.X509_PURPOSE_SMIME_SIGN },
-        .{ "X509_PURPOSE_SMIME_ENCRYPT", c.X509_PURPOSE_SMIME_ENCRYPT },
-        .{ "X509_PURPOSE_CRL_SIGN", c.X509_PURPOSE_CRL_SIGN },
-        .{ "X509_PURPOSE_ANY", c.X509_PURPOSE_ANY },
-        .{ "X509_PURPOSE_OCSP_HELPER", c.X509_PURPOSE_OCSP_HELPER },
-        .{ "X509_PURPOSE_TIMESTAMP_SIGN", c.X509_PURPOSE_TIMESTAMP_SIGN },
-        .{ "OPENSSL_ALGO_SHA1", backend.OPENSSL_ALGO_SHA1 },
-        .{ "OPENSSL_ALGO_MD5", backend.OPENSSL_ALGO_MD5 },
-        .{ "OPENSSL_ALGO_MD4", backend.OPENSSL_ALGO_MD4 },
-        .{ "OPENSSL_ALGO_SHA224", backend.OPENSSL_ALGO_SHA224 },
-        .{ "OPENSSL_ALGO_SHA256", backend.OPENSSL_ALGO_SHA256 },
-        .{ "OPENSSL_ALGO_SHA384", backend.OPENSSL_ALGO_SHA384 },
-        .{ "OPENSSL_ALGO_SHA512", backend.OPENSSL_ALGO_SHA512 },
-        .{ "OPENSSL_ALGO_RMD160", backend.OPENSSL_ALGO_RMD160 },
-        .{ "PKCS7_DETACHED", c.PKCS7_DETACHED },
-        .{ "PKCS7_TEXT", c.PKCS7_TEXT },
-        .{ "PKCS7_NOINTERN", c.PKCS7_NOINTERN },
-        .{ "PKCS7_NOVERIFY", c.PKCS7_NOVERIFY },
-        .{ "PKCS7_NOCHAIN", c.PKCS7_NOCHAIN },
-        .{ "PKCS7_NOCERTS", c.PKCS7_NOCERTS },
-        .{ "PKCS7_NOATTR", c.PKCS7_NOATTR },
-        .{ "PKCS7_BINARY", c.PKCS7_BINARY },
-        .{ "PKCS7_NOSIGS", c.PKCS7_NOSIGS },
-        .{ "PKCS7_NOOLDMIMETYPE", c.PKCS7_NOOLDMIMETYPE },
-        .{ "PKCS7_NOSMIMECAP", c.PKCS7_NOSMIMECAP },
-        .{ "PKCS7_CRLFEOL", c.PKCS7_CRLFEOL },
-        .{ "PKCS7_NOCRL", c.PKCS7_NOCRL },
-        .{ "PKCS7_NO_DUAL_CONTENT", c.PKCS7_NO_DUAL_CONTENT },
-        .{ "OPENSSL_CMS_DETACHED", c.CMS_DETACHED },
-        .{ "OPENSSL_CMS_TEXT", c.CMS_TEXT },
-        .{ "OPENSSL_CMS_NOINTERN", c.CMS_NOINTERN },
-        .{ "OPENSSL_CMS_NOVERIFY", c.CMS_NOVERIFY },
-        .{ "OPENSSL_CMS_NOCERTS", c.CMS_NOCERTS },
-        .{ "OPENSSL_CMS_NOATTR", c.CMS_NOATTR },
-        .{ "OPENSSL_CMS_BINARY", c.CMS_BINARY },
-        .{ "OPENSSL_CMS_NOSIGS", c.CMS_NOSIGS },
-        .{ "OPENSSL_CMS_OLDMIMETYPE", c.CMS_NOOLDMIMETYPE },
-        .{ "OPENSSL_PKCS1_PADDING", c.RSA_PKCS1_PADDING },
-        .{ "OPENSSL_NO_PADDING", c.RSA_NO_PADDING },
-        .{ "OPENSSL_PKCS1_OAEP_PADDING", c.RSA_PKCS1_OAEP_PADDING },
-        .{ "OPENSSL_PKCS1_PSS_PADDING", c.RSA_PKCS1_PSS_PADDING },
-        .{ "OPENSSL_RSA_PSS_SALTLEN_DIGEST", c.RSA_PSS_SALTLEN_DIGEST },
-        .{ "OPENSSL_RSA_PSS_SALTLEN_AUTO", c.RSA_PSS_SALTLEN_AUTO },
-        .{ "OPENSSL_RSA_PSS_SALTLEN_MAX", c.RSA_PSS_SALTLEN_MAX },
-        .{ "OPENSSL_CIPHER_RC2_40", backend.PHP_OPENSSL_CIPHER_RC2_40 },
-        .{ "OPENSSL_CIPHER_RC2_128", backend.PHP_OPENSSL_CIPHER_RC2_128 },
-        .{ "OPENSSL_CIPHER_RC2_64", backend.PHP_OPENSSL_CIPHER_RC2_64 },
-        .{ "OPENSSL_CIPHER_DES", backend.PHP_OPENSSL_CIPHER_DES },
-        .{ "OPENSSL_CIPHER_3DES", backend.PHP_OPENSSL_CIPHER_3DES },
-        .{ "OPENSSL_CIPHER_AES_128_CBC", backend.PHP_OPENSSL_CIPHER_AES_128_CBC },
-        .{ "OPENSSL_CIPHER_AES_192_CBC", backend.PHP_OPENSSL_CIPHER_AES_192_CBC },
-        .{ "OPENSSL_CIPHER_AES_256_CBC", backend.PHP_OPENSSL_CIPHER_AES_256_CBC },
-        .{ "OPENSSL_KEYTYPE_RSA", backend.OPENSSL_KEYTYPE_RSA },
-        .{ "OPENSSL_KEYTYPE_DSA", backend.OPENSSL_KEYTYPE_DSA },
-        .{ "OPENSSL_KEYTYPE_DH", backend.OPENSSL_KEYTYPE_DH },
-        .{ "OPENSSL_KEYTYPE_EC", backend.OPENSSL_KEYTYPE_EC },
-        .{ "OPENSSL_KEYTYPE_X25519", backend.OPENSSL_KEYTYPE_X25519 },
-        .{ "OPENSSL_KEYTYPE_ED25519", backend.OPENSSL_KEYTYPE_ED25519 },
-        .{ "OPENSSL_KEYTYPE_X448", backend.OPENSSL_KEYTYPE_X448 },
-        .{ "OPENSSL_KEYTYPE_ED448", backend.OPENSSL_KEYTYPE_ED448 },
-        .{ "OPENSSL_RAW_DATA", OPENSSL_RAW_DATA },
-        .{ "OPENSSL_ZERO_PADDING", OPENSSL_ZERO_PADDING },
-        .{ "OPENSSL_DONT_ZERO_PAD_KEY", OPENSSL_DONT_ZERO_PAD_KEY },
-        .{ "OPENSSL_TLSEXT_SERVER_NAME", 1 },
-        .{ "OPENSSL_ENCODING_DER", backend.ENCODING_DER },
-        .{ "OPENSSL_ENCODING_SMIME", backend.ENCODING_SMIME },
-        .{ "OPENSSL_ENCODING_PEM", backend.ENCODING_PEM },
+        .{ "X509_PURPOSE_SSL_CLIENT", "", c.X509_PURPOSE_SSL_CLIENT },
+        .{ "X509_PURPOSE_SSL_SERVER", "", c.X509_PURPOSE_SSL_SERVER },
+        .{ "X509_PURPOSE_NS_SSL_SERVER", "", c.X509_PURPOSE_NS_SSL_SERVER },
+        .{ "X509_PURPOSE_SMIME_SIGN", "", c.X509_PURPOSE_SMIME_SIGN },
+        .{ "X509_PURPOSE_SMIME_ENCRYPT", "", c.X509_PURPOSE_SMIME_ENCRYPT },
+        .{ "X509_PURPOSE_CRL_SIGN", "", c.X509_PURPOSE_CRL_SIGN },
+        .{ "X509_PURPOSE_ANY", "", c.X509_PURPOSE_ANY },
+        .{ "X509_PURPOSE_OCSP_HELPER", "", c.X509_PURPOSE_OCSP_HELPER },
+        .{ "X509_PURPOSE_TIMESTAMP_SIGN", "", c.X509_PURPOSE_TIMESTAMP_SIGN },
+        .{ "OPENSSL_ALGO_SHA1", "", backend.OPENSSL_ALGO_SHA1 },
+        .{ "OPENSSL_ALGO_MD5", "", backend.OPENSSL_ALGO_MD5 },
+        .{ "OPENSSL_ALGO_MD4", "OPENSSL_NO_MD4", backend.OPENSSL_ALGO_MD4 },
+        .{ "OPENSSL_ALGO_SHA224", "", backend.OPENSSL_ALGO_SHA224 },
+        .{ "OPENSSL_ALGO_SHA256", "", backend.OPENSSL_ALGO_SHA256 },
+        .{ "OPENSSL_ALGO_SHA384", "", backend.OPENSSL_ALGO_SHA384 },
+        .{ "OPENSSL_ALGO_SHA512", "", backend.OPENSSL_ALGO_SHA512 },
+        .{ "OPENSSL_ALGO_RMD160", "OPENSSL_NO_RMD160", backend.OPENSSL_ALGO_RMD160 },
+        .{ "PKCS7_DETACHED", "", c.PKCS7_DETACHED },
+        .{ "PKCS7_TEXT", "", c.PKCS7_TEXT },
+        .{ "PKCS7_NOINTERN", "", c.PKCS7_NOINTERN },
+        .{ "PKCS7_NOVERIFY", "", c.PKCS7_NOVERIFY },
+        .{ "PKCS7_NOCHAIN", "", c.PKCS7_NOCHAIN },
+        .{ "PKCS7_NOCERTS", "", c.PKCS7_NOCERTS },
+        .{ "PKCS7_NOATTR", "", c.PKCS7_NOATTR },
+        .{ "PKCS7_BINARY", "", c.PKCS7_BINARY },
+        .{ "PKCS7_NOSIGS", "", c.PKCS7_NOSIGS },
+        .{ "PKCS7_NOOLDMIMETYPE", "", c.PKCS7_NOOLDMIMETYPE },
+        .{ "PKCS7_NOSMIMECAP", "", c.PKCS7_NOSMIMECAP },
+        .{ "PKCS7_CRLFEOL", "", c.PKCS7_CRLFEOL },
+        .{ "PKCS7_NOCRL", "", c.PKCS7_NOCRL },
+        .{ "PKCS7_NO_DUAL_CONTENT", "", c.PKCS7_NO_DUAL_CONTENT },
+        .{ "OPENSSL_CMS_DETACHED", "", c.CMS_DETACHED },
+        .{ "OPENSSL_CMS_TEXT", "", c.CMS_TEXT },
+        .{ "OPENSSL_CMS_NOINTERN", "", c.CMS_NOINTERN },
+        .{ "OPENSSL_CMS_NOVERIFY", "", c.CMS_NOVERIFY },
+        .{ "OPENSSL_CMS_NOCERTS", "", c.CMS_NOCERTS },
+        .{ "OPENSSL_CMS_NOATTR", "", c.CMS_NOATTR },
+        .{ "OPENSSL_CMS_BINARY", "", c.CMS_BINARY },
+        .{ "OPENSSL_CMS_NOSIGS", "", c.CMS_NOSIGS },
+        .{ "OPENSSL_CMS_OLDMIMETYPE", "", c.CMS_NOOLDMIMETYPE },
+        .{ "OPENSSL_PKCS1_PADDING", "", c.RSA_PKCS1_PADDING },
+        .{ "OPENSSL_NO_PADDING", "", c.RSA_NO_PADDING },
+        .{ "OPENSSL_PKCS1_OAEP_PADDING", "", c.RSA_PKCS1_OAEP_PADDING },
+        .{ "OPENSSL_PKCS1_PSS_PADDING", "", c.RSA_PKCS1_PSS_PADDING },
+        .{ "OPENSSL_RSA_PSS_SALTLEN_DIGEST", "", c.RSA_PSS_SALTLEN_DIGEST },
+        .{ "OPENSSL_RSA_PSS_SALTLEN_AUTO", "", c.RSA_PSS_SALTLEN_AUTO },
+        .{ "OPENSSL_RSA_PSS_SALTLEN_MAX", "", c.RSA_PSS_SALTLEN_MAX },
+        .{ "OPENSSL_CIPHER_RC2_40", "OPENSSL_NO_RC2", backend.PHP_OPENSSL_CIPHER_RC2_40 },
+        .{ "OPENSSL_CIPHER_RC2_128", "OPENSSL_NO_RC2", backend.PHP_OPENSSL_CIPHER_RC2_128 },
+        .{ "OPENSSL_CIPHER_RC2_64", "OPENSSL_NO_RC2", backend.PHP_OPENSSL_CIPHER_RC2_64 },
+        .{ "OPENSSL_CIPHER_DES", "OPENSSL_NO_DES", backend.PHP_OPENSSL_CIPHER_DES },
+        .{ "OPENSSL_CIPHER_3DES", "OPENSSL_NO_DES", backend.PHP_OPENSSL_CIPHER_3DES },
+        .{ "OPENSSL_CIPHER_AES_128_CBC", "", backend.PHP_OPENSSL_CIPHER_AES_128_CBC },
+        .{ "OPENSSL_CIPHER_AES_192_CBC", "", backend.PHP_OPENSSL_CIPHER_AES_192_CBC },
+        .{ "OPENSSL_CIPHER_AES_256_CBC", "", backend.PHP_OPENSSL_CIPHER_AES_256_CBC },
+        .{ "OPENSSL_KEYTYPE_RSA", "", backend.OPENSSL_KEYTYPE_RSA },
+        .{ "OPENSSL_KEYTYPE_DSA", "OPENSSL_NO_DSA", backend.OPENSSL_KEYTYPE_DSA },
+        .{ "OPENSSL_KEYTYPE_DH", "", backend.OPENSSL_KEYTYPE_DH },
+        .{ "OPENSSL_KEYTYPE_EC", "OPENSSL_NO_EC", backend.OPENSSL_KEYTYPE_EC },
+        .{ "OPENSSL_KEYTYPE_X25519", "", backend.OPENSSL_KEYTYPE_X25519 },
+        .{ "OPENSSL_KEYTYPE_ED25519", "", backend.OPENSSL_KEYTYPE_ED25519 },
+        .{ "OPENSSL_KEYTYPE_X448", "", backend.OPENSSL_KEYTYPE_X448 },
+        .{ "OPENSSL_KEYTYPE_ED448", "", backend.OPENSSL_KEYTYPE_ED448 },
+        .{ "OPENSSL_RAW_DATA", "", OPENSSL_RAW_DATA },
+        .{ "OPENSSL_ZERO_PADDING", "", OPENSSL_ZERO_PADDING },
+        .{ "OPENSSL_DONT_ZERO_PAD_KEY", "", OPENSSL_DONT_ZERO_PAD_KEY },
+        .{ "OPENSSL_TLSEXT_SERVER_NAME", "", 1 },
+        .{ "OPENSSL_ENCODING_DER", "", backend.ENCODING_DER },
+        .{ "OPENSSL_ENCODING_SMIME", "", backend.ENCODING_SMIME },
+        .{ "OPENSSL_ENCODING_PEM", "", backend.ENCODING_PEM },
     };
-    inline for (longs) |k| try cs.put(a, k[0], .{ .int = k[1] });
+    // php leaves out what the openssl build was configured without
+    inline for (longs) |k| {
+        if (comptime k[1].len == 0 or !@hasDecl(c, k[1])) try cs.put(a, k[0], .{ .int = k[2] });
+    }
 }
 
 // ---------------------------------------------------------------- argument helpers
@@ -608,15 +613,14 @@ fn openssl_get_cert_locations(ctx: *NativeContext, _: []const Value) RuntimeErro
         .{ "default_default_cert_area", c.X509_get_default_cert_area() },
     };
     inline for (rows) |r| try arr.setCopiedString(ctx.allocator, .{ .string = Value.String.borrowed(r[0]) }, std.mem.span(r[1]));
-    for ([_][]const u8{ "cafile", "capath" }) |name| {
-        var key_buf: [16]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "ini_{s}", .{name}) catch unreachable;
-        var ini_buf: [16]u8 = undefined;
-        const ini_name = std.fmt.bufPrint(&ini_buf, "openssl.{s}", .{name}) catch unreachable;
-        const v = ctx.vm.ini_settings.get(ini_name) orelse "";
-        try arr.setCopiedKey(ctx.allocator, key, .{ .string = try ctx.vm.transientAdopted(try ctx.allocator.dupe(u8, v)) });
-    }
+    try arr.setCopiedString(ctx.allocator, .{ .string = Value.String.borrowed("ini_cafile") }, iniString(ctx.vm, "openssl.cafile"));
+    try arr.setCopiedString(ctx.allocator, .{ .string = Value.String.borrowed("ini_capath") }, iniString(ctx.vm, "openssl.capath"));
     return NativeResult.borrowed(.{ .array = arr });
+}
+
+// zend_ini_str: the setting as the script sees it, "" when unset
+pub fn iniString(vm: *VM, name: []const u8) []const u8 {
+    return vm.ini_settings.get(name) orelse @import("../../ini_config.zig").get(name) orelse "";
 }
 
 // PHP_SSL_REQ_PARSE for functions taking an options array
