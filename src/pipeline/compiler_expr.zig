@@ -2141,6 +2141,13 @@ fn compileCallPlain(self: *Compiler, node: Ast.Node) Error!void {
 
     if (callee.tag == .property_access and callee.main_token == 0) try checkMethodName(self, callee.data.rhs);
     if (hasSplatOrNamed(self.ast, args)) {
+        // the call is on the line it starts on, as without spread or names
+        var call_offset = self.current_source_offset;
+        if (callee.tag == .identifier) call_offset = self.ast.tokens[callee.main_token].start;
+        if (callee.tag == .qualified_name) {
+            const parts = self.ast.extraSlice(callee.data.lhs);
+            if (parts.len > 0) call_offset = self.ast.tokens[parts[0]].start;
+        }
         if (callee.tag == .property_access and self.isDynamicProp(callee)) {
             try self.compileNode(callee.data.lhs);
             if (callee.main_token == 0) {
@@ -2151,12 +2158,14 @@ fn compileCallPlain(self: *Compiler, node: Ast.Node) Error!void {
                 try self.emitGetVar(var_name);
             }
             var guards = try emitSpreadArgs(self, args);
+            self.current_source_offset = call_offset;
             try emitCallOp(self, &guards, .method_call_dynamic_spread, .{});
         } else if (callee.tag == .identifier) {
             const raw_name = self.ast.tokenSlice(callee.main_token);
             const name = try self.callTargetName(raw_name, self.resolveFunctionName(raw_name));
             const idx = try self.addConstant(.{ .string = Value.String.borrowed(name) });
             var guards = try emitSpreadArgs(self, args);
+            self.current_source_offset = call_offset;
             try emitCallOp(self, &guards, .call_spread, .{ .a = idx });
         } else if (callee.tag == .qualified_name) {
             const parts = self.ast.extraSlice(callee.data.lhs);
@@ -2164,6 +2173,7 @@ fn compileCallPlain(self: *Compiler, node: Ast.Node) Error!void {
             const name = try self.callTargetName(null, try self.resolveQualifiedNonClassName(fqn, callee.data.rhs));
             const idx = try self.addConstant(.{ .string = Value.String.borrowed(name) });
             var guards = try emitSpreadArgs(self, args);
+            self.current_source_offset = call_offset;
             try emitCallOp(self, &guards, .call_spread, .{ .a = idx });
         } else if (callee.tag == .static_prop_access and callee.main_token != 0 and self.ast.tokens[callee.main_token].tag == .variable) {
             const class_node = self.ast.nodes[callee.data.lhs];
@@ -2178,6 +2188,7 @@ fn compileCallPlain(self: *Compiler, node: Ast.Node) Error!void {
             }
             try self.emitGetVar(var_name);
             var guards = try emitSpreadArgs(self, args);
+            self.current_source_offset = call_offset;
             try emitCallOp(self, &guards, .static_call_dyn_both_spread, .{});
         } else {
             // the callable is evaluated before its arguments (php's
@@ -2186,6 +2197,7 @@ fn compileCallPlain(self: *Compiler, node: Ast.Node) Error!void {
             try self.compileNode(node.data.lhs);
             var guards = try emitSpreadArgs(self, args);
             try self.emitOp(.swap);
+            self.current_source_offset = call_offset;
             try emitCallOp(self, &guards, .call_indirect_spread, .{});
         }
     } else if (callee.tag == .identifier) {
@@ -4465,27 +4477,34 @@ pub fn compileNewExpr(self: *Compiler, node: Ast.Node) Error!void {
         break :blk raw_name;
     } else self.resolveClassName(raw_name);
     const args = self.ast.extraSlice(node.data.lhs);
+    // the constructor call is on the line `new` is on (zend_compile_new)
+    const call_offset = self.current_source_offset;
     const name_idx = try self.addConstant(.{ .string = Value.String.borrowed(class_name) });
     try self.emitOp(.new_reserve_class);
     try self.emitU16(name_idx);
     if (hasSplatOrNamed(self.ast, args)) {
         var guards = try emitSpreadArgs(self, args);
+        self.current_source_offset = call_offset;
         try emitCallOp(self, &guards, .new_obj, .{ .a = name_idx, .argc = 0xFF });
     } else {
         var guards = try compileArgs(self, args);
+        self.current_source_offset = call_offset;
         try emitCallOp(self, &guards, .new_obj, .{ .a = name_idx, .argc = @intCast(args.len) });
     }
     try self.emitOp(.new_end);
 }
 
 pub fn compileNewExprDynamic(self: *Compiler, node: Ast.Node) Error!void {
+    const call_offset = self.current_source_offset;
     try compileClassRef(self, node.data.lhs);
     const args = self.ast.extraSlice(node.data.rhs);
     if (hasSplatOrNamed(self.ast, args)) {
         var guards = try emitSpreadArgs(self, args);
+        self.current_source_offset = call_offset;
         try emitCallOp(self, &guards, .new_obj_dynamic, .{ .argc = 0xFF });
     } else {
         var guards = try compileArgs(self, args);
+        self.current_source_offset = call_offset;
         try emitCallOp(self, &guards, .new_obj_dynamic, .{ .argc = @intCast(args.len) });
     }
 }
