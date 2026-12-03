@@ -754,6 +754,9 @@ pub const ClassDef = struct {
     // reflection's newInstance) fails with this message, as php's
     // create_object handler does
     construct_refusal: ?[]const u8 = null,
+    // the refusal's exception class (PDORow's get_constructor throws a
+    // PDOException)
+    construct_refusal_class: []const u8 = "Error",
     // an internal class php refuses to clone though it holds no native handle
     uncloneable: bool = false,
     native_cleanup: ?*const fn (*PhpObject) bool = null,
@@ -8302,7 +8305,7 @@ pub const VM = struct {
                             try self.pushOverloadedElement(arr_val.object, result) orelse continue;
                         } else self.pushCallResult(result);
                     } else if (arr_val == .object and op != .array_get_unset and self.classHook(arr_val.object.class_name, "native_read_dimension") != null and
-                        (key == .object or key == .generator))
+                        (key == .object or key == .generator or self.classHook(arr_val.object.class_name, "native_has_dimension") != null))
                     {
                         // a quiet fetch through the class's own handlers:
                         // empty() asks has_dimension, `??` reads quietly
@@ -13879,7 +13882,7 @@ pub const VM = struct {
                         }
                         if (cls_ref.construct_refusal) |msg| {
                             self.dropN(arg_count);
-                            if (try self.throwBuiltinException("Error", msg)) continue;
+                            if (try self.throwBuiltinException(cls_ref.construct_refusal_class, msg)) continue;
                             return error.RuntimeError;
                         }
                     }
@@ -14157,7 +14160,7 @@ pub const VM = struct {
                     };
                     if (self.classes.get(class_name)) |cls_ref| if (cls_ref.construct_refusal) |msg| {
                         self.dropN(ac + 1);
-                        if (try self.throwBuiltinException("Error", msg)) continue;
+                        if (try self.throwBuiltinException(cls_ref.construct_refusal_class, msg)) continue;
                         return error.RuntimeError;
                     };
 

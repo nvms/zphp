@@ -594,7 +594,13 @@ fn doKeyPairFetch(ctx: *NativeContext, stmt: *Stmt, ori: i64, offset: i64, conta
 // zend_update_property_ex from the scope `scope` (null: the global scope)
 fn updateProperty(ctx: *NativeContext, scope: ?[]const u8, obj: *PhpObject, name: []const u8, val: Value) RuntimeError!void {
     const vm = ctx.vm;
-    const decl = vm.propertyDeclaration(obj.class_name, name);
+    var decl = vm.propertyDeclaration(obj.class_name, name);
+    // an ancestor's private property is invisible outside that ancestor: the
+    // name is undeclared there (zend_get_property_offset)
+    if (decl.declared and decl.visibility == .private and !std.ascii.eqlIgnoreCase(decl.defining_class, obj.class_name)) {
+        const in_scope = if (scope) |s| std.ascii.eqlIgnoreCase(s, decl.defining_class) else false;
+        if (!in_scope) decl.declared = false;
+    }
     if (decl.declared) {
         const accessible = switch (decl.visibility) {
             .public => true,
@@ -639,7 +645,7 @@ fn updateProperty(ctx: *NativeContext, scope: ?[]const u8, obj: *PhpObject, name
             if (pending(ctx)) return;
         },
     }
-    try obj.set(ctx.allocator, name, val);
+    if (obj.getSlotIndex(name) != null) try obj.setDynamic(ctx.allocator, name, val) else try obj.set(ctx.allocator, name, val);
 }
 
 // pdo_call_fetch_object_constructor: true when it failed
@@ -726,8 +732,8 @@ fn doFetch(ctx: *NativeContext, stmt: *Stmt, how_in: i64, ori: i64, offset: i64,
                 const name_v = try fetchValue(ctx, stmt, column_index, null);
                 column_index += 1;
                 defer dropValue(ctx.vm, name_v);
-                // a class name the column doesn't give is stdClass
-                ce = if (name_v == .string) try dbh_mod.lookupClass(ctx, name_v.string.bytes()) else null;
+                // a name no class has is stdClass; no name keeps the fetch class
+                if (name_v == .string) ce = try dbh_mod.lookupClass(ctx, name_v.string.bytes());
                 if (pending(ctx)) return false;
                 if (ce == null) ce = "stdClass";
             } else if (ce == null) {
@@ -1158,7 +1164,6 @@ pub fn fetchAll(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
                     try result.set(ctx.allocator, key, .{ .array = fresh });
                 }
             }
-            group_key = .null;
         }
     } else {
         while (try doFetch(ctx, stmt, how, driver.FETCH_ORI_NEXT, 0, null, &data)) {
@@ -1903,10 +1908,13 @@ pub fn register(vm: *VM, a: Allocator) !void {
         try def.methods.put(a, m[0], .{ .name = m[0], .arity = 0 });
         try vm.native_fns.put(a, "PDOStatement::" ++ m[0], m[1]);
     }
+    // queryString is the first property a subclass's object lists
+    def.slot_layout = try vm.buildSlotLayout(&def);
     try vm.classes.put(a, "PDOStatement", def);
 
     var row = ClassDef{
         .name = "PDORow",
+        .construct_refusal_class = "PDOException",
         .is_final = true,
         .uncloneable = true,
         .native_cleanup = rowCleanup,

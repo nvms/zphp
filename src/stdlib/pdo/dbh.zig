@@ -355,7 +355,6 @@ fn createDriverSpecificObject(ctx: *NativeContext, drv: *const driver.Driver, ca
 // the first line of what a uri: DSN names (dsn_from_uri), the caller frees it
 fn dsnFromUri(ctx: *NativeContext, uri: []const u8) RuntimeError!?[]u8 {
     const r = try ctx.callFunction("file_get_contents", &.{.{ .string = Value.String.borrowed(uri) }});
-    defer ctx.vm.releaseValue(r);
     if (pending(ctx) or r != .string) return null;
     const text = r.string.bytes();
     // php_stream_get_line with a 512 byte buffer keeps the line's end
