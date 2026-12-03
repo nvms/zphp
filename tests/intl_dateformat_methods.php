@@ -40,9 +40,12 @@ var_dump(datefmt_parse($p, 'xx 2001-02-03', $pos), $pos);
 $pos = 100;
 var_dump($p->parse('2001-02-03', $pos), $pos);
 var_dump($p->parse('garbage'), $p->getErrorCode(), $p->getErrorMessage());
-var_dump($p->localtime('2001-02-03', $lpos), $lpos);
-var_dump(datefmt_localtime($p, 'bad'), intl_get_error_message());
-var_dump($p->parseToCalendar('1999-12-31', $cpos), $cpos, $p->getCalendarObject()->get(IntlCalendar::FIELD_YEAR));
+// fields the pattern lacks keep the calendar's current time, so these name
+// every field
+$t = new IntlDateFormatter('en_US', IntlDateFormatter::NONE, IntlDateFormatter::NONE, 'UTC', null, 'yyyy-MM-dd HH:mm:ss');
+var_dump($t->localtime('2001-02-03 04:05:06', $lpos), $lpos);
+var_dump(datefmt_localtime($t, 'bad'), intl_get_error_message());
+var_dump($t->parseToCalendar('1999-12-31 23:59:58', $cpos), $cpos, $t->getCalendarObject()->get(IntlCalendar::FIELD_YEAR));
 $bad = [];
 show(fn() => $p->parse('2001-02-03', $bad));
 
