@@ -5,7 +5,7 @@ const PhpObject = @import("../runtime/value.zig").PhpObject;
 const NativeHandle = @import("../runtime/value.zig").NativeHandle;
 const NativeContext = @import("../runtime/vm.zig").NativeContext;
 const RuntimeError = error{ RuntimeError, OutOfMemory };
-const pdo = @import("pdo.zig");
+const pdo = @import("pdo/legacy.zig");
 const NativeResult = @import("../runtime/native_result.zig").NativeResult;
 
 const pg = struct {

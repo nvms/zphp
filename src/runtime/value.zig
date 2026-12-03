@@ -1319,8 +1319,11 @@ pub const NativeHandle = struct {
         ldap_result,
         mysqli,
         mysqli_result,
-        pdo_sqlite,
-        pdo_sqlite_stmt,
+        // a PDO object's handle and a PDOStatement's (pdo/driver.zig), a PDORow's
+        // statement
+        pdo_dbh,
+        pdo_stmt,
+        pdo_row,
         pdo_mysql,
         pdo_mysql_stmt,
         pdo_pgsql,

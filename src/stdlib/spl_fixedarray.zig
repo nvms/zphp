@@ -477,6 +477,18 @@ pub fn internalIterator(ctx: *NativeContext, obj: *PhpObject) RuntimeError!*PhpO
     return it;
 }
 
+// a PDOStatement's iterator (pdo_stmt_iter_funcs), which has no rewind
+fn isPdo(ctx: *NativeContext, obj: *PhpObject) bool {
+    return ctx.vm.isInstanceOf(obj.class_name, "PDOStatement");
+}
+
+const pdo_it = @import("pdo/pdo.zig");
+
+fn iiIndex(it: *PhpObject) i64 {
+    const v = it.get("__ii_index");
+    return if (v == .int) v.int else 0;
+}
+
 fn isPeriod(ctx: *NativeContext, obj: *PhpObject) bool {
     return ctx.vm.isInstanceOf(obj.class_name, "DatePeriod");
 }
@@ -585,6 +597,7 @@ fn iiPos(it: *PhpObject) i64 {
 fn iiCurrent(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::current", args);
     if (isPeriod(ctx, ii.target)) return NativeResult.borrowed(try period_it.periodIterCurrent(ctx, ii.target));
+    if (isPdo(ctx, ii.target)) return NativeResult.share(pdo_it.iterCurrent(ii.it));
     const pos = iiPos(ii.it);
     if (pos < 0 or pos >= sizeOf(ii.target)) {
         try outOfRange(ctx);
@@ -596,6 +609,7 @@ fn iiCurrent(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult
 fn iiKey(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::key", args);
     if (isPeriod(ctx, ii.target)) return NativeResult.scalar(period_it.periodIterKey(ii.it));
+    if (isPdo(ctx, ii.target)) return NativeResult.scalar(pdo_it.iterKey(ii.it));
     return NativeResult.scalar(.{ .int = iiPos(ii.it) });
 }
 
@@ -605,6 +619,13 @@ fn iiNext(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
         try period_it.periodIterNext(ctx, ii.target, ii.it);
         return NativeResult.scalar(.null);
     }
+    if (isPdo(ctx, ii.target)) {
+        // the index moves first, as foreach's does
+        try ii.it.set(ctx.allocator, "__ii_index", .{ .int = iiIndex(ii.it) + 1 });
+        try pdo_it.iterNext(ctx, ii.target, ii.it);
+        if (ctx.vm.pending_exception != null) return error.RuntimeError;
+        return NativeResult.scalar(.null);
+    }
     try ii.it.set(ctx.allocator, "__ii_pos", .{ .int = iiPos(ii.it) + 1 });
     return NativeResult.scalar(.null);
 }
@@ -612,6 +633,7 @@ fn iiNext(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 fn iiValid(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::valid", args);
     if (isPeriod(ctx, ii.target)) return NativeResult.scalar(.{ .bool = period_it.periodIterValid(ii.target, ii.it) });
+    if (isPdo(ctx, ii.target)) return NativeResult.scalar(.{ .bool = pdo_it.iterValid(ii.it) });
     const pos = iiPos(ii.it);
     return NativeResult.scalar(.{ .bool = pos >= 0 and pos < sizeOf(ii.target) });
 }
@@ -621,6 +643,11 @@ fn iiRewind(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     const ii = try iiFetch(ctx, "InternalIterator::rewind", args);
     if (isPeriod(ctx, ii.target)) {
         if (was_rewound) try period_it.periodIterRewind(ctx, ii.target, ii.it);
+        return NativeResult.scalar(.null);
+    }
+    if (isPdo(ctx, ii.target)) {
+        // no rewind: allowed before the iteration moved
+        if (iiIndex(ii.it) != 0) return sic.throwNow(ctx, "Error", "Iterator does not support rewinding", .{});
         return NativeResult.scalar(.null);
     }
     try ii.it.set(ctx.allocator, "__ii_pos", .{ .int = 0 });

@@ -3204,7 +3204,7 @@ pub const VM = struct {
         try @import("../stdlib/spl_heap.zig").register(vm, allocator);
         try @import("../stdlib/spl_fixedarray.zig").register(vm, allocator);
         try @import("../stdlib/spl_observer.zig").register(vm, allocator);
-        try @import("../stdlib/pdo.zig").register(vm, allocator);
+        try @import("../stdlib/pdo/pdo.zig").register(vm, allocator);
         try @import("../stdlib/websocket.zig").register(vm, allocator);
         try @import("../stdlib/filesystem.zig").register(vm, allocator);
         try @import("../stdlib/stream_filters.zig").register(vm, allocator);
@@ -4251,7 +4251,7 @@ pub const VM = struct {
             f.suspend_value = .null;
             f.return_value = .null;
         };
-        @import("../stdlib/pdo.zig").cleanupResources(self.objects);
+        @import("../stdlib/pdo/pdo.zig").cleanupResources(self.objects);
         self.teardownCaptures();
         // cleanup subsystem resources before freeing strings, because cleanup
         // reads class_name from each object and those names may live in self.strings
@@ -28563,6 +28563,36 @@ pub const VM = struct {
                 break :blk cell;
             },
         };
+    }
+
+    // a native method's by-reference argument as a reference it keeps, as
+    // PDOStatement::bindParam keeps php's zval reference: the caller's
+    // variable becomes a reference if it isn't one, and the native holds a
+    // binder on the cell until releaseNativeCell
+    pub fn retainNativeArgCell(self: *VM, arg_index: usize, arg_count: usize) RuntimeError!?*Value {
+        const sources = self.callerArgSources(arg_count);
+        if (arg_index >= sources.len) return null;
+        const caller = if (self.inNativeMethodFrame()) &self.frames[self.frame_count - 2] else self.currentFrame();
+        const cell: *Value = switch (sources[arg_index]) {
+            .none => return null,
+            .cell => |c| c.value,
+            .simple => |name| blk: {
+                if (isSuperglobal(name)) break :blk try self.superglobalCell(name);
+                if (caller.ref_slots.get(name)) |existing| break :blk existing;
+                var bound = self.frameVariable(caller, name) orelse .null;
+                if (bound == .array and bound.array.refcount > 1) bound = .{ .array = try self.shallowCloneCow(bound.array) };
+                const fresh = try self.newRefCell();
+                self.setCell(fresh, bound);
+                try self.bindRefSlot(&caller.ref_slots, name, fresh);
+                break :blk fresh;
+            },
+        };
+        self.bindCell(cell);
+        return cell;
+    }
+
+    pub fn releaseNativeCell(self: *VM, cell: *Value) void {
+        self.unbindCell(cell);
     }
 
     fn writebackStatics(self: *VM) !void {

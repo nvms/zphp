@@ -2362,6 +2362,7 @@ pub const foreach_recursive: u8 = 1;
 pub const foreach_dllist: u8 = 2;
 pub const foreach_fixedarray: u8 = 3;
 pub const foreach_period: u8 = 4;
+pub const foreach_pdo: u8 = 5;
 
 pub fn foreachDirect(vm: *VM, obj: *PhpObject) u8 {
     if (vm.isInstanceOf(obj.class_name, "SplDoublyLinkedList") and !userIterated(vm, obj.class_name)) return foreach_dllist;
@@ -2369,6 +2370,8 @@ pub fn foreachDirect(vm: *VM, obj: *PhpObject) u8 {
     if (vm.isInstanceOf(obj.class_name, "SplFixedArray") and !userMethod(vm, obj.class_name, "getIterator")) return foreach_fixedarray;
     // DatePeriod's get_iterator (date_object_period_get_iterator)
     if (vm.isInstanceOf(obj.class_name, "DatePeriod") and !userMethod(vm, obj.class_name, "getIterator")) return foreach_period;
+    // PDOStatement's get_iterator (pdo_stmt_iter_get)
+    if (vm.isInstanceOf(obj.class_name, "PDOStatement") and !userMethod(vm, obj.class_name, "getIterator")) return foreach_pdo;
     if (!ownIterator(vm, obj)) return 0;
     const r = recRaw(obj) orelse return 0;
     return if (r.levels() != null) foreach_recursive else 0;
@@ -2387,6 +2390,19 @@ pub fn foreachStep(vm: *VM, obj: *PhpObject, marker: *PhpObject, comptime step: 
             .current => result = try dt.periodIterCurrent(&ctx, obj),
             .key => result = dt.periodIterKey(marker),
             .next => try dt.periodIterNext(&ctx, obj, marker),
+        }
+        if (pending(&ctx)) return error.RuntimeError;
+        return result;
+    }
+    if (marker.native.extra == foreach_pdo) {
+        const pdo = @import("pdo/pdo.zig");
+        var result: Value = .null;
+        switch (step) {
+            .rewind => _ = try pdo.iterBegin(&ctx, obj, marker),
+            .valid => result = .{ .bool = pdo.iterValid(marker) },
+            .current => result = pdo.iterCurrent(marker),
+            .key => result = pdo.iterKey(marker),
+            .next => try pdo.iterNext(&ctx, obj, marker),
         }
         if (pending(&ctx)) return error.RuntimeError;
         return result;
