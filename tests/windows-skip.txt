@@ -99,3 +99,4 @@ soap_do_request_override.php: the runner's php has no soap extension
 tls_session_resumption.php: the test forks its servers with pcntl_fork, which windows lacks
 tls_psk_early_data.php: the test forks its servers with pcntl_fork, which windows lacks
 tls_async_connect.php: the test forks its server with pcntl_fork, which windows lacks
+tls_openssl_error_string.php: the test forks its server with pcntl_fork, which windows lacks
