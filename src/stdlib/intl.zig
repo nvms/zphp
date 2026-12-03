@@ -171,10 +171,8 @@ fn closeHook(comptime T: type, comptime kind: NativeHandle.Kind, comptime closeF
     }.hook;
 }
 
-const closeTranslit = closeHook(UTransliterator, .transliterator, zphp_utrans_close);
 const closeBrk = closeHook(ZphpBrk, .break_iterator, zphp_ubrk_close);
 
-const cloneTranslit = cloneHook(UTransliterator, .transliterator, zphp_utrans_clone, zphp_utrans_close);
 const cloneBrk = cloneHook(ZphpBrk, .break_iterator, zphp_ubrk_clone, zphp_ubrk_close);
 
 // utf-8 → utf-16. shrinks to actual length so caller can free the returned slice
@@ -214,46 +212,6 @@ fn u16ToResult(ctx: *NativeContext, s: []const u16) !NativeResult {
 }
 
 // ---------------- Normalizer ----------------
-
-fn getTranslit(obj: *const PhpObject) ?*UTransliterator {
-    return obj.native.get(UTransliterator, .transliterator);
-}
-
-fn transCreateStatic(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.null);
-    const id_u16 = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(id_u16);
-    var status: UErrorCode = U_ZERO_ERROR;
-    const dir: i32 = if (args.len > 1 and args[1] == .int and args[1].int == 1) 1 else 0;
-    const t = zphp_utrans_openU(id_u16.ptr, @intCast(id_u16.len), dir, null, 0, null, &status);
-    if (status > U_ZERO_ERROR or t == null) return NativeResult.scalar(.null);
-    const obj = try ctx.createObject("Transliterator");
-    obj.native = handle(.transliterator, t.?);
-    try obj.set(ctx.allocator, "id", .{ .string = args[0].string });
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn transTransliterate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const t = getTranslit(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-
-    const cap: i32 = @intCast(u16src.len * 4 + 16);
-    const buf = try ctx.allocator.alloc(u16, @intCast(cap));
-    defer ctx.allocator.free(buf);
-    @memcpy(buf[0..u16src.len], u16src);
-
-    var text_len: i32 = @intCast(u16src.len);
-    var limit: i32 = text_len;
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_utrans_transUChars(t, buf.ptr, &text_len, cap, 0, &limit, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(text_len)]);
-}
-
-// ---------------- IDNA (idn_to_ascii / idn_to_utf8) ----------------
 
 fn getBrk(obj: *const PhpObject) ?*ZphpBrk {
     return obj.native.get(ZphpBrk, .break_iterator);
@@ -450,8 +408,6 @@ pub fn intlRecord(vm: *@import("../runtime/vm.zig").VM, status: UErrorCode) bool
 }
 
 pub const entries = .{
-    .{ "transliterator_transliterate", intlWrap(transliteratorTransliterate) },
-    .{ "transliterator_create", intlWrap(transCreateStatic) },
     .{ "grapheme_strlen", intlWrapFailing(graphemeStrlen, .null) },
     .{ "grapheme_substr", intlWrap(graphemeSubstr) },
     .{ "grapheme_strpos", intlWrap(graphemeStrpos) },
@@ -870,49 +826,7 @@ fn freeGraphemeUnits(ctx: *NativeContext, units: []const []u16) void {
     ctx.allocator.free(units);
 }
 
-// procedural shim: accepts a Transliterator instance or an ID string
-fn transliteratorTransliterate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-
-    var t_obj: ?*PhpObject = null;
-    var owned = false;
-    defer if (owned and t_obj != null) {
-        if (getTranslit(t_obj.?)) |tr| zphp_utrans_close(tr);
-    };
-
-    switch (args[0]) {
-        .object => |o| {
-            if (!std.mem.eql(u8, o.class_name, "Transliterator")) return NativeResult.scalar(.{ .bool = false });
-            t_obj = o;
-        },
-        .string => {
-            const created = (try transCreateStatic(ctx, args[0..1])).value;
-            if (created != .object) return NativeResult.scalar(.{ .bool = false });
-            t_obj = created.object;
-            owned = false; // the wrapper is tracked by ctx; native close would double-free
-        },
-        else => return NativeResult.scalar(.{ .bool = false }),
-    }
-
-    const t = getTranslit(t_obj.?) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[1].string.bytes());
-    defer ctx.allocator.free(u16src);
-
-    const cap: i32 = @intCast(u16src.len * 4 + 16);
-    const buf = try ctx.allocator.alloc(u16, @intCast(cap));
-    defer ctx.allocator.free(buf);
-    @memcpy(buf[0..u16src.len], u16src);
-
-    var text_len: i32 = @intCast(u16src.len);
-    var limit: i32 = text_len;
-    var status: UErrorCode = U_ZERO_ERROR;
-    zphp_utrans_transUChars(t, buf.ptr, &text_len, cap, 0, &limit, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(text_len)]);
-}
-
 pub fn register(vm: *VM, a: Allocator) !void {
-    try registerTransliteratorClass(vm, a);
     try registerBreakIteratorClass(vm, a);
     try @import("intlchar.zig").register(vm, a);
 }
@@ -982,24 +896,10 @@ fn registerBreakIteratorClass(vm: *VM, a: Allocator) !void {
     }
 }
 
-fn registerTransliteratorClass(vm: *VM, a: Allocator) !void {
-    var def = ClassDef{ .name = "Transliterator", .native_cleanup = closeTranslit, .native_clone = cloneTranslit };
-    try def.methods.put(a, "create", .{ .name = "create", .arity = 1, .is_static = true });
-    try def.methods.put(a, "transliterate", .{ .name = "transliterate", .arity = 1 });
-    try def.constant_order.append(a, "FORWARD");
-    try def.constants.put(a, "FORWARD", .{ .int = 0 });
-    try def.constant_order.append(a, "REVERSE");
-    try def.constants.put(a, "REVERSE", .{ .int = 1 });
-    try vm.classes.put(a, "Transliterator", def);
-    try vm.native_fns.put(a, "Transliterator::create", intlWrap(transCreateStatic));
-    try vm.native_fns.put(a, "Transliterator::transliterate", intlWrap(transTransliterate));
-}
-
 pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
     for (objects.items) |obj| {
         if (obj.pooled) continue;
         switch (obj.native.kind) {
-            .transliterator => if (getTranslit(obj)) |t| zphp_utrans_close(t),
             .break_iterator => if (getBrk(obj)) |w| zphp_ubrk_close(w),
             else => {},
         }

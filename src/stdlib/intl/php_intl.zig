@@ -303,6 +303,15 @@ pub fn thisObject(ctx: *NativeContext) ?*PhpObject {
     return if (v == .object) v.object else null;
 }
 
+// php_error_docref(NULL, E_WARNING, ...): the message after the active
+// function's name
+pub fn docrefWarning(ctx: *NativeContext, comptime fmt: []const u8, args: anytype) RuntimeError!void {
+    const func = intl_error.activeFunction(ctx.vm);
+    const msg = try std.fmt.allocPrint(ctx.allocator, "{s}(): " ++ fmt, .{func} ++ args);
+    defer ctx.allocator.free(msg);
+    try ctx.vm.emitWarning(msg);
+}
+
 // zend_throw_error(NULL, ...)
 pub fn throwError(ctx: *NativeContext, class: []const u8, comptime fmt: []const u8, args: anytype) RuntimeError {
     const msg = try std.fmt.allocPrint(ctx.allocator, fmt, args);
@@ -398,7 +407,8 @@ pub const entries = [_]Entry{
     @import("formatter.zig").entries ++
     @import("msgformat.zig").entries ++
     @import("normalizer_normalize.zig").entries ++
-    @import("idn.zig").entries;
+    @import("idn.zig").entries ++
+    @import("transliterator_methods.zig").entries;
 
 // ---------------------------------------------------------------- registration
 
@@ -431,6 +441,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("listformatter_class.zig").register(vm, a);
     try @import("rangeformatter_class.zig").register(vm, a);
     try @import("normalizer_class.zig").register(vm, a);
+    try @import("transliterator_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
@@ -448,6 +459,7 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .intl_message_formatter => _ = @import("msgformat_class.zig").cleanup(obj),
             .list_formatter => _ = @import("listformatter_class.zig").cleanup(obj),
             .intl_range_formatter => _ = @import("rangeformatter_class.zig").cleanup(obj),
+            .transliterator => _ = @import("transliterator_class.zig").cleanup(obj),
             else => {},
         }
     }
