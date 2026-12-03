@@ -81,7 +81,10 @@ var_dump($errno, $errstr);
 finish($pid);
 
 echo "-- a server that hangs up\n";
-[$name, $pid] = serve('tcp', [], function ($conn) {});
+// it reads the client's hello first: closing with unread data sends a reset
+// instead of an orderly close, and whether the client sees that depends on
+// timing
+[$name, $pid] = serve('tcp', [], function ($conn) { fread($conn, 65536); });
 var_dump(stream_socket_client("ssl://$name", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, stream_context_create(['ssl' => ['verify_peer' => false]])));
 var_dump($errno, $errstr);
 finish($pid);
