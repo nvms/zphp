@@ -637,3 +637,58 @@ pub fn pemReadBioPublicKey(in: *c.BIO) ?*c.EVP_PKEY {
 pub fn pemReadBioPrivateKey(in: *c.BIO, cb: ?*const fn ([*c]u8, c_int, c_int, ?*anyopaque) callconv(.c) c_int, u: ?*anyopaque) ?*c.EVP_PKEY {
     return c.PEM_read_bio_PrivateKey_ex(in, null, cb, u, openssl.libctx(), openssl.propq);
 }
+
+// php_openssl_pem_read_bio_x509_req
+pub fn pemReadBioX509Req(in: *c.BIO) ?*c.X509_REQ {
+    var xr: ?*c.X509_REQ = c.X509_REQ_new_ex(openssl.libctx(), openssl.propq) orelse return null;
+    if (c.PEM_read_bio_X509_REQ(in, &xr, null, null) == null) {
+        c.X509_REQ_free(xr);
+        return null;
+    }
+    return xr;
+}
+
+// php_openssl_pem_read_bio_x509_info
+pub fn pemReadBioX509Info(in: *c.BIO) ?*c.struct_stack_st_X509_INFO {
+    return c.PEM_X509_INFO_read_bio_ex(in, null, null, null, openssl.libctx(), openssl.propq);
+}
+
+// php_openssl_pem_read_bio_pkcs7
+pub fn pemReadBioPkcs7(in: *c.BIO) ?*c.PKCS7 {
+    var p: ?*c.PKCS7 = c.PKCS7_new_ex(openssl.libctx(), openssl.propq) orelse return null;
+    if (c.PEM_read_bio_PKCS7(in, @ptrCast(&p), null, null) == null) {
+        c.PKCS7_free(p);
+        return null;
+    }
+    return p;
+}
+
+// php_openssl_pem_read_bio_cms
+pub fn pemReadBioCms(in: *c.BIO) ?*c.CMS_ContentInfo {
+    var ci: ?*c.CMS_ContentInfo = c.CMS_ContentInfo_new_ex(openssl.libctx(), openssl.propq) orelse return null;
+    if (c.PEM_read_bio_CMS(in, &ci, null, null) == null) {
+        c.CMS_ContentInfo_free(ci);
+        return null;
+    }
+    return ci;
+}
+
+// php_openssl_d2i_bio_cms
+pub fn d2iBioCms(in: *c.BIO) ?*c.CMS_ContentInfo {
+    var ci: ?*c.CMS_ContentInfo = c.CMS_ContentInfo_new_ex(openssl.libctx(), openssl.propq) orelse return null;
+    if (c.d2i_CMS_bio(in, &ci) == null) {
+        c.CMS_ContentInfo_free(ci);
+        return null;
+    }
+    return ci;
+}
+
+// php_openssl_smime_read_cms
+pub fn smimeReadCms(bio: *c.BIO, bcont: *?*c.BIO) ?*c.CMS_ContentInfo {
+    var ci: ?*c.CMS_ContentInfo = c.CMS_ContentInfo_new_ex(openssl.libctx(), openssl.propq) orelse return null;
+    if (c.SMIME_read_CMS_ex(bio, 0, bcont, &ci) == null) {
+        c.CMS_ContentInfo_free(ci);
+        return null;
+    }
+    return ci;
+}

@@ -1,0 +1,41 @@
+# the config the certificate tests make requests and certificates with
+[ req ]
+default_bits = 2048
+default_md = sha256
+distinguished_name = req_dn
+attributes = req_attrs
+string_mask = utf8only
+encrypt_key = no
+
+[ req_dn ]
+countryName = Country
+countryName_default = NZ
+organizationName = Organization
+organizationName_default = zphp tests
+0.organizationalUnitName = Unit
+0.organizationalUnitName_default = certificates
+
+[ req_attrs ]
+unstructuredName = zphp
+
+[ v3_req ]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+subjectAltName = DNS:req.example.test, email:req@example.test
+
+[ v3_ca ]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+
+[ v3_leaf ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = clientAuth, emailProtection
+subjectAltName = DNS:leaf.example.test, DNS:*.leaf.example.test, email:leaf@example.test, URI:https://leaf.example.test/, IP:192.0.2.7, IP:2001:db8::7
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+1.2.3.4.5 = ASN1:UTF8String:zphp
+
+[ broken_ext ]
+basicConstraints = nonsense

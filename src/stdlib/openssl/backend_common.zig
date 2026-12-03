@@ -12,6 +12,7 @@ const vm_mod = @import("../../runtime/vm.zig");
 const NativeContext = vm_mod.NativeContext;
 const array_diff = @import("../array_diff.zig");
 const strings = @import("../strings.zig");
+const platform = @import("../../platform.zig");
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 
 const storeErrors = openssl.storeErrors;
@@ -364,6 +365,608 @@ pub fn x509FromStr(ctx: *NativeContext, cert_str: []const u8, arg_num: usize, is
         return null;
     }
     return cert;
+}
+
+// a certificate and whether the caller frees it: a string makes a new
+// one, an OpenSSLCertificate lends its own
+pub const Cert = struct { x509: *c.X509, owned: bool };
+
+pub fn freeCert(cert: ?Cert) void {
+    if (cert) |x| if (x.owned) c.X509_free(x.x509);
+}
+
+// php_openssl_x509_from_param
+pub fn x509FromParam(ctx: *NativeContext, param: openssl.ObjOrStr, arg_num: usize) RuntimeError!?Cert {
+    switch (param) {
+        .obj => |o| return .{ .x509 = openssl.certificateOf(o) orelse return null, .owned = false },
+        .str => |s| return .{ .x509 = try x509FromStr(ctx, s, arg_num, false, null) orelse return null, .owned = true },
+    }
+}
+
+// php_openssl_x509_from_zval
+pub fn x509FromZval(ctx: *NativeContext, val: Value, arg_num: usize, is_from_array: bool, option_name: ?[]const u8) RuntimeError!?Cert {
+    if (openssl.isCertificate(val)) return .{ .x509 = openssl.certificateOf(val.object) orelse return null, .owned = false };
+    const str = try tryGetString(ctx, val) orelse return null;
+    return .{ .x509 = try x509FromStr(ctx, str, arg_num, is_from_array, option_name) orelse return null, .owned = true };
+}
+
+// add_assoc_stringl with a key the array keeps its own copy of
+pub fn setCopied(a: std.mem.Allocator, arr: *PhpArray, key: []const u8, bytes: []const u8) RuntimeError!void {
+    const v = try Value.String.create(a, bytes);
+    defer v.release();
+    try arr.setCopiedKey(a, key, .{ .string = v });
+}
+
+// php_openssl_add_assoc_name_entry: the name's entries by (short) name, a
+// name met again turning into a list. key null adds them to val itself
+pub fn addAssocNameEntry(ctx: *NativeContext, val: *PhpArray, key: ?[]const u8, name: ?*const c.X509_NAME, shortname: bool) RuntimeError!void {
+    const a = ctx.allocator;
+    const subitem = if (key != null) try ctx.createArray() else val;
+    const count = c.X509_NAME_entry_count(name);
+    var i: c_int = 0;
+    while (i < count) : (i += 1) {
+        const ne = c.X509_NAME_get_entry(name, i);
+        const nid = c.OBJ_obj2nid(c.X509_NAME_ENTRY_get_object(ne));
+        const sname_ptr = if (shortname) c.OBJ_nid2sn(nid) else c.OBJ_nid2ln(nid);
+        const sname: []const u8 = if (sname_ptr != null) std.mem.span(sname_ptr) else "";
+        const str = c.X509_NAME_ENTRY_get_data(ne);
+        var to_add_buf: [*c]u8 = null;
+        defer if (to_add_buf != null) c.CRYPTO_free(to_add_buf, "", 0);
+        var to_add: [*c]const u8 = null;
+        var to_add_len: c_int = 0;
+        if (c.ASN1_STRING_type(str) != c.V_ASN1_UTF8STRING) {
+            // ASN1_STRING_to_UTF8 copies the converted data
+            to_add_len = c.ASN1_STRING_to_UTF8(&to_add_buf, str);
+            to_add = to_add_buf;
+        } else {
+            to_add = c.ASN1_STRING_get0_data(str);
+            to_add_len = c.ASN1_STRING_length(str);
+        }
+        if (to_add_len == -1) {
+            storeErrors(ctx.vm);
+            continue;
+        }
+        const bytes: []const u8 = if (to_add_len > 0 and to_add != null) to_add[0..@intCast(to_add_len)] else "";
+        const k: PhpArray.Key = .{ .string = Value.String.borrowed(sname) };
+        if (subitem.getPtr(k)) |e| {
+            if (e.value == .array) {
+                try e.value.array.appendCopiedString(a, bytes);
+            } else if (e.value == .string) {
+                const tmp = try ctx.createArray();
+                try tmp.append(a, e.value);
+                try tmp.appendCopiedString(a, bytes);
+                try subitem.setCopiedKey(a, sname, .{ .array = tmp });
+            }
+        } else {
+            try setCopied(a, subitem, sname, bytes);
+        }
+    }
+    if (key) |k| try val.set(a, .{ .string = Value.String.borrowed(k) }, .{ .array = subitem });
+}
+
+// php_openssl_add_assoc_asn1_string
+pub fn addAssocAsn1String(ctx: *NativeContext, val: *PhpArray, key: []const u8, str: anytype) RuntimeError!void {
+    const len = c.ASN1_STRING_length(str);
+    const data = c.ASN1_STRING_get0_data(str);
+    const bytes: []const u8 = if (len > 0 and data != null) data[0..@intCast(len)] else "";
+    try setCopied(ctx.allocator, val, key, bytes);
+}
+
+// C's atoi: leading space, a sign, then digits
+fn atoi(s: []const u8) c_int {
+    var i: usize = 0;
+    while (i < s.len and (s[i] == ' ' or (s[i] >= '\t' and s[i] <= '\r'))) i += 1;
+    var neg = false;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+        neg = s[i] == '-';
+        i += 1;
+    }
+    var n: c_int = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) n = n *% 10 +% @as(c_int, s[i] - '0');
+    return if (neg) -%n else n;
+}
+
+// days from 1970-01-01 to a civil date, its month out of range carried
+// into the year as mktime normalizes it
+fn daysFromCivil(year_in: i64, month0_in: i64, day: i64) i64 {
+    var year = year_in + @divFloor(month0_in, 12);
+    const m = @mod(month0_in, 12) + 1;
+    if (m <= 2) year -= 1;
+    const era = @divFloor(year, 400);
+    const yoe = year - era * 400;
+    const mp = @mod(m + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + day - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// php_openssl_asn1_time_to_time_t: the fields read back to front with
+// atoi; mktime plus the zone's offset is the utc time
+pub fn asn1TimeToTimeT(ctx: *NativeContext, timestr: anytype) RuntimeError!i64 {
+    const typ = c.ASN1_STRING_type(timestr);
+    if (typ != c.V_ASN1_UTCTIME and typ != c.V_ASN1_GENERALIZEDTIME) {
+        try warn(ctx, "Illegal ASN1 data type for timestamp", .{});
+        return -1;
+    }
+    const len: usize = @intCast(@max(c.ASN1_STRING_length(timestr), 0));
+    const data_ptr = c.ASN1_STRING_get0_data(timestr);
+    const data: []const u8 = if (len > 0 and data_ptr != null) data_ptr[0..len] else "";
+    if (std.mem.indexOfScalar(u8, data, 0) != null) {
+        try warn(ctx, "Illegal length in timestamp", .{});
+        return -1;
+    }
+    if (len < 13 or (typ == c.V_ASN1_GENERALIZEDTIME and len < 15)) {
+        try warn(ctx, "Unable to parse time string {s} correctly", .{data});
+        return -1;
+    }
+    // each field ends where the one after it was cut off
+    var end = len;
+    var pos = len - 3;
+    const sec = atoi(data[pos..end]);
+    end = pos;
+    pos -= 2;
+    const min = atoi(data[pos..end]);
+    end = pos;
+    pos -= 2;
+    const hour = atoi(data[pos..end]);
+    end = pos;
+    pos -= 2;
+    const mday = atoi(data[pos..end]);
+    end = pos;
+    pos -= 2;
+    const mon = atoi(data[pos..end]) - 1;
+    end = pos;
+    var year: c_int = 0;
+    if (typ == c.V_ASN1_UTCTIME) {
+        pos -= 2;
+        year = atoi(data[pos..end]);
+        if (year < 68) year += 100;
+    } else {
+        pos -= 4;
+        year = atoi(data[pos..end]) - 1900;
+    }
+    const days = daysFromCivil(@as(i64, year) + 1900, mon, mday);
+    return days * 86400 + @as(i64, hour) * 3600 + @as(i64, min) * 60 + sec;
+}
+
+// php_openssl_x509_fingerprint: the digest, raw or in lowercase hex. a
+// TLS stream's check warns on the stream, anything else names the function
+pub fn x509Fingerprint(ctx: *NativeContext, peer: *c.X509, method: []const u8, raw: bool, stream: ?*value_mod.PhpObject) RuntimeError!?Value.String {
+    const xp_ssl = @import("../xp_ssl.zig");
+    const mdtype = v3.getEvpMdByName(try ctx.vm.transientZ(method)) orelse {
+        if (stream) |obj| try xp_ssl.warn(ctx, obj, .Generic, "Unknown digest algorithm", .{}) else try warn(ctx, "Unknown digest algorithm", .{});
+        return null;
+    };
+    defer v3.releaseEvpMd(mdtype);
+    var md: [c.EVP_MAX_MD_SIZE]u8 = undefined;
+    var n: c_uint = 0;
+    if (c.X509_digest(peer, mdtype, &md, &n) == 0) {
+        storeErrors(ctx.vm);
+        if (stream) |obj| try xp_ssl.warn(ctx, obj, .EncodingFailed, "Could not generate signature", .{}) else try warn(ctx, "Could not generate signature", .{});
+        return null;
+    }
+    const bytes = md[0..n];
+    if (raw) return try Value.String.create(ctx.allocator, bytes);
+    const hex = try ctx.allocator.alloc(u8, bytes.len * 2);
+    const digits = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        hex[i * 2] = digits[b >> 4];
+        hex[i * 2 + 1] = digits[b & 0xf];
+    }
+    return try Value.String.adopt(ctx.allocator, hex);
+}
+
+fn bioPutAsn1(bio: *c.BIO, prefix: [*:0]const u8, as: anytype) void {
+    _ = c.BIO_puts(bio, prefix);
+    _ = c.BIO_write(bio, c.ASN1_STRING_get0_data(as), c.ASN1_STRING_length(as));
+}
+
+// openssl_x509v3_subjectAltName (CVE-2013-4073): email, DNS and URI names
+// written out whole, NUL bytes included, the rest through openssl's printer
+pub fn x509v3SubjectAltName(ctx: *NativeContext, bio: *c.BIO, extension: anytype) c_int {
+    if (c.X509V3_EXT_get(extension) == null) return -1;
+    // X509V3_EXT_d2i decodes with the method's item or d2i, as php does
+    const names: ?*c.GENERAL_NAMES = @ptrCast(c.X509V3_EXT_d2i(extension));
+    if (names == null) {
+        storeErrors(ctx.vm);
+        return -1;
+    }
+    const num = c.OPENSSL_sk_num(@ptrCast(names));
+    var i: c_int = 0;
+    while (i < num) : (i += 1) {
+        const name: *c.GENERAL_NAME = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(names), i).?));
+        switch (name.type) {
+            c.GEN_EMAIL => bioPutAsn1(bio, "email:", name.d.rfc822Name),
+            c.GEN_DNS => bioPutAsn1(bio, "DNS:", name.d.dNSName),
+            c.GEN_URI => bioPutAsn1(bio, "URI:", name.d.uniformResourceIdentifier),
+            // GEN_OTHERNAME, GEN_X400, GEN_EDIPARTY, GEN_DIRNAME, GEN_IPADD, GEN_RID
+            else => _ = c.GENERAL_NAME_print(bio, name),
+        }
+        if (i < num - 1) _ = c.BIO_puts(bio, ", ");
+    }
+    c.GENERAL_NAMES_free(names);
+    return 0;
+}
+
+pub const X509Stack = c.struct_stack_st_X509;
+
+pub fn skX509Num(sk: ?*X509Stack) c_int {
+    return c.OPENSSL_sk_num(@ptrCast(sk));
+}
+
+pub fn skX509Value(sk: ?*X509Stack, i: c_int) ?*c.X509 {
+    return @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(sk), i)));
+}
+
+pub fn skX509Pop(sk: ?*X509Stack) ?*c.X509 {
+    return @ptrCast(@alignCast(c.OPENSSL_sk_pop(@ptrCast(sk))));
+}
+
+// php_openssl_sk_X509_free, sk_X509_pop_free(sk, X509_free)
+pub fn skX509Free(sk: ?*X509Stack) void {
+    const s = sk orelse return;
+    while (skX509Pop(s)) |x| c.X509_free(x);
+    c.OPENSSL_sk_free(@ptrCast(s));
+}
+
+fn skX509NewNull() ?*X509Stack {
+    return @ptrCast(c.OPENSSL_sk_new_null());
+}
+
+// php_openssl_load_all_certs_from_file: the certificates of a PEM file
+pub fn loadAllCertsFromFile(ctx: *NativeContext, cert_file: []const u8, arg_num: usize) RuntimeError!?*X509Stack {
+    var path_buf: openssl.PathBuf = undefined;
+    const cert_path = try openssl.checkPath(ctx, cert_file, &path_buf, arg_num) orelse return null;
+    const in = c.BIO_new_file(cert_path.ptr, bioModeR(c.PKCS7_BINARY)) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error opening the file, {s}", .{cert_path});
+        return null;
+    };
+    defer _ = c.BIO_free(in);
+    // a stack of x509/crl/pkey sets
+    const sk = v3.pemReadBioX509Info(in) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error reading the file, {s}", .{cert_path});
+        return null;
+    };
+    defer c.OPENSSL_sk_free(@ptrCast(sk));
+    const stack: *X509Stack = @ptrCast(c.OPENSSL_sk_new_reserve(null, c.OPENSSL_sk_num(@ptrCast(sk))) orelse {
+        storeErrors(ctx.vm);
+        return null;
+    });
+    // pull the certificates out
+    while (c.OPENSSL_sk_num(@ptrCast(sk)) > 0) {
+        const xi: *c.X509_INFO = @ptrCast(@alignCast(c.OPENSSL_sk_shift(@ptrCast(sk)).?));
+        if (xi.x509 != null) {
+            _ = c.OPENSSL_sk_push(@ptrCast(stack), xi.x509);
+            xi.x509 = null;
+        }
+        c.X509_INFO_free(xi);
+    }
+    if (skX509Num(stack) == 0) {
+        try warn(ctx, "No certificates in file, {s}", .{cert_path});
+        c.OPENSSL_sk_free(@ptrCast(stack));
+        return null;
+    }
+    return stack;
+}
+
+// php_openssl_check_cert
+pub fn checkCert(ctx: *NativeContext, store: *c.X509_STORE, x: *c.X509, untrustedchain: ?*X509Stack, purpose: c_int) RuntimeError!c_int {
+    const csc = c.X509_STORE_CTX_new() orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Memory allocation failure", .{});
+        return 0;
+    };
+    defer c.X509_STORE_CTX_free(csc);
+    if (c.X509_STORE_CTX_init(csc, store, x, untrustedchain) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Certificate store initialization failed", .{});
+        return 0;
+    }
+    if (purpose >= 0 and c.X509_STORE_CTX_set_purpose(csc, purpose) == 0) storeErrors(ctx.vm);
+    const ret = c.X509_verify_cert(csc);
+    if (ret < 0) storeErrors(ctx.vm);
+    return ret;
+}
+
+// php_openssl_setup_verify: a store of the files and directories calist
+// names, openssl's defaults for whichever kind it named none of
+pub fn setupVerify(ctx: *NativeContext, calist: ?*PhpArray, arg_num: usize) RuntimeError!?*c.X509_STORE {
+    const store = c.X509_STORE_new() orelse {
+        storeErrors(ctx.vm);
+        return null;
+    };
+    var ndirs: usize = 0;
+    var nfiles: usize = 0;
+    if (calist) |list| {
+        for (list.entries.items) |e| {
+            const item = if (e.ref) |cell| cell.* else e.value;
+            const str = try tryGetString(ctx, item) orelse {
+                c.X509_STORE_free(store);
+                return null;
+            };
+            var path_buf: openssl.PathBuf = undefined;
+            const file_path = try openssl.checkPathEx(ctx, str, &path_buf, arg_num, false, true, null) orelse continue;
+            const st = std.Io.Dir.cwd().statFile(platform.io, file_path, .{}) catch {
+                try warn(ctx, "Unable to stat {s}", .{file_path});
+                continue;
+            };
+            if (st.kind == .file) {
+                const file_lookup = c.X509_STORE_add_lookup(store, c.X509_LOOKUP_file());
+                if (file_lookup == null or c.X509_LOOKUP_ctrl(file_lookup, c.X509_L_FILE_LOAD, file_path.ptr, c.X509_FILETYPE_PEM, null) == 0) {
+                    storeErrors(ctx.vm);
+                    try warn(ctx, "Error loading file {s}", .{file_path});
+                } else nfiles += 1;
+            } else {
+                const dir_lookup = c.X509_STORE_add_lookup(store, c.X509_LOOKUP_hash_dir());
+                if (dir_lookup == null or c.X509_LOOKUP_ctrl(dir_lookup, c.X509_L_ADD_DIR, file_path.ptr, c.X509_FILETYPE_PEM, null) == 0) {
+                    storeErrors(ctx.vm);
+                    try warn(ctx, "Error loading directory {s}", .{file_path});
+                } else ndirs += 1;
+            }
+        }
+    }
+    if (nfiles == 0) {
+        const file_lookup = c.X509_STORE_add_lookup(store, c.X509_LOOKUP_file());
+        if (file_lookup == null or c.X509_LOOKUP_ctrl(file_lookup, c.X509_L_FILE_LOAD, null, c.X509_FILETYPE_DEFAULT, null) == 0) storeErrors(ctx.vm);
+    }
+    if (ndirs == 0) {
+        const dir_lookup = c.X509_STORE_add_lookup(store, c.X509_LOOKUP_hash_dir());
+        if (dir_lookup == null or c.X509_LOOKUP_ctrl(dir_lookup, c.X509_L_ADD_DIR, null, c.X509_FILETYPE_DEFAULT, null) == 0) storeErrors(ctx.vm);
+    }
+    return store;
+}
+
+const PushResult = enum { ok, unreadable, push_failed };
+
+// one certificate pushed onto sk, a lent one as its own copy
+fn pushCert(ctx: *NativeContext, sk: *X509Stack, val: Value, arg_num: usize, is_from_array: bool, option_name: ?[]const u8) RuntimeError!PushResult {
+    const cert = try x509FromZval(ctx, val, arg_num, is_from_array, option_name) orelse return .unreadable;
+    var x = cert.x509;
+    if (!cert.owned) {
+        x = c.X509_dup(x) orelse {
+            storeErrors(ctx.vm);
+            return .unreadable;
+        };
+    }
+    if (c.OPENSSL_sk_push(@ptrCast(sk), x) <= 0) {
+        c.X509_free(x);
+        return .push_failed;
+    }
+    return .ok;
+}
+
+// php_openssl_array_to_X509_sk: an array of certificates or one; one that
+// can't be read ends the list where it is, as php's does
+pub fn arrayToX509Sk(ctx: *NativeContext, zcerts: Value, arg_num: usize, option_name: ?[]const u8) RuntimeError!?*X509Stack {
+    const sk = skX509NewNull() orelse return null;
+    errdefer skX509Free(sk);
+    if (zcerts == .array) {
+        for (zcerts.array.entries.items) |e| {
+            const v = if (e.ref) |cell| cell.* else e.value;
+            switch (try pushCert(ctx, sk, v, arg_num, true, option_name)) {
+                .ok => {},
+                .unreadable => return sk,
+                .push_failed => {
+                    storeErrors(ctx.vm);
+                    skX509Free(sk);
+                    return null;
+                },
+            }
+        }
+    } else switch (try pushCert(ctx, sk, zcerts, arg_num, false, option_name)) {
+        .ok, .unreadable => {},
+        .push_failed => {
+            storeErrors(ctx.vm);
+            skX509Free(sk);
+            return null;
+        },
+    }
+    return sk;
+}
+
+// the recipients openssl_pkcs7_encrypt and openssl_cms_encrypt take: a
+// certificate or an array of them, null when one can't be had
+pub fn recipientCerts(ctx: *NativeContext, zrecipcerts: Value, arg_num: usize) RuntimeError!?*X509Stack {
+    const sk = skX509NewNull() orelse return null;
+    errdefer skX509Free(sk);
+    if (zrecipcerts == .array) {
+        for (zrecipcerts.array.entries.items) |e| {
+            const v = if (e.ref) |cell| cell.* else e.value;
+            switch (try pushCert(ctx, sk, v, arg_num, true, null)) {
+                .ok => {},
+                .unreadable, .push_failed => {
+                    skX509Free(sk);
+                    return null;
+                },
+            }
+        }
+    } else if (try pushCert(ctx, sk, zrecipcerts, arg_num, false, null) != .ok) {
+        skX509Free(sk);
+        return null;
+    }
+    return sk;
+}
+
+// ---------------------------------------------------------------- requests
+
+// php_openssl_csr_add_subj_entry
+fn csrAddSubjEntry(ctx: *NativeContext, item: Value, subj: *c.X509_NAME, nid: c_int) RuntimeError!bool {
+    const str = try tryGetString(ctx, item) orelse return false;
+    const z = try ctx.vm.transientZ(str);
+    if (c.X509_NAME_add_entry_by_NID(subj, nid, c.MBSTRING_UTF8, z.ptr, -1, -1, 0) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "dn: add_entry_by_NID {d} -> {s} (failed; check error queue and value of string_mask OpenSSL option if illegal characters are reported)", .{ nid, std.mem.sliceTo(z, 0) });
+        return false;
+    }
+    return true;
+}
+
+// an element as ZEND_HASH_FOREACH_VAL hands it over: a php reference
+// stays one, which no type check takes for an array
+fn foreachVal(e: anytype) struct { value: Value, is_ref: bool } {
+    if (e.ref) |cell| return .{ .value = cell.*, .is_ref = true };
+    return .{ .value = e.value, .is_ref = false };
+}
+
+// php_openssl_csr_make: the request's subject from dn and the config's
+// defaults, its attributes, its public key
+pub fn csrMake(ctx: *NativeContext, req: *X509Request, csr: *c.X509_REQ, dn: *PhpArray, attribs: ?*PhpArray) RuntimeError!bool {
+    const dn_sect = c.NCONF_get_string(req.req_config, req.section_name, "distinguished_name") orelse {
+        storeErrors(ctx.vm);
+        return false;
+    };
+    const dn_sk = c.NCONF_get_section(req.req_config, dn_sect) orelse {
+        storeErrors(ctx.vm);
+        return false;
+    };
+    var attr_sk: ?*c.struct_stack_st_CONF_VALUE = null;
+    if (confGetString(req.req_config, req.section_name, "attributes")) |attr_sect| {
+        attr_sk = c.NCONF_get_section(req.req_config, attr_sect) orelse {
+            storeErrors(ctx.vm);
+            return false;
+        };
+    }
+    // version 1
+    if (c.X509_REQ_set_version(csr, 0) == 0) {
+        storeErrors(ctx.vm);
+        return false;
+    }
+    const subj = c.X509_NAME_new() orelse {
+        storeErrors(ctx.vm);
+        return false;
+    };
+    defer c.X509_NAME_free(subj);
+
+    // the values of the dn hash
+    for (dn.entries.items) |e| {
+        if (e.key != .string) continue;
+        const key = try ctx.vm.transientZ(e.key.string.bytes());
+        const nid = c.OBJ_txt2nid(key.ptr);
+        if (nid == c.NID_undef) {
+            try warn(ctx, "dn: {s} is not a recognized name", .{std.mem.sliceTo(key, 0)});
+            continue;
+        }
+        const item = foreachVal(e);
+        if (item.value == .array and !item.is_ref) {
+            for (item.value.array.entries.items) |sub| {
+                if (!try csrAddSubjEntry(ctx, foreachVal(sub).value, subj, nid)) return false;
+            }
+        } else if (!try csrAddSubjEntry(ctx, item.value, subj, nid)) return false;
+    }
+
+    // then the config file's defaults
+    const n = c.OPENSSL_sk_num(@ptrCast(dn_sk));
+    var i: c_int = 0;
+    while (i < n) : (i += 1) {
+        const v: *c.CONF_VALUE = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(dn_sk), i).?));
+        const full = std.mem.span(v.name);
+        const suffix = "_default";
+        if (full.len < suffix.len + 1) continue;
+        var len = full.len - suffix.len;
+        if (!std.mem.eql(u8, full[len..], suffix)) continue;
+        if (len > 200) len = 200;
+        var buffer: [200 + 1]u8 = undefined;
+        @memcpy(buffer[0..len], full[0..len]);
+        buffer[len] = 0;
+        // skip past any leading "X." "X:" "X," to allow several instances
+        var type_start: usize = 0;
+        for (buffer[0..len], 0..) |ch, j| {
+            if (ch == ':' or ch == ',' or ch == '.') {
+                if (j + 1 < len) type_start = j + 1;
+                break;
+            }
+        }
+        const typ: [*:0]const u8 = @ptrCast(&buffer[type_start]);
+        // a field the dn set already is left alone
+        const nid = c.OBJ_txt2nid(typ);
+        if (c.X509_NAME_get_index_by_NID(subj, nid, -1) >= 0) continue;
+        if (c.X509_NAME_add_entry_by_txt(subj, typ, c.MBSTRING_UTF8, v.value, -1, -1, 0) == 0) {
+            storeErrors(ctx.vm);
+            try warn(ctx, "add_entry_by_txt {s} -> {s} (failed)", .{ std.mem.span(typ), std.mem.span(v.value) });
+            return false;
+        }
+        if (c.X509_NAME_entry_count(subj) == 0) {
+            try warn(ctx, "No objects specified in config file", .{});
+            return false;
+        }
+    }
+    if (c.X509_REQ_set_subject_name(csr, subj) == 0) {
+        storeErrors(ctx.vm);
+        return false;
+    }
+
+    if (attribs) |attrs| {
+        for (attrs.entries.items) |e| {
+            if (e.key != .string) {
+                try warn(ctx, "attributes: numeric fild names are not supported", .{});
+                continue;
+            }
+            const key = try ctx.vm.transientZ(e.key.string.bytes());
+            const nid = c.OBJ_txt2nid(key.ptr);
+            if (nid == c.NID_undef) {
+                try warn(ctx, "attributes: {s} is not a recognized attribute name", .{std.mem.sliceTo(key, 0)});
+                continue;
+            }
+            const str = try tryGetString(ctx, foreachVal(e).value) orelse return false;
+            if (c.X509_REQ_add1_attr_by_NID(csr, nid, c.MBSTRING_UTF8, str.ptr, @truncate(@as(i64, @intCast(str.len)))) == 0) {
+                storeErrors(ctx.vm);
+                try warn(ctx, "attributes: add_attr_by_NID {d} -> {s} (failed)", .{ nid, std.mem.sliceTo(str, 0) });
+                return false;
+            }
+        }
+        const an = c.OPENSSL_sk_num(@ptrCast(attr_sk));
+        var j: c_int = 0;
+        while (j < an) : (j += 1) {
+            const v: *c.CONF_VALUE = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(attr_sk), j).?));
+            // an attribute already set is left alone
+            const nid = c.OBJ_txt2nid(v.name);
+            if (c.X509_REQ_get_attr_by_NID(csr, nid, -1) >= 0) continue;
+            if (c.X509_REQ_add1_attr_by_txt(csr, v.name, c.MBSTRING_UTF8, v.value, -1) == 0) {
+                storeErrors(ctx.vm);
+                try warn(ctx, "add1_attr_by_txt {s} -> {s} (failed; check error queue and value of string_mask OpenSSL option if illegal characters are reported)", .{ std.mem.span(v.name), std.mem.span(v.value) });
+                return false;
+            }
+        }
+    }
+    if (c.X509_REQ_set_pubkey(csr, req.priv_key) == 0) storeErrors(ctx.vm);
+    return true;
+}
+
+// php_openssl_csr_from_str
+pub fn csrFromStr(ctx: *NativeContext, csr_str: []const u8, arg_num: usize) RuntimeError!?*c.X509_REQ {
+    var in: ?*c.BIO = null;
+    if (csr_str.len > 7 and std.mem.startsWith(u8, csr_str, "file://")) {
+        var path_buf: openssl.PathBuf = undefined;
+        const path = try openssl.checkPathStr(ctx, csr_str, &path_buf, arg_num) orelse return null;
+        in = c.BIO_new_file(path.ptr, bioModeR(c.PKCS7_BINARY));
+    } else {
+        in = memBio(csr_str);
+    }
+    const bio = in orelse {
+        storeErrors(ctx.vm);
+        return null;
+    };
+    defer _ = c.BIO_free(bio);
+    const csr = v3.pemReadBioX509Req(bio);
+    if (csr == null) storeErrors(ctx.vm);
+    return csr;
+}
+
+// a request and whether the caller frees it
+pub const Csr = struct { csr: *c.X509_REQ, owned: bool };
+
+pub fn freeCsr(csr: ?Csr) void {
+    if (csr) |r| if (r.owned) c.X509_REQ_free(r.csr);
+}
+
+// php_openssl_csr_from_param
+pub fn csrFromParam(ctx: *NativeContext, param: openssl.ObjOrStr, arg_num: usize) RuntimeError!?Csr {
+    switch (param) {
+        .obj => |o| return .{ .csr = openssl.requestOf(o) orelse return null, .owned = false },
+        .str => |s| return .{ .csr = try csrFromStr(ctx, s, arg_num) orelse return null, .owned = true },
+    }
 }
 
 // ---------------------------------------------------------------- keys

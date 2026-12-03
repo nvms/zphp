@@ -238,9 +238,15 @@ pub fn exceedsInt(ctx: *NativeContext, too_long: bool, comptime name: []const u8
 pub const PathBuf = [open_basedir.max_path + 1]u8;
 
 // php_openssl_check_path_error: E_ERROR throws the ValueError naming the
-// argument, anything else is a warning after the function's name
+// argument, anything else is a warning after the function's name. the
+// exception is left pending: the caller goes on as php's does (its own
+// warning still shows)
 fn checkPathError(ctx: *NativeContext, arg_num: usize, is_error: bool, comptime fmt: []const u8, args: anytype) RuntimeError!void {
-    if (is_error) return argumentValueError(ctx, arg_num, fmt, args);
+    if (is_error) {
+        const err = argumentValueError(ctx, arg_num, fmt, args);
+        if (err == error.OutOfMemory) return err;
+        return;
+    }
     return warn(ctx, fmt, args);
 }
 
@@ -599,6 +605,38 @@ pub const entries = .{
     .{ "openssl_cipher_iv_length", finish(openssl_cipher_iv_length) },
     .{ "openssl_cipher_key_length", finish(openssl_cipher_key_length) },
     .{ "openssl_random_pseudo_bytes", finish(openssl_random_pseudo_bytes) },
+    .{ "openssl_x509_export_to_file", finish(openssl_x509_export_to_file) },
+    .{ "openssl_spki_new", finish(openssl_spki_new) },
+    .{ "openssl_spki_verify", finish(openssl_spki_verify) },
+    .{ "openssl_spki_export", finish(openssl_spki_export) },
+    .{ "openssl_spki_export_challenge", finish(openssl_spki_export_challenge) },
+    .{ "openssl_x509_export", finish(openssl_x509_export) },
+    .{ "openssl_x509_fingerprint", finish(openssl_x509_fingerprint) },
+    .{ "openssl_x509_check_private_key", finish(openssl_x509_check_private_key) },
+    .{ "openssl_x509_verify", finish(openssl_x509_verify) },
+    .{ "openssl_x509_parse", finish(openssl_x509_parse) },
+    .{ "openssl_x509_checkpurpose", finish(openssl_x509_checkpurpose) },
+    .{ "openssl_x509_read", finish(openssl_x509_read) },
+    .{ "openssl_x509_free", finish(openssl_x509_free) },
+    .{ "openssl_pkcs12_export_to_file", finish(openssl_pkcs12_export_to_file) },
+    .{ "openssl_pkcs12_export", finish(openssl_pkcs12_export) },
+    .{ "openssl_pkcs12_read", finish(openssl_pkcs12_read) },
+    .{ "openssl_csr_export_to_file", finish(openssl_csr_export_to_file) },
+    .{ "openssl_csr_export", finish(openssl_csr_export) },
+    .{ "openssl_csr_sign", finish(openssl_csr_sign) },
+    .{ "openssl_csr_new", finish(openssl_csr_new) },
+    .{ "openssl_csr_get_subject", finish(openssl_csr_get_subject) },
+    .{ "openssl_csr_get_public_key", finish(openssl_csr_get_public_key) },
+    .{ "openssl_pkcs7_verify", finish(openssl_pkcs7_verify) },
+    .{ "openssl_pkcs7_encrypt", finish(openssl_pkcs7_encrypt) },
+    .{ "openssl_pkcs7_read", finish(openssl_pkcs7_read) },
+    .{ "openssl_pkcs7_sign", finish(openssl_pkcs7_sign) },
+    .{ "openssl_pkcs7_decrypt", finish(openssl_pkcs7_decrypt) },
+    .{ "openssl_cms_verify", finish(openssl_cms_verify) },
+    .{ "openssl_cms_encrypt", finish(openssl_cms_encrypt) },
+    .{ "openssl_cms_read", finish(openssl_cms_read) },
+    .{ "openssl_cms_sign", finish(openssl_cms_sign) },
+    .{ "openssl_cms_decrypt", finish(openssl_cms_decrypt) },
 };
 
 fn openssl_get_cert_locations(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
@@ -1301,6 +1339,1393 @@ fn openssl_random_pseudo_bytes(ctx: *NativeContext, args: []const Value) Runtime
     };
     if (args.len > 1) assignRef(ctx, args, 1, .{ .bool = true });
     return NativeResult.takeString(buffer);
+}
+
+// ---------------------------------------------------------------- certificate arguments
+
+// Z_PARAM_OBJ_OF_CLASS_OR_STR: an object of the class, or a string
+pub const ObjOrStr = union(enum) { obj: *PhpObject, str: []const u8 };
+
+fn objOrStrArg(ctx: *NativeContext, args: []const Value, i: usize, name: []const u8, comptime class: []const u8) RuntimeError!ObjOrStr {
+    const v = arg(args, i);
+    if (v == .object and ctx.vm.isInstanceOf(v.object.class_name, class)) return .{ .obj = v.object };
+    return .{ .str = try zpp(ctx, args).strAs(i, name, class ++ "|string") };
+}
+
+// Z_PARAM_OBJ_OF_CLASS_OR_STR_OR_NULL
+fn objOrStrOrNullArg(ctx: *NativeContext, args: []const Value, i: usize, name: []const u8, comptime class: []const u8) RuntimeError!?ObjOrStr {
+    const v = arg(args, i);
+    if (v == .null or v == .undef) return null;
+    if (v == .object and ctx.vm.isInstanceOf(v.object.class_name, class)) return .{ .obj = v.object };
+    return .{ .str = try zpp(ctx, args).strAs(i, name, class ++ "|string|null") };
+}
+
+// "p!" / Z_PARAM_PATH_OR_NULL
+fn pathOrNull(ctx: *NativeContext, args: []const Value, i: usize, name: []const u8) RuntimeError!?[]const u8 {
+    const p = zpp(ctx, args);
+    const s = try p.strOrNull(i, name) orelse return null;
+    if (std.mem.indexOfScalar(u8, s, 0) != null) return p.valueError(i, name, "must not contain any null bytes");
+    return s;
+}
+
+// zend_parse_parameters' count check where the stub's defaults say less
+fn atLeast(ctx: *NativeContext, args: []const Value, min: usize) RuntimeError!void {
+    if (args.len >= min) return;
+    return throwFmt(ctx, "ArgumentCountError", "{s}() expects at least {d} argument{s}, {d} given", .{ activeFunction(ctx), min, if (min == 1) "" else "s", args.len });
+}
+
+fn certResult(ctx: *NativeContext, x509: *c.X509) RuntimeError!NativeResult {
+    return NativeResult.borrowed(.{ .object = try certificateObject(ctx, x509) });
+}
+
+// PEM_write_bio_X509 and friends into a memory BIO, as a php string
+fn memBioString(ctx: *NativeContext, bio: *c.BIO) RuntimeError!Value.String {
+    return Value.String.create(ctx.allocator, backend.bioMemData(bio));
+}
+
+fn bioReset(bio: *c.BIO) void {
+    _ = c.BIO_ctrl(bio, c.BIO_CTRL_RESET, 0, null);
+}
+
+// ---------------------------------------------------------------- x509
+
+fn openssl_x509_export_to_file(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const filename = try zpp(ctx, args).path(1, "output_filename");
+    const notext = try zpp(ctx, args).boolean(2, "no_text", true);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    var path_buf: PathBuf = undefined;
+    const file_path = try checkPath(ctx, filename, &path_buf, 2) orelse return boolResult(false);
+    var ok = false;
+    const bio_out = c.BIO_new_file(file_path.ptr, backend.bioModeW(c.PKCS7_BINARY));
+    if (bio_out) |bio| {
+        if ((notext or c.X509_print(bio, cert.x509) != 0) and c.PEM_write_bio_X509(bio, cert.x509) != 0) {
+            ok = true;
+        } else storeErrors(ctx.vm);
+    } else {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error opening file {s}", .{file_path});
+    }
+    if (c.BIO_free(bio_out) == 0) storeErrors(ctx.vm);
+    return boolResult(ok);
+}
+
+fn openssl_x509_export(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const notext = try zpp(ctx, args).boolean(2, "no_text", true);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    const bio_out = c.BIO_new(c.BIO_s_mem()) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer _ = c.BIO_free(bio_out);
+    if (!notext and c.X509_print(bio_out, cert.x509) == 0) {
+        storeErrors(ctx.vm);
+    } else if (c.PEM_write_bio_X509(bio_out, cert.x509) != 0) {
+        try assignRefString(ctx, args, 1, backend.bioMemData(bio_out));
+        return boolResult(true);
+    } else storeErrors(ctx.vm);
+    return boolResult(false);
+}
+
+fn openssl_x509_fingerprint(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const method = if (args.len > 1) try zpp(ctx, args).str(1, "digest_algo") else "sha1";
+    const raw_output = try zpp(ctx, args).boolean(2, "binary", false);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    const fingerprint = try backend.x509Fingerprint(ctx, cert.x509, method, raw_output, null) orelse return boolResult(false);
+    return NativeResult.takeString(fingerprint);
+}
+
+fn openssl_x509_check_private_key(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse return boolResult(false);
+    defer backend.freeCert(cert);
+    const key = try backend.pkeyFromZval(ctx, arg(args, 1), false, "", 2) orelse return boolResult(false);
+    defer c.EVP_PKEY_free(key);
+    return boolResult(c.X509_check_private_key(cert.x509, key) != 0);
+}
+
+fn openssl_x509_verify(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse return NativeResult.scalar(.{ .int = -1 });
+    defer backend.freeCert(cert);
+    var err: c_int = -1;
+    if (try backend.pkeyFromZval(ctx, arg(args, 1), true, null, 2)) |key| {
+        defer c.EVP_PKEY_free(key);
+        err = c.X509_verify(cert.x509, key);
+        if (err < 0) storeErrors(ctx.vm);
+    }
+    return NativeResult.scalar(.{ .int = err });
+}
+
+fn openssl_x509_parse(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const useshortnames = try zpp(ctx, args).boolean(1, "short_names", true);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse return boolResult(false);
+    defer backend.freeCert(cert);
+    const x = cert.x509;
+    const a = ctx.allocator;
+    const rv = try ctx.createArray();
+    const key = struct {
+        fn k(name: []const u8) PhpArray.Key {
+            return .{ .string = Value.String.borrowed(name) };
+        }
+    }.k;
+
+    const subject_name = c.X509_get_subject_name(x);
+    const cert_name = c.X509_NAME_oneline(subject_name, null, 0) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    try rv.setCopiedString(a, key("name"), std.mem.span(cert_name));
+    c.CRYPTO_free(cert_name, "", 0);
+    try backend.addAssocNameEntry(ctx, rv, "subject", subject_name, useshortnames);
+    // the hash CA directories look a certificate up by
+    var hash_buf: [32]u8 = undefined;
+    try rv.setCopiedString(a, key("hash"), std.fmt.bufPrint(&hash_buf, "{x:0>8}", .{c.X509_subject_name_hash(x)}) catch unreachable);
+    try backend.addAssocNameEntry(ctx, rv, "issuer", c.X509_get_issuer_name(x), useshortnames);
+    try rv.set(a, key("version"), .{ .int = c.X509_get_version(x) });
+
+    const asn1_serial = c.X509_get_serialNumber(x);
+    const bn_serial = c.ASN1_INTEGER_to_BN(asn1_serial, null) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    const hex_serial = c.BN_bn2hex(bn_serial);
+    c.BN_free(bn_serial);
+    if (hex_serial == null) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    defer c.CRYPTO_free(hex_serial, "", 0);
+    const str_serial = c.i2s_ASN1_INTEGER(null, asn1_serial) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.CRYPTO_free(str_serial, "", 0);
+    try rv.setCopiedString(a, key("serialNumber"), std.mem.span(str_serial));
+    // the hex form, as openssl writes it
+    try rv.setCopiedString(a, key("serialNumberHex"), std.mem.span(hex_serial));
+
+    try backend.addAssocAsn1String(ctx, rv, "validFrom", c.X509_getm_notBefore(x));
+    try backend.addAssocAsn1String(ctx, rv, "validTo", c.X509_getm_notAfter(x));
+    try rv.set(a, key("validFrom_time_t"), .{ .int = try backend.asn1TimeToTimeT(ctx, c.X509_getm_notBefore(x)) });
+    try rv.set(a, key("validTo_time_t"), .{ .int = try backend.asn1TimeToTimeT(ctx, c.X509_getm_notAfter(x)) });
+
+    if (c.X509_alias_get0(x, null)) |alias| try rv.setCopiedString(a, key("alias"), std.mem.span(alias));
+
+    const sig_nid = c.X509_get_signature_nid(x);
+    try rv.setCopiedString(a, key("signatureTypeSN"), spanOrEmpty(c.OBJ_nid2sn(sig_nid)));
+    try rv.setCopiedString(a, key("signatureTypeLN"), spanOrEmpty(c.OBJ_nid2ln(sig_nid)));
+    try rv.set(a, key("signatureTypeNID"), .{ .int = sig_nid });
+
+    // the purposes, keyed by their X509_PURPOSE_* ids
+    const purposes = try ctx.createArray();
+    try rv.set(a, key("purposes"), .{ .array = purposes });
+    var i: c_int = 0;
+    while (i < c.X509_PURPOSE_get_count()) : (i += 1) {
+        const subsub = try ctx.createArray();
+        const purp = c.X509_PURPOSE_get0(i);
+        const id = c.X509_PURPOSE_get_id(purp);
+        try subsub.set(a, .{ .int = 0 }, .{ .bool = c.X509_check_purpose(x, id, 0) != 0 });
+        try subsub.set(a, .{ .int = 1 }, .{ .bool = c.X509_check_purpose(x, id, 1) != 0 });
+        const pname = if (useshortnames) c.X509_PURPOSE_get0_sname(purp) else c.X509_PURPOSE_get0_name(purp);
+        try subsub.setCopiedString(a, .{ .int = 2 }, spanOrEmpty(pname));
+        try purposes.set(a, .{ .int = id }, .{ .array = subsub });
+    }
+
+    const extensions = try ctx.createArray();
+    const critext = try ctx.createArray();
+    var critcount: usize = 0;
+    i = 0;
+    while (i < c.X509_get_ext_count(x)) : (i += 1) {
+        const extension = c.X509_get_ext(x, i);
+        const obj = c.X509_EXTENSION_get_object(extension);
+        const nid = c.OBJ_obj2nid(obj);
+        var buf: [256]u8 = undefined;
+        const extname: []const u8 = if (nid != c.NID_undef) spanOrEmpty(c.OBJ_nid2sn(nid)) else blk: {
+            buf[0] = 0;
+            _ = c.OBJ_obj2txt(&buf, buf.len - 1, obj, 1);
+            break :blk std.mem.sliceTo(&buf, 0);
+        };
+        if (c.X509_EXTENSION_get_critical(extension) != 0) {
+            try critext.appendCopiedString(a, extname);
+            critcount += 1;
+        }
+        const bio_out = c.BIO_new(c.BIO_s_mem()) orelse {
+            storeErrors(ctx.vm);
+            return boolResult(false);
+        };
+        defer _ = c.BIO_free(bio_out);
+        if (nid == c.NID_subject_alt_name) {
+            if (backend.x509v3SubjectAltName(ctx, bio_out, extension) != 0) return boolResult(false);
+            try backend.setCopied(a, extensions, extname, backend.bioMemData(bio_out));
+        } else if (c.X509V3_EXT_print(bio_out, extension, 0, 0) > 0) {
+            try backend.setCopied(a, extensions, extname, backend.bioMemData(bio_out));
+        } else {
+            try backend.addAssocAsn1String(ctx, extensions, extname, c.X509_EXTENSION_get_data(extension));
+        }
+    }
+    try rv.set(a, key("extensions"), .{ .array = extensions });
+    if (critcount > 0) try rv.set(a, key("criticalExtensions"), .{ .array = critext });
+    return NativeResult.borrowed(.{ .array = rv });
+}
+
+fn spanOrEmpty(p: anytype) []const u8 {
+    return if (p != null) std.mem.span(p) else "";
+}
+
+fn openssl_x509_checkpurpose(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const purpose = try zpp(ctx, args).long(1, "purpose");
+    const zcainfo = try arrayArg(ctx, args, 2, "ca_info", false);
+    const untrusted = try zpp(ctx, args).strOrNull(3, "untrusted_certificates_file");
+
+    var untrustedchain: ?*backend.X509Stack = null;
+    defer backend.skX509Free(untrustedchain);
+    if (untrusted) |u| {
+        untrustedchain = try backend.loadAllCertsFromFile(ctx, u, 4) orelse return NativeResult.scalar(.{ .int = -1 });
+    }
+    const cainfo = try backend.setupVerify(ctx, zcainfo, 3) orelse return NativeResult.scalar(.{ .int = -1 });
+    defer c.X509_STORE_free(cainfo);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse return NativeResult.scalar(.{ .int = -1 });
+    defer backend.freeCert(cert);
+    // php's (int) cast of the purpose
+    const ret = try backend.checkCert(ctx, cainfo, cert.x509, untrustedchain, @truncate(purpose));
+    if (ret != 0 and ret != 1) return NativeResult.scalar(.{ .int = ret });
+    return boolResult(ret != 0);
+}
+
+fn openssl_x509_read(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    if (cert.owned) return certResult(ctx, cert.x509);
+    const dup = c.X509_dup(cert.x509) orelse {
+        try warn(ctx, "X.509 Certificate could not be duplicated", .{});
+        return boolResult(false);
+    };
+    return certResult(ctx, dup);
+}
+
+fn openssl_x509_free(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    _ = try zpp(ctx, args).object(0, "certificate", certificate_class);
+    return NativeResult.scalar(.null);
+}
+
+// ---------------------------------------------------------------- spki
+
+fn openssl_spki_new(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const zpkey = try p.object(0, "private_key", pkey_class);
+    const challenge = try p.str(1, "challenge");
+    const algo = if (args.len > 2) try p.long(2, "digest_algo") else backend.OPENSSL_ALGO_MD5;
+    try checkSizeToInt(ctx, challenge.len, "challenge", 2);
+
+    // php hands the challenge over as the key's passphrase
+    const pkey = try backend.pkeyFromZval(ctx, .{ .object = zpkey }, false, challenge, 1) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Unable to use supplied private key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(pkey);
+    const mdtype = v3.getEvpMdFromAlgo(algo) orelse {
+        try warn(ctx, "Unknown digest algorithm", .{});
+        return boolResult(false);
+    };
+    defer v3.releaseEvpMd(mdtype);
+    const spki = c.NETSCAPE_SPKI_new() orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Unable to create new SPKAC", .{});
+        return boolResult(false);
+    };
+    defer c.NETSCAPE_SPKI_free(spki);
+    if (c.ASN1_STRING_set(spki.*.spkac.*.challenge, challenge.ptr, @intCast(challenge.len)) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Unable to set challenge data", .{});
+        return boolResult(false);
+    }
+    if (c.NETSCAPE_SPKI_set_pubkey(spki, pkey) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Unable to embed public key", .{});
+        return boolResult(false);
+    }
+    if (c.NETSCAPE_SPKI_sign(spki, pkey, mdtype) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Unable to sign with specified digest algorithm", .{});
+        return boolResult(false);
+    }
+    const spkstr = c.NETSCAPE_SPKI_b64_encode(spki) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Unable to encode SPKAC", .{});
+        return boolResult(false);
+    };
+    defer c.CRYPTO_free(spkstr, "", 0);
+    const s = try std.mem.concat(ctx.allocator, u8, &.{ "SPKAC=", std.mem.span(spkstr) });
+    return NativeResult.takeString(try Value.String.adopt(ctx.allocator, s));
+}
+
+// the SPKAC decoded after php_openssl_spki_cleanup; null after the
+// function's warning
+fn decodeSpki(ctx: *NativeContext, args: []const Value, comptime decode_error: []const u8) RuntimeError!?*c.NETSCAPE_SPKI {
+    const spkstr = try zpp(ctx, args).str(0, "spki");
+    // php's length counts what follows a NUL byte, which its cleanup
+    // never copies: the buffer there reads as zeros
+    var removed: usize = 0;
+    const cleaned = try ctx.allocator.alloc(u8, spkstr.len);
+    defer ctx.allocator.free(cleaned);
+    @memset(cleaned, 0);
+    var n: usize = 0;
+    for (std.mem.sliceTo(spkstr, 0)) |ch| {
+        if (ch != '\n' and ch != '\r') {
+            cleaned[n] = ch;
+            n += 1;
+        } else removed += 1;
+    }
+    const cleaned_len: c_int = @truncate(@as(i64, @intCast(spkstr.len - removed)));
+    if (cleaned_len == 0) {
+        try warn(ctx, "Invalid SPKAC", .{});
+        return null;
+    }
+    return c.NETSCAPE_SPKI_b64_decode(cleaned.ptr, cleaned_len) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, decode_error, .{});
+        return null;
+    };
+}
+
+fn openssl_spki_verify(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    var i: c_int = 0;
+    if (try decodeSpki(ctx, args, "Unable to decode supplied SPKAC")) |spki| {
+        defer c.NETSCAPE_SPKI_free(spki);
+        if (c.X509_PUBKEY_get(spki.*.spkac.*.pubkey)) |pkey| {
+            defer c.EVP_PKEY_free(pkey);
+            i = c.NETSCAPE_SPKI_verify(spki, pkey);
+        } else {
+            storeErrors(ctx.vm);
+            try warn(ctx, "Unable to acquire signed public key", .{});
+        }
+    }
+    if (i > 0) return boolResult(true);
+    storeErrors(ctx.vm);
+    return boolResult(false);
+}
+
+fn openssl_spki_export(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const spki = try decodeSpki(ctx, args, "Unable to decode supplied SPKAC") orelse return boolResult(false);
+    defer c.NETSCAPE_SPKI_free(spki);
+    const pkey = c.X509_PUBKEY_get(spki.*.spkac.*.pubkey) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Unable to acquire signed public key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(pkey);
+    const out = c.BIO_new(c.BIO_s_mem());
+    defer c.BIO_free_all(out);
+    if (out != null and c.PEM_write_bio_PUBKEY(out, pkey) != 0) {
+        return NativeResult.takeString(try memBioString(ctx, out.?));
+    }
+    storeErrors(ctx.vm);
+    return boolResult(false);
+}
+
+fn openssl_spki_export_challenge(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const spki = try decodeSpki(ctx, args, "Unable to decode SPKAC") orelse return boolResult(false);
+    defer c.NETSCAPE_SPKI_free(spki);
+    const challenge = spki.*.spkac.*.challenge;
+    const len = c.ASN1_STRING_length(challenge);
+    const data = c.ASN1_STRING_get0_data(challenge);
+    return NativeResult.copyString(ctx.allocator, if (len > 0 and data != null) data[0..@intCast(len)] else "");
+}
+
+// ---------------------------------------------------------------- pkcs12
+
+// the options openssl_pkcs12_export(_to_file) read: friendly_name and
+// extracerts. false when the extra certificates can't be had
+fn pkcs12Options(ctx: *NativeContext, options: ?*PhpArray, friendly_name: *?[:0]const u8, ca: *?*backend.X509Stack) RuntimeError!bool {
+    const opts = options orelse return true;
+    if (backend.hashFind(opts, "friendly_name")) |item| if (item == .string) {
+        friendly_name.* = try cstr(ctx, item.string.bytes());
+    };
+    if (opts.getPtr(.{ .string = Value.String.borrowed("extracerts") })) |e| {
+        const v = if (e.ref) |cell| cell.* else e.value;
+        ca.* = try backend.arrayToX509Sk(ctx, v, 5, "extracerts") orelse return false;
+    }
+    return true;
+}
+
+// the certificate, the matching private key and the PKCS12 they make
+fn pkcs12Create(ctx: *NativeContext, args: []const Value, comptime to_file: bool) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const param = try objOrStrArg(ctx, args, 0, "certificate", certificate_class);
+    const filename = if (to_file) try p.path(1, "output_filename") else "";
+    const pass = try p.str(3, "passphrase");
+    const options = try arrayArg(ctx, args, 4, "options", false);
+
+    const cert = try backend.x509FromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    const priv_key = try backend.pkeyFromZval(ctx, arg(args, 2), false, "", 3) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Cannot get private key from parameter 3", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(priv_key);
+    if (c.X509_check_private_key(cert.x509, priv_key) == 0) {
+        if (to_file) storeErrors(ctx.vm);
+        try warn(ctx, "Private key does not correspond to cert", .{});
+        return boolResult(false);
+    }
+    var path_buf: PathBuf = undefined;
+    var file_path: [:0]const u8 = "";
+    if (to_file) file_path = try checkPath(ctx, filename, &path_buf, 2) orelse return boolResult(false);
+
+    var friendly_name: ?[:0]const u8 = null;
+    var ca: ?*backend.X509Stack = null;
+    if (!try pkcs12Options(ctx, options, &friendly_name, &ca)) return boolResult(false);
+    defer backend.skX509Free(ca);
+
+    const p12 = c.PKCS12_create((try cstr(ctx, pass)).ptr, if (friendly_name) |f| f.ptr else null, priv_key, cert.x509, ca, 0, 0, 0, 0, 0) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.PKCS12_free(p12);
+    if (to_file) {
+        const bio_out = c.BIO_new_file(file_path.ptr, backend.bioModeW(c.PKCS7_BINARY)) orelse {
+            storeErrors(ctx.vm);
+            try warn(ctx, "Error opening file {s}", .{file_path});
+            return boolResult(false);
+        };
+        defer _ = c.BIO_free(bio_out);
+        if (c.i2d_PKCS12_bio(bio_out, p12) == 0) {
+            storeErrors(ctx.vm);
+            try warn(ctx, "Error writing to file {s}", .{file_path});
+            return boolResult(false);
+        }
+        return boolResult(true);
+    }
+    const bio_out = c.BIO_new(c.BIO_s_mem());
+    defer _ = c.BIO_free(bio_out);
+    if (bio_out != null and c.i2d_PKCS12_bio(bio_out, p12) != 0) {
+        try assignRefString(ctx, args, 1, backend.bioMemData(bio_out.?));
+        return boolResult(true);
+    }
+    storeErrors(ctx.vm);
+    return boolResult(false);
+}
+
+fn openssl_pkcs12_export_to_file(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    return pkcs12Create(ctx, args, true);
+}
+
+fn openssl_pkcs12_export(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    return pkcs12Create(ctx, args, false);
+}
+
+fn openssl_pkcs12_read(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const zp12 = try p.str(0, "pkcs12");
+    const pass = try p.str(2, "passphrase");
+    try checkSizeToInt(ctx, zp12.len, "pkcs12", 1);
+
+    const bio_in = c.BIO_new(c.BIO_s_mem());
+    defer _ = c.BIO_free(bio_in);
+    if (c.BIO_write(bio_in, zp12.ptr, @intCast(zp12.len)) <= 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    var p12: ?*c.PKCS12 = null;
+    defer if (p12) |x| c.PKCS12_free(x);
+    var pkey: ?*c.EVP_PKEY = null;
+    defer c.EVP_PKEY_free(pkey);
+    var cert: ?*c.X509 = null;
+    defer if (cert) |x| c.X509_free(x);
+    var ca: ?*backend.X509Stack = null;
+    if (c.d2i_PKCS12_bio(bio_in, &p12) == null or c.PKCS12_parse(p12, (try cstr(ctx, pass)).ptr, &pkey, &cert, &ca) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    // zend_try_array_init: the variable is an empty array first
+    const zout = try ctx.createArray();
+    ctx.setCallerVar(1, args.len, .{ .array = zout });
+    if (ctx.vm.pending_exception != null) {
+        backend.skX509Free(ca);
+        return boolResult(false);
+    }
+    const a = ctx.allocator;
+    if (cert) |x| {
+        const bio_out = c.BIO_new(c.BIO_s_mem());
+        defer _ = c.BIO_free(bio_out);
+        if (bio_out != null and c.PEM_write_bio_X509(bio_out, x) != 0) {
+            try zout.setCopiedString(a, .{ .string = Value.String.borrowed("cert") }, backend.bioMemData(bio_out.?));
+        } else storeErrors(ctx.vm);
+    }
+    if (pkey) |k| {
+        const bio_out = c.BIO_new(c.BIO_s_mem()) orelse return boolResult(false);
+        defer _ = c.BIO_free(bio_out);
+        if (c.PEM_write_bio_PrivateKey(bio_out, k, null, null, 0, null, null) != 0) {
+            try zout.setCopiedString(a, .{ .string = Value.String.borrowed("pkey") }, backend.bioMemData(bio_out));
+        } else storeErrors(ctx.vm);
+    }
+    const cert_num = backend.skX509Num(ca);
+    if (ca != null and cert_num > 0) {
+        const zextracerts = try ctx.createArray();
+        const bio_out = c.BIO_new(c.BIO_s_mem()) orelse return boolResult(false);
+        defer _ = c.BIO_free(bio_out);
+        // popped from the end, numbered from 0
+        var i: c_int = 0;
+        while (i < cert_num) : (i += 1) {
+            const a_ca = backend.skX509Pop(ca) orelse break;
+            if (c.PEM_write_bio_X509(bio_out, a_ca) != 0) {
+                try zextracerts.setCopiedString(a, .{ .int = i }, backend.bioMemData(bio_out));
+            }
+            bioReset(bio_out);
+            c.X509_free(a_ca);
+        }
+        c.OPENSSL_sk_free(@ptrCast(ca));
+        try zout.set(a, .{ .string = Value.String.borrowed("extracerts") }, .{ .array = zextracerts });
+    } else backend.skX509Free(ca);
+    return boolResult(true);
+}
+
+// ---------------------------------------------------------------- csr
+
+fn openssl_csr_export_to_file(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "csr", request_class);
+    const filename = try zpp(ctx, args).path(1, "output_filename");
+    const notext = try zpp(ctx, args).boolean(2, "no_text", true);
+    const csr = try backend.csrFromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate Signing Request cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCsr(csr);
+    var path_buf: PathBuf = undefined;
+    const file_path = try checkPath(ctx, filename, &path_buf, 2) orelse return boolResult(false);
+    const bio_out = c.BIO_new_file(file_path.ptr, backend.bioModeW(c.PKCS7_BINARY)) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error opening file {s}", .{file_path});
+        return boolResult(false);
+    };
+    defer _ = c.BIO_free(bio_out);
+    if (!notext and c.X509_REQ_print(bio_out, csr.csr) == 0) {
+        storeErrors(ctx.vm);
+    } else if (c.PEM_write_bio_X509_REQ(bio_out, csr.csr) == 0) {
+        try warn(ctx, "Error writing PEM to file {s}", .{file_path});
+        storeErrors(ctx.vm);
+    } else return boolResult(true);
+    return boolResult(false);
+}
+
+fn openssl_csr_export(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "csr", request_class);
+    const notext = try zpp(ctx, args).boolean(2, "no_text", true);
+    const csr = try backend.csrFromParam(ctx, param, 1) orelse {
+        try warn(ctx, "X.509 Certificate Signing Request cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCsr(csr);
+    const bio_out = c.BIO_new(c.BIO_s_mem());
+    defer _ = c.BIO_free(bio_out);
+    if (!notext and c.X509_REQ_print(bio_out, csr.csr) == 0) {
+        storeErrors(ctx.vm);
+    } else if (c.PEM_write_bio_X509_REQ(bio_out, csr.csr) != 0) {
+        try assignRefString(ctx, args, 1, backend.bioMemData(bio_out.?));
+        return boolResult(true);
+    } else storeErrors(ctx.vm);
+    return boolResult(false);
+}
+
+fn openssl_csr_sign(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const csr_param = try objOrStrArg(ctx, args, 0, "csr", request_class);
+    const cert_param = try objOrStrOrNullArg(ctx, args, 1, "ca_certificate", certificate_class);
+    const num_days = try p.long(3, "days");
+    const options = try arrayArg(ctx, args, 4, "options", true);
+    const serial = if (args.len > 5) try p.long(5, "serial") else 0;
+    const serial_hex = try p.strOrNull(6, "serial_hex");
+
+    const csr = try backend.csrFromParam(ctx, csr_param, 1) orelse {
+        try warn(ctx, "X.509 Certificate Signing Request cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCsr(csr);
+    var req: backend.X509Request = .{};
+    defer backend.disposeConfig(&req);
+
+    var cert: ?backend.Cert = null;
+    defer backend.freeCert(cert);
+    if (cert_param) |cp| {
+        cert = try backend.x509FromParam(ctx, cp, 2) orelse {
+            try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+            return boolResult(false);
+        };
+    }
+    const priv_key = try backend.pkeyFromZval(ctx, arg(args, 2), false, "", 3) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Cannot get private key from parameter 3", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(priv_key);
+    if (cert != null and c.X509_check_private_key(cert.?.x509, priv_key) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Private key does not correspond to signing cert", .{});
+        return boolResult(false);
+    }
+    const max_days = @divTrunc(std.math.maxInt(c_long), 86400);
+    if (num_days < 0 or num_days > max_days) {
+        try warn(ctx, "Days must be between 0 and {d}", .{max_days});
+        return boolResult(false);
+    }
+    if (!try parseConfig(ctx, &req, options)) return boolResult(false);
+    // the request has to match its signature
+    const key = c.X509_REQ_get_pubkey(csr.csr) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error unpacking public key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(key);
+    const verified = c.X509_REQ_verify(csr.csr, key);
+    if (verified < 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Signature verification problems", .{});
+        return boolResult(false);
+    } else if (verified == 0) {
+        try warn(ctx, "Signature did not match the certificate request", .{});
+        return boolResult(false);
+    }
+
+    const new_cert = c.X509_new() orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "No memory", .{});
+        return boolResult(false);
+    };
+    var new_cert_used = false;
+    defer if (!new_cert_used) c.X509_free(new_cert);
+    // version 3
+    if (c.X509_set_version(new_cert, 2) == 0) return boolResult(false);
+    if (serial_hex) |hex| {
+        if (hex.len > 200) {
+            try warn(ctx, "Error parsing serial number because it is too long", .{});
+            return boolResult(false);
+        }
+        const in = c.BIO_new_mem_buf(hex.ptr, @intCast(hex.len)) orelse {
+            storeErrors(ctx.vm);
+            try warn(ctx, "Error parsing serial number because memory allocation failed", .{});
+            return boolResult(false);
+        };
+        var buffer: [256]u8 = undefined;
+        const success = c.a2i_ASN1_INTEGER(in, c.X509_get_serialNumber(new_cert), &buffer, buffer.len);
+        _ = c.BIO_free(in);
+        if (success == 0) {
+            storeErrors(ctx.vm);
+            try warn(ctx, "Error parsing serial number", .{});
+            return boolResult(false);
+        }
+    } else if (c.ASN1_INTEGER_set_int64(c.X509_get_serialNumber(new_cert), serial) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error setting serial number", .{});
+        return boolResult(false);
+    }
+    if (c.X509_set_subject_name(new_cert, c.X509_REQ_get_subject_name(csr.csr)) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    // self-signed without a ca certificate
+    const issuer: *c.X509 = if (cert) |x| x.x509 else new_cert;
+    if (c.X509_set_issuer_name(new_cert, c.X509_get_subject_name(issuer)) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    if (c.X509_gmtime_adj(c.X509_getm_notBefore(new_cert), 0) == null or
+        c.X509_gmtime_adj(c.X509_getm_notAfter(new_cert), @as(c_long, @intCast(num_days)) * 60 * 60 * 24) == null)
+    {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    if (c.X509_set_pubkey(new_cert, key) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    if (req.extensions_section) |section| {
+        var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+        c.X509V3_set_ctx(&v3ctx, issuer, new_cert, csr.csr, null, 0);
+        c.X509V3_set_nconf(&v3ctx, req.req_config);
+        if (c.X509V3_EXT_add_nconf(req.req_config, &v3ctx, section, new_cert) == 0) {
+            storeErrors(ctx.vm);
+            return boolResult(false);
+        }
+    }
+    // now sign it
+    if (c.X509_sign(new_cert, priv_key, req.digest) == 0) {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Failed to sign it", .{});
+        return boolResult(false);
+    }
+    new_cert_used = true;
+    return certResult(ctx, new_cert);
+}
+
+fn openssl_csr_new(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const dn = (try arrayArg(ctx, args, 0, "distinguished_names", false)).?;
+    const options = try arrayArg(ctx, args, 2, "options", true);
+    const attribs = try arrayArg(ctx, args, 3, "extra_attributes", true);
+
+    var req: backend.X509Request = .{};
+    defer backend.disposeConfig(&req);
+    var result = boolResult(false);
+    if (try parseConfig(ctx, &req, options)) {
+        var we_made_the_key = false;
+        const out_pkey_val = arg(args, 1);
+        // generate a private key or use the one given
+        if (out_pkey_val != .null and out_pkey_val != .undef) {
+            req.priv_key = try backend.pkeyFromZval(ctx, out_pkey_val, false, null, 2);
+        }
+        if (req.priv_key == null) {
+            _ = try backend.generatePrivateKey(ctx, &req);
+            we_made_the_key = true;
+        }
+        if (req.priv_key == null) {
+            try warn(ctx, "Unable to generate a private key", .{});
+        } else if (c.X509_REQ_new()) |csr| {
+            var csr_used = false;
+            defer if (!csr_used) c.X509_REQ_free(csr);
+            if (try backend.csrMake(ctx, &req, csr, dn, attribs)) {
+                var ext_ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+                c.X509V3_set_ctx(&ext_ctx, null, null, csr, null, 0);
+                c.X509V3_set_nconf(&ext_ctx, req.req_config);
+                // the extensions
+                if (req.request_extensions_section != null and c.X509V3_EXT_REQ_add_nconf(req.req_config, &ext_ctx, req.request_extensions_section, csr) == 0) {
+                    storeErrors(ctx.vm);
+                    try warn(ctx, "Error loading extension section {s}", .{std.mem.span(req.request_extensions_section.?)});
+                } else {
+                    result = boolResult(true);
+                    if (c.X509_REQ_sign(csr, req.priv_key, req.digest) != 0) {
+                        csr_used = true;
+                        result = NativeResult.borrowed(.{ .object = try requestObject(ctx, csr) });
+                    } else {
+                        storeErrors(ctx.vm);
+                        try warn(ctx, "Error signing request", .{});
+                    }
+                    if (we_made_the_key) {
+                        // and an object for the private key
+                        const key = req.priv_key.?;
+                        req.priv_key = null;
+                        const key_obj = try pkeyObject(ctx, key, true);
+                        assignRef(ctx, args, 1, .{ .object = key_obj });
+                    }
+                }
+            }
+        } else storeErrors(ctx.vm);
+    }
+    return result;
+}
+
+fn openssl_csr_get_subject(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "csr", request_class);
+    const use_shortnames = try zpp(ctx, args).boolean(1, "short_names", true);
+    const csr = try backend.csrFromParam(ctx, param, 1) orelse return boolResult(false);
+    defer backend.freeCsr(csr);
+    const rv = try ctx.createArray();
+    try backend.addAssocNameEntry(ctx, rv, null, c.X509_REQ_get_subject_name(csr.csr), use_shortnames);
+    return NativeResult.borrowed(.{ .array = rv });
+}
+
+fn openssl_csr_get_public_key(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const param = try objOrStrArg(ctx, args, 0, "csr", request_class);
+    _ = try zpp(ctx, args).boolean(1, "short_names", true);
+    const csr = try backend.csrFromParam(ctx, param, 1) orelse return boolResult(false);
+    // the public key, through a copy of the request's
+    const orig_key = c.X509_REQ_get_pubkey(csr.csr);
+    const tpubkey = if (orig_key) |k| backend.extractPublicKey(k) else null;
+    c.EVP_PKEY_free(orig_key);
+    backend.freeCsr(csr);
+    const k = tpubkey orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    return pkeyResult(ctx, k, false);
+}
+
+// ---------------------------------------------------------------- pkcs7 and cms
+
+// the headers openssl_pkcs7_encrypt/sign and openssl_cms_encrypt/sign put
+// before the message: "key: value" or the value alone
+fn writeHeaders(ctx: *NativeContext, outfile: *c.BIO, headers: *PhpArray) RuntimeError!bool {
+    for (headers.entries.items) |e| {
+        const v = if (e.ref) |cell| cell.* else e.value;
+        const str = std.mem.sliceTo(try backend.tryGetString(ctx, v) orelse return false, 0);
+        const line = if (e.key == .string)
+            try std.fmt.allocPrint(ctx.allocator, "{s}: {s}\n", .{ std.mem.sliceTo(e.key.string.bytes(), 0), str })
+        else
+            try std.fmt.allocPrint(ctx.allocator, "{s}\n", .{str});
+        defer ctx.allocator.free(line);
+        if (c.BIO_write(outfile, line.ptr, @intCast(line.len)) < 0) {
+            storeErrors(ctx.vm);
+            return false;
+        }
+    }
+    return true;
+}
+
+fn bioFree(bio: ?*c.BIO) void {
+    if (bio) |b| _ = c.BIO_free(b);
+}
+
+fn openssl_pkcs7_verify(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const filename = try p.path(0, "input_filename");
+    var flags = try p.long(1, "flags");
+    const signersfilename = try pathOrNull(ctx, args, 2, "signers_certificates_filename");
+    const cainfo = try arrayArg(ctx, args, 3, "ca_info", false);
+    const extracerts = try pathOrNull(ctx, args, 4, "untrusted_certificates_filename");
+    const datafilename = try pathOrNull(ctx, args, 5, "content");
+    const p7bfilename = try pathOrNull(ctx, args, 6, "output_filename");
+    const fail = NativeResult.scalar(.{ .int = -1 });
+
+    var others: ?*backend.X509Stack = null;
+    defer backend.skX509Free(others);
+    if (extracerts) |f| others = try backend.loadAllCertsFromFile(ctx, f, 5) orelse return fail;
+    flags &= ~@as(i64, c.PKCS7_DETACHED);
+    const store = try backend.setupVerify(ctx, cainfo, 4) orelse return fail;
+    defer c.X509_STORE_free(store);
+    const in = try backend.bioNewFile(ctx, filename, 1, backend.bioModeR(@truncate(flags))) orelse return fail;
+    defer bioFree(in);
+    var datain: ?*c.BIO = null;
+    defer bioFree(datain);
+    const p7 = c.SMIME_read_PKCS7(in, &datain) orelse {
+        storeErrors(ctx.vm);
+        return fail;
+    };
+    defer c.PKCS7_free(p7);
+    var dataout: ?*c.BIO = null;
+    defer bioFree(dataout);
+    if (datafilename) |f| dataout = try backend.bioNewFile(ctx, f, 6, backend.bioModeW(c.PKCS7_BINARY)) orelse return fail;
+    var p7bout: ?*c.BIO = null;
+    defer bioFree(p7bout);
+    if (p7bfilename) |f| p7bout = try backend.bioNewFile(ctx, f, 7, backend.bioModeW(c.PKCS7_BINARY)) orelse return fail;
+
+    if (c.PKCS7_verify(p7, others, store, datain, dataout, @truncate(flags)) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    var result = boolResult(true);
+    if (signersfilename) |sf| {
+        if (try backend.bioNewFile(ctx, sf, 3, backend.bioModeW(c.PKCS7_BINARY))) |certout| {
+            defer _ = c.BIO_free(certout);
+            if (c.PKCS7_get0_signers(p7, others, @truncate(flags))) |signers| {
+                var i: c_int = 0;
+                while (i < backend.skX509Num(signers)) : (i += 1) {
+                    if (c.PEM_write_bio_X509(certout, backend.skX509Value(signers, i)) == 0) {
+                        storeErrors(ctx.vm);
+                        result = fail;
+                        try warn(ctx, "Failed to write signer {d}", .{i});
+                    }
+                }
+                c.OPENSSL_sk_free(@ptrCast(signers));
+            } else {
+                result = fail;
+                storeErrors(ctx.vm);
+            }
+        } else {
+            try warn(ctx, "Signature OK, but cannot open {s} for writing", .{sf});
+            result = fail;
+        }
+        if (p7bout) |out| {
+            if (c.PEM_write_bio_PKCS7(out, p7) == 0) {
+                try warn(ctx, "Failed to write PKCS7 to file", .{});
+                storeErrors(ctx.vm);
+                result = boolResult(false);
+            }
+        }
+    }
+    return result;
+}
+
+fn openssl_pkcs7_encrypt(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const infilename = try p.path(0, "input_filename");
+    const outfilename = try p.path(1, "output_filename");
+    const zrecipcerts = arg(args, 2);
+    const zheaders = try arrayArg(ctx, args, 3, "headers", true);
+    const flags = if (args.len > 4) try p.long(4, "flags") else 0;
+    const cipherid = if (args.len > 5) try p.long(5, "cipher_algo") else backend.PHP_OPENSSL_CIPHER_AES_128_CBC;
+
+    const infile = try backend.bioNewFile(ctx, infilename, 1, backend.bioModeR(@truncate(flags))) orelse return boolResult(false);
+    defer _ = c.BIO_free(infile);
+    const outfile = try backend.bioNewFile(ctx, outfilename, 2, backend.bioModeW(@truncate(flags))) orelse return boolResult(false);
+    defer _ = c.BIO_free(outfile);
+    const recipcerts = try backend.recipientCerts(ctx, zrecipcerts, 3) orelse return boolResult(false);
+    defer backend.skX509Free(recipcerts);
+    // the cipher's sanity
+    const cipher = v3.getEvpCipherFromAlgo(cipherid) orelse {
+        try warn(ctx, "Failed to get cipher", .{});
+        return boolResult(false);
+    };
+    defer v3.releaseEvpCipher(cipher);
+    const p7 = c.PKCS7_encrypt(recipcerts, infile, cipher, @truncate(flags)) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.PKCS7_free(p7);
+    if (zheaders) |h| if (!try writeHeaders(ctx, outfile, h)) return boolResult(false);
+    bioReset(infile);
+    // the encrypted data
+    if (c.SMIME_write_PKCS7(outfile, p7, infile, @truncate(flags)) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    return boolResult(true);
+}
+
+// the certificates and crls of a signed structure, each as PEM
+fn appendPems(ctx: *NativeContext, zout: *PhpArray, certs: ?*backend.X509Stack, crls: ?*c.struct_stack_st_X509_CRL) RuntimeError!bool {
+    if (certs != null) {
+        const bio_out = c.BIO_new(c.BIO_s_mem()) orelse return false;
+        defer _ = c.BIO_free(bio_out);
+        var i: c_int = 0;
+        while (i < backend.skX509Num(certs)) : (i += 1) {
+            if (c.PEM_write_bio_X509(bio_out, backend.skX509Value(certs, i)) != 0) {
+                try zout.appendCopiedString(ctx.allocator, backend.bioMemData(bio_out));
+            }
+            bioReset(bio_out);
+        }
+    }
+    if (crls != null) {
+        const bio_out = c.BIO_new(c.BIO_s_mem()) orelse return false;
+        defer _ = c.BIO_free(bio_out);
+        var i: c_int = 0;
+        while (i < c.OPENSSL_sk_num(@ptrCast(crls))) : (i += 1) {
+            const crl: ?*c.X509_CRL = @ptrCast(@alignCast(c.OPENSSL_sk_value(@ptrCast(crls), i)));
+            if (c.PEM_write_bio_X509_CRL(bio_out, crl) != 0) {
+                try zout.appendCopiedString(ctx.allocator, backend.bioMemData(bio_out));
+            }
+            bioReset(bio_out);
+        }
+    }
+    return true;
+}
+
+// the data of openssl_pkcs7_read/openssl_cms_read in a memory BIO
+fn dataBio(ctx: *NativeContext, args: []const Value, comptime name: []const u8) RuntimeError!?*c.BIO {
+    const p7b = try zpp(ctx, args).str(0, name);
+    try checkSizeToInt(ctx, p7b.len, "p7b", 1);
+    const bio_in = c.BIO_new(c.BIO_s_mem()) orelse return null;
+    if (c.BIO_write(bio_in, p7b.ptr, @intCast(p7b.len)) <= 0) {
+        storeErrors(ctx.vm);
+        _ = c.BIO_free(bio_in);
+        return null;
+    }
+    return bio_in;
+}
+
+fn openssl_pkcs7_read(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const bio_in = try dataBio(ctx, args, "data") orelse return boolResult(false);
+    defer _ = c.BIO_free(bio_in);
+    const p7 = v3.pemReadBioPkcs7(bio_in) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.PKCS7_free(p7);
+    var certs: ?*backend.X509Stack = null;
+    var crls: ?*c.struct_stack_st_X509_CRL = null;
+    switch (c.OBJ_obj2nid(p7.*.type)) {
+        c.NID_pkcs7_signed => if (p7.*.d.sign != null) {
+            certs = p7.*.d.sign.*.cert;
+            crls = p7.*.d.sign.*.crl;
+        },
+        c.NID_pkcs7_signedAndEnveloped => if (p7.*.d.signed_and_enveloped != null) {
+            certs = p7.*.d.signed_and_enveloped.*.cert;
+            crls = p7.*.d.signed_and_enveloped.*.crl;
+        },
+        else => {},
+    }
+    const zout = try ctx.createArray();
+    ctx.setCallerVar(1, args.len, .{ .array = zout });
+    if (ctx.vm.pending_exception != null) return boolResult(false);
+    if (!try appendPems(ctx, zout, certs, crls)) return boolResult(false);
+    return boolResult(true);
+}
+
+fn openssl_pkcs7_sign(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const infilename = try p.path(0, "input_filename");
+    const outfilename = try p.path(1, "output_filename");
+    const param = try objOrStrArg(ctx, args, 2, "certificate", certificate_class);
+    const zheaders = try arrayArg(ctx, args, 4, "headers", true);
+    const flags = if (args.len > 5) try p.long(5, "flags") else c.PKCS7_DETACHED;
+    const extracertsfilename = try pathOrNull(ctx, args, 6, "untrusted_certificates_filename");
+
+    var others: ?*backend.X509Stack = null;
+    defer backend.skX509Free(others);
+    if (extracertsfilename) |f| others = try backend.loadAllCertsFromFile(ctx, f, 7) orelse return boolResult(false);
+    const privkey = try backend.pkeyFromZval(ctx, arg(args, 3), false, "", 4) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Error getting private key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(privkey);
+    const cert = try backend.x509FromParam(ctx, param, 3) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    const infile = try backend.bioNewFile(ctx, infilename, 1, backend.bioModeR(@truncate(flags))) orelse {
+        try warn(ctx, "Error opening input file {s}!", .{infilename});
+        return boolResult(false);
+    };
+    defer _ = c.BIO_free(infile);
+    const outfile = try backend.bioNewFile(ctx, outfilename, 2, backend.bioModeW(c.PKCS7_BINARY)) orelse {
+        try warn(ctx, "Error opening output file {s}!", .{outfilename});
+        return boolResult(false);
+    };
+    defer _ = c.BIO_free(outfile);
+    const p7 = c.PKCS7_sign(cert.x509, privkey, others, infile, @truncate(flags)) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error creating PKCS7 structure!", .{});
+        return boolResult(false);
+    };
+    defer c.PKCS7_free(p7);
+    bioReset(infile);
+    if (zheaders) |h| if (!try writeHeaders(ctx, outfile, h)) return boolResult(false);
+    // the signed data
+    if (c.SMIME_write_PKCS7(outfile, p7, infile, @truncate(flags)) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    return boolResult(true);
+}
+
+fn openssl_pkcs7_decrypt(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const infilename = try p.path(0, "input_filename");
+    const outfilename = try p.path(1, "output_filename");
+    const recipcert = arg(args, 2);
+    const recipkey = arg(args, 3);
+    const has_key = recipkey != .null and recipkey != .undef;
+
+    const cert = try backend.x509FromZval(ctx, recipcert, 3, false, null) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    const key = try backend.pkeyFromZval(ctx, if (has_key) recipkey else recipcert, false, "", 4) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Unable to get private key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(key);
+    const in = try backend.bioNewFile(ctx, infilename, 1, backend.bioModeR(c.PKCS7_BINARY)) orelse return boolResult(false);
+    defer _ = c.BIO_free(in);
+    const out = try backend.bioNewFile(ctx, outfilename, 2, backend.bioModeW(c.PKCS7_BINARY)) orelse return boolResult(false);
+    defer _ = c.BIO_free(out);
+    var datain: ?*c.BIO = null;
+    defer bioFree(datain);
+    const p7 = c.SMIME_read_PKCS7(in, &datain) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.PKCS7_free(p7);
+    if (c.PKCS7_decrypt(p7, key, cert.x509, out, c.PKCS7_DETACHED) != 0) return boolResult(true);
+    storeErrors(ctx.vm);
+    return boolResult(false);
+}
+
+fn openssl_cms_verify(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    try atLeast(ctx, args, 2);
+    const p = zpp(ctx, args);
+    const filename = try p.path(0, "input_filename");
+    const flags = try p.long(1, "flags");
+    const signersfilename = try pathOrNull(ctx, args, 2, "certificates");
+    const cainfo = try arrayArg(ctx, args, 3, "ca_info", false);
+    const extracerts = try pathOrNull(ctx, args, 4, "untrusted_certificates_filename");
+    const datafilename = try pathOrNull(ctx, args, 5, "content");
+    const p7bfilename = try pathOrNull(ctx, args, 6, "pk7");
+    const sigfile = try pathOrNull(ctx, args, 7, "sigfile");
+    const encoding = if (args.len > 8) try p.long(8, "encoding") else backend.ENCODING_SMIME;
+
+    const in = try backend.bioNewFile(ctx, filename, 1, backend.bioModeR(@truncate(flags))) orelse return boolResult(false);
+    defer _ = c.BIO_free(in);
+    var sigbio: *c.BIO = in;
+    defer if (sigbio != in) bioFree(sigbio);
+    if (sigfile != null and flags & c.CMS_DETACHED != 0) {
+        if (encoding == backend.ENCODING_SMIME) {
+            try warn(ctx, "Detached signatures not possible with S/MIME encoding", .{});
+            return boolResult(false);
+        }
+        sigbio = try backend.bioNewFile(ctx, sigfile.?, 1, backend.bioModeR(@truncate(flags))) orelse return boolResult(false);
+    }
+    var datain: ?*c.BIO = null;
+    defer if (datain != null and datain != in) bioFree(datain);
+    const cms = (switch (encoding) {
+        backend.ENCODING_PEM => blk: {
+            datain = in;
+            break :blk v3.pemReadBioCms(sigbio);
+        },
+        backend.ENCODING_DER => blk: {
+            datain = in;
+            break :blk v3.d2iBioCms(sigbio);
+        },
+        backend.ENCODING_SMIME => v3.smimeReadCms(sigbio, &datain),
+        else => {
+            try warn(ctx, "Unknown encoding", .{});
+            return boolResult(false);
+        },
+    }) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.CMS_ContentInfo_free(cms);
+    // not detached: no real BIO
+    if (encoding != backend.ENCODING_SMIME and flags & c.CMS_DETACHED == 0) datain = null;
+
+    var others: ?*backend.X509Stack = null;
+    defer backend.skX509Free(others);
+    if (extracerts) |f| others = try backend.loadAllCertsFromFile(ctx, f, 5) orelse return boolResult(false);
+    const store = try backend.setupVerify(ctx, cainfo, 4) orelse return boolResult(false);
+    defer c.X509_STORE_free(store);
+    var dataout: ?*c.BIO = null;
+    defer bioFree(dataout);
+    if (datafilename) |f| dataout = try backend.bioNewFile(ctx, f, 6, backend.bioModeW(c.CMS_BINARY)) orelse return boolResult(false);
+    var p7bout: ?*c.BIO = null;
+    defer bioFree(p7bout);
+    if (p7bfilename) |f| p7bout = try backend.bioNewFile(ctx, f, 7, backend.bioModeW(c.CMS_BINARY)) orelse return boolResult(false);
+
+    if (c.CMS_verify(cms, others, store, datain, dataout, @truncate(@as(u64, @bitCast(flags)))) == 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    var ok = true;
+    if (signersfilename) |sf| {
+        if (try backend.bioNewFile(ctx, sf, 3, backend.bioModeW(c.CMS_BINARY))) |certout| {
+            defer _ = c.BIO_free(certout);
+            if (c.CMS_get0_signers(cms)) |signers| {
+                var i: c_int = 0;
+                while (i < backend.skX509Num(signers)) : (i += 1) {
+                    if (c.PEM_write_bio_X509(certout, backend.skX509Value(signers, i)) == 0) {
+                        storeErrors(ctx.vm);
+                        ok = false;
+                        try warn(ctx, "Failed to write signer {d}", .{i});
+                    }
+                }
+                c.OPENSSL_sk_free(@ptrCast(signers));
+            } else {
+                ok = false;
+                storeErrors(ctx.vm);
+            }
+        } else {
+            try warn(ctx, "Signature OK, but cannot open {s} for writing", .{sf});
+            ok = false;
+        }
+        if (p7bout) |out| {
+            if (c.PEM_write_bio_CMS(out, cms) == 0) {
+                try warn(ctx, "Failed to write CMS to file", .{});
+                storeErrors(ctx.vm);
+                ok = false;
+            }
+        }
+    }
+    return boolResult(ok);
+}
+
+// a CMS structure written out in the encoding asked for: CMS_PARTIAL
+// needs CMS_final first, CMS_STREAM its own PEM writer
+fn writeCms(ctx: *NativeContext, outfile: *c.BIO, cms: *c.CMS_ContentInfo, infile: *c.BIO, flags: i64, encoding: i64) RuntimeError!bool {
+    const uflags: c_uint = @truncate(@as(u64, @bitCast(flags)));
+    const need_final = flags & c.CMS_PARTIAL != 0 and flags & c.CMS_STREAM == 0;
+    switch (encoding) {
+        backend.ENCODING_SMIME => if (c.SMIME_write_CMS(outfile, cms, infile, @truncate(flags)) == 0) {
+            storeErrors(ctx.vm);
+            return false;
+        },
+        backend.ENCODING_DER, backend.ENCODING_PEM => {
+            if (need_final and c.CMS_final(cms, infile, null, uflags) != 1) {
+                storeErrors(ctx.vm);
+                return false;
+            }
+            if (encoding == backend.ENCODING_DER) {
+                if (c.i2d_CMS_bio(outfile, cms) != 1) {
+                    storeErrors(ctx.vm);
+                    return false;
+                }
+            } else if (flags & c.CMS_STREAM != 0) {
+                if (c.PEM_write_bio_CMS_stream(outfile, cms, infile, @truncate(flags)) == 0) {
+                    storeErrors(ctx.vm);
+                    return false;
+                }
+            } else if (c.PEM_write_bio_CMS(outfile, cms) == 0) {
+                storeErrors(ctx.vm);
+                return false;
+            }
+        },
+        else => {
+            try warn(ctx, "Unknown OPENSSL encoding", .{});
+            return false;
+        },
+    }
+    return true;
+}
+
+fn openssl_cms_encrypt(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const infilename = try p.path(0, "input_filename");
+    const outfilename = try p.path(1, "output_filename");
+    const zrecipcerts = arg(args, 2);
+    const zheaders = try arrayArg(ctx, args, 3, "headers", true);
+    const flags = if (args.len > 4) try p.long(4, "flags") else 0;
+    const encoding = if (args.len > 5) try p.long(5, "encoding") else backend.ENCODING_SMIME;
+    const cipher_arg: StrOrLong = if (args.len > 6) try strOrLongArg(ctx, args, 6, "cipher_algo") else .{ .long = backend.PHP_OPENSSL_CIPHER_AES_128_CBC };
+
+    const infile = try backend.bioNewFile(ctx, infilename, 1, backend.bioModeR(@truncate(flags))) orelse return boolResult(false);
+    defer _ = c.BIO_free(infile);
+    const outfile = try backend.bioNewFile(ctx, outfilename, 2, backend.bioModeW(@truncate(flags))) orelse return boolResult(false);
+    defer _ = c.BIO_free(outfile);
+    const recipcerts = try backend.recipientCerts(ctx, zrecipcerts, 3) orelse return boolResult(false);
+    defer backend.skX509Free(recipcerts);
+    const cipher = (switch (cipher_arg) {
+        .str => |s| v3.getEvpCipherByName(try cstr(ctx, s)),
+        .long => |n| v3.getEvpCipherFromAlgo(n),
+    }) orelse {
+        try warn(ctx, "Failed to get cipher", .{});
+        return boolResult(false);
+    };
+    defer v3.releaseEvpCipher(cipher);
+    const cms = c.CMS_encrypt(recipcerts, infile, cipher, @truncate(@as(u64, @bitCast(flags)))) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.CMS_ContentInfo_free(cms);
+    if (encoding == backend.ENCODING_SMIME) if (zheaders) |h| if (!try writeHeaders(ctx, outfile, h)) return boolResult(false);
+    bioReset(infile);
+    return boolResult(try writeCms(ctx, outfile, cms, infile, flags, encoding));
+}
+
+fn openssl_cms_read(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const bio_in = try dataBio(ctx, args, "input_filename") orelse return boolResult(false);
+    defer _ = c.BIO_free(bio_in);
+    const cms = v3.pemReadBioCms(bio_in) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.CMS_ContentInfo_free(cms);
+    var certs: ?*backend.X509Stack = null;
+    defer backend.skX509Free(certs);
+    var crls: ?*c.struct_stack_st_X509_CRL = null;
+    defer if (crls != null) c.OPENSSL_sk_pop_free(@ptrCast(crls), @ptrCast(&c.X509_CRL_free));
+    switch (c.OBJ_obj2nid(c.CMS_get0_type(cms))) {
+        c.NID_pkcs7_signed, c.NID_pkcs7_signedAndEnveloped => {
+            certs = c.CMS_get1_certs(cms);
+            crls = c.CMS_get1_crls(cms);
+        },
+        else => {},
+    }
+    const zout = try ctx.createArray();
+    ctx.setCallerVar(1, args.len, .{ .array = zout });
+    if (ctx.vm.pending_exception != null) return boolResult(false);
+    if (!try appendPems(ctx, zout, certs, crls)) return boolResult(false);
+    return boolResult(true);
+}
+
+fn openssl_cms_sign(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const infilename = try p.path(0, "input_filename");
+    const outfilename = try p.path(1, "output_filename");
+    const param = try objOrStrArg(ctx, args, 2, "certificate", certificate_class);
+    const zheaders = try arrayArg(ctx, args, 4, "headers", true);
+    const flags = if (args.len > 5) try p.long(5, "flags") else 0;
+    const encoding = if (args.len > 6) try p.long(6, "encoding") else backend.ENCODING_SMIME;
+    const extracertsfilename = try pathOrNull(ctx, args, 7, "untrusted_certificates_filename");
+
+    var others: ?*backend.X509Stack = null;
+    defer backend.skX509Free(others);
+    if (extracertsfilename) |f| others = try backend.loadAllCertsFromFile(ctx, f, 8) orelse return boolResult(false);
+    const privkey = try backend.pkeyFromZval(ctx, arg(args, 3), false, "", 4) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Error getting private key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(privkey);
+    const cert = try backend.x509FromParam(ctx, param, 3) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    if (encoding & backend.ENCODING_SMIME != 0 and flags & c.CMS_DETACHED != 0) {
+        try warn(ctx, "Detached signatures not possible with S/MIME encoding", .{});
+        return boolResult(false);
+    }
+    const infile = try backend.bioNewFile(ctx, infilename, 1, backend.bioModeR(@truncate(flags))) orelse {
+        try warn(ctx, "Error opening input file {s}!", .{infilename});
+        return boolResult(false);
+    };
+    defer _ = c.BIO_free(infile);
+    const outfile = try backend.bioNewFile(ctx, outfilename, 2, backend.bioModeW(c.CMS_BINARY)) orelse {
+        try warn(ctx, "Error opening output file {s}!", .{outfilename});
+        return boolResult(false);
+    };
+    defer _ = c.BIO_free(outfile);
+    const cms = c.CMS_sign(cert.x509, privkey, others, infile, @truncate(@as(u64, @bitCast(flags)))) orelse {
+        storeErrors(ctx.vm);
+        try warn(ctx, "Error creating CMS structure!", .{});
+        return boolResult(false);
+    };
+    defer c.CMS_ContentInfo_free(cms);
+    if (c.BIO_ctrl(infile, c.BIO_CTRL_RESET, 0, null) != 0) {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    }
+    if (encoding == backend.ENCODING_SMIME) if (zheaders) |h| if (!try writeHeaders(ctx, outfile, h)) return boolResult(false);
+    return boolResult(try writeCms(ctx, outfile, cms, infile, flags, encoding));
+}
+
+fn openssl_cms_decrypt(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+    const p = zpp(ctx, args);
+    const infilename = try p.path(0, "input_filename");
+    const outfilename = try p.path(1, "output_filename");
+    const recipcert = arg(args, 2);
+    const recipkey = arg(args, 3);
+    const has_key = recipkey != .null and recipkey != .undef;
+    const encoding = if (args.len > 4) try p.long(4, "encoding") else backend.ENCODING_SMIME;
+
+    const cert = try backend.x509FromZval(ctx, recipcert, 3, false, null) orelse {
+        try warn(ctx, "X.509 Certificate cannot be retrieved", .{});
+        return boolResult(false);
+    };
+    defer backend.freeCert(cert);
+    const key = try backend.pkeyFromZval(ctx, if (has_key) recipkey else recipcert, false, "", if (has_key) 4 else 3) orelse {
+        if (ctx.vm.pending_exception == null) try warn(ctx, "Unable to get private key", .{});
+        return boolResult(false);
+    };
+    defer c.EVP_PKEY_free(key);
+    const in = try backend.bioNewFile(ctx, infilename, 1, backend.bioModeR(c.CMS_BINARY)) orelse return boolResult(false);
+    defer _ = c.BIO_free(in);
+    const out = try backend.bioNewFile(ctx, outfilename, 2, backend.bioModeW(c.CMS_BINARY)) orelse return boolResult(false);
+    defer _ = c.BIO_free(out);
+    var datain: ?*c.BIO = null;
+    defer bioFree(datain);
+    const cms = (switch (encoding) {
+        backend.ENCODING_DER => v3.d2iBioCms(in),
+        backend.ENCODING_PEM => v3.pemReadBioCms(in),
+        backend.ENCODING_SMIME => v3.smimeReadCms(in, &datain),
+        else => return argumentValueError(ctx, 5, "must be an OPENSSL_ENCODING_* constant", .{}),
+    }) orelse {
+        storeErrors(ctx.vm);
+        return boolResult(false);
+    };
+    defer c.CMS_ContentInfo_free(cms);
+    if (c.CMS_decrypt(cms, key, cert.x509, null, out, 0) != 0) return boolResult(true);
+    storeErrors(ctx.vm);
+    return boolResult(false);
 }
 
 test "the error ring keeps the newest sixteen codes" {

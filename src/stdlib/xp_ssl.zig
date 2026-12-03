@@ -231,7 +231,7 @@ fn optionString(ctx: *NativeContext, context: ?*PhpObject, name: []const u8) Run
 
 // php_stream_warn(stream, code, ...): the stream's wrapper (none for a
 // socket the http wrapper hasn't claimed yet) and its context
-fn warn(ctx: *NativeContext, obj: *PhpObject, code: se.Code, comptime fmt: []const u8, args: anytype) RuntimeError!void {
+pub fn warn(ctx: *NativeContext, obj: *PhpObject, code: se.Code, comptime fmt: []const u8, args: anytype) RuntimeError!void {
     return se.raise(ctx, .{ .code = code, .wrapper = wrapperLabel(obj), .context = contextOfStream(ctx.vm, obj) }, fmt, args);
 }
 
@@ -536,29 +536,10 @@ fn matchesCommonName(ctx: *NativeContext, obj: *PhpObject, peer: *c.X509, subjec
     return false;
 }
 
-// php_openssl_x509_fingerprint: the certificate's digest in lowercase hex
-pub fn x509Fingerprint(ctx: *NativeContext, peer: *c.X509, method: []const u8) RuntimeError!?[]u8 {
-    const name = try ctx.allocator.dupeSentinel(u8, method, 0);
-    defer ctx.allocator.free(name);
-    const md = c.EVP_get_digestbyname(name) orelse {
-        try fs.warnDocref(ctx, "Unknown digest algorithm", .{});
-        return null;
-    };
-    var digest: [c.EVP_MAX_MD_SIZE]u8 = undefined;
-    var n: c_uint = 0;
-    if (c.X509_digest(peer, md, &digest, &n) == 0) {
-        try fs.warnDocref(ctx, "Could not generate signature", .{});
-        return null;
-    }
-    const hex = try ctx.allocator.alloc(u8, n * 2);
-    _ = std.fmt.bufPrint(hex, "{x}", .{digest[0..n]}) catch unreachable;
-    return hex;
-}
-
-fn fingerprintEqual(ctx: *NativeContext, peer: *c.X509, method: []const u8, expected: []const u8) RuntimeError!bool {
-    const fp = (try x509Fingerprint(ctx, peer, method)) orelse return false;
-    defer ctx.allocator.free(fp);
-    return std.ascii.eqlIgnoreCase(fp, expected);
+fn fingerprintEqual(ctx: *NativeContext, obj: *PhpObject, peer: *c.X509, method: []const u8, expected: []const u8) RuntimeError!bool {
+    const fp = (try @import("openssl/backend_common.zig").x509Fingerprint(ctx, @ptrCast(peer), method, false, obj)) orelse return false;
+    defer fp.release();
+    return std.ascii.eqlIgnoreCase(fp.bytes(), expected);
 }
 
 // php_openssl_x509_fingerprint_match
@@ -573,7 +554,7 @@ fn fingerprintMatch(ctx: *NativeContext, obj: *PhpObject, peer: *c.X509, val: Va
                 return false;
             },
         };
-        if (!try fingerprintEqual(ctx, peer, method, expected)) {
+        if (!try fingerprintEqual(ctx, obj, peer, method, expected)) {
             try warn(ctx, obj, .AuthFailed, "peer_fingerprint match failure", .{});
             return false;
         }
@@ -590,7 +571,7 @@ fn fingerprintMatch(ctx: *NativeContext, obj: *PhpObject, peer: *c.X509, val: Va
                 try warn(ctx, obj, .Generic, "Invalid peer_fingerprint array; [algo => fingerprint] form required", .{});
                 return false;
             }
-            if (!try fingerprintEqual(ctx, peer, e.key.string.bytes(), current.string.bytes())) {
+            if (!try fingerprintEqual(ctx, obj, peer, e.key.string.bytes(), current.string.bytes())) {
                 try warn(ctx, obj, .AuthFailed, "peer_fingerprint match failure", .{});
                 return false;
             }

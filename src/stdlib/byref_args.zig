@@ -50,6 +50,13 @@ pub fn isByRef(name: []const u8, index: usize) bool {
         .{ .name = "openssl_seal", .index = 2 },
         .{ .name = "openssl_seal", .index = 5 },
         .{ .name = "openssl_open", .index = 1 },
+        .{ .name = "openssl_x509_export", .index = 1 },
+        .{ .name = "openssl_pkcs12_export", .index = 1 },
+        .{ .name = "openssl_pkcs12_read", .index = 1 },
+        .{ .name = "openssl_csr_export", .index = 1 },
+        .{ .name = "openssl_csr_new", .index = 1 },
+        .{ .name = "openssl_pkcs7_read", .index = 1 },
+        .{ .name = "openssl_cms_read", .index = 1 },
         .{ .name = "preg_match", .index = 2 },
         .{ .name = "preg_match_all", .index = 2 },
         .{ .name = "similar_text", .index = 2 },
@@ -162,7 +169,8 @@ const by_ref_names = std.StaticStringMap(void).initComptime(.{
     .{"collator_sort"},                   .{"collator_asort"},          .{"collator_sort_with_sort_keys"}, .{"collator::sort"},               .{"collator::asort"},
     .{"collator::sortwithsortkeys"},      .{"numfmt_parse"},            .{"numfmt_parse_currency"},        .{"numberformatter::parse"},       .{"numberformatter::parsecurrency"},
     .{"idn_to_ascii"},                    .{"idn_to_utf8"},             .{"grapheme_extract"},             .{"spoofchecker::issuspicious"},   .{"spoofchecker::areconfusable"},
-    .{"spoofchecker::arebidiconfusable"}, .{"uconverter::toucallback"}, .{"uconverter::fromucallback"},
+    .{"spoofchecker::arebidiconfusable"}, .{"uconverter::toucallback"}, .{"uconverter::fromucallback"},    .{"openssl_x509_export"},          .{"openssl_pkcs12_export"},
+    .{"openssl_pkcs12_read"},             .{"openssl_csr_export"},      .{"openssl_csr_new"},              .{"openssl_pkcs7_read"},           .{"openssl_cms_read"},
 });
 
 pub fn hasByRefParams(name: []const u8) bool {
