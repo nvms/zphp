@@ -91,6 +91,12 @@ pub fn isByRef(name: []const u8, index: usize) bool {
         .{ .name = "Collator::sort", .index = 0 },
         .{ .name = "Collator::asort", .index = 0 },
         .{ .name = "Collator::sortWithSortKeys", .index = 0 },
+        .{ .name = "numfmt_parse", .index = 3 },
+        .{ .name = "numfmt_parse_currency", .index = 2 },
+        .{ .name = "numfmt_parse_currency", .index = 3 },
+        .{ .name = "NumberFormatter::parse", .index = 2 },
+        .{ .name = "NumberFormatter::parseCurrency", .index = 1 },
+        .{ .name = "NumberFormatter::parseCurrency", .index = 2 },
         .{ .name = "getmxrr", .index = 1 },
         .{ .name = "getmxrr", .index = 2 },
         .{ .name = "dns_get_mx", .index = 1 },
@@ -134,7 +140,8 @@ const by_ref_names = std.StaticStringMap(void).initComptime(.{
     .{"urlbuilder::build"},            .{"pdostatement::bindparam"},            .{"pdostatement::bindcolumn"},   .{"intltz_get_offset"},      .{"intltimezone::getoffset"},
     .{"intltz_get_canonical_id"},      .{"intltimezone::getcanonicalid"},       .{"datefmt_parse"},              .{"datefmt_localtime"},      .{"intldateformatter::parse"},
     .{"intldateformatter::localtime"}, .{"intldateformatter::parsetocalendar"}, .{"collator_sort"},              .{"collator_asort"},         .{"collator_sort_with_sort_keys"},
-    .{"collator::sort"},               .{"collator::asort"},                    .{"collator::sortwithsortkeys"},
+    .{"collator::sort"},               .{"collator::asort"},                    .{"collator::sortwithsortkeys"}, .{"numfmt_parse"},           .{"numfmt_parse_currency"},
+    .{"numberformatter::parse"},       .{"numberformatter::parsecurrency"},
 });
 
 pub fn hasByRefParams(name: []const u8) bool {

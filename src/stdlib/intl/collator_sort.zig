@@ -353,6 +353,7 @@ pub fn sortWithSortKeys(ctx: *NativeContext, args: []const Value) RuntimeError!N
     const out = try ctx.createArray();
     for (items) |it| try out.append(ctx.allocator, it.value);
     ctx.setCallerVar(call.index(0), args.len, .{ .array = out });
+    if (out.refcount == 0) ctx.vm.releaseUnheldArray(out);
     return php_intl.boolResult(true);
 }
 

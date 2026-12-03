@@ -23,7 +23,6 @@ const php_intl = @import("intl/php_intl.zig");
 const UChar = u16;
 const UNormalizer2 = opaque {};
 const UCollator = opaque {};
-const UNumberFormat = opaque {};
 const UTransliterator = opaque {};
 
 // every ICU function returns negative on success, positive on warning,
@@ -63,17 +62,6 @@ extern fn zphp_uloc_getDisplayScript(loc: [*:0]const u8, inLoc: [*:0]const u8, b
 extern fn zphp_ucol_open(loc: [*:0]const u8, err: *UErrorCode) ?*UCollator;
 extern fn zphp_ucol_close(c: *UCollator) void;
 extern fn zphp_ucol_strcoll(c: *const UCollator, a: [*]const UChar, aLen: i32, b: [*]const UChar, bLen: i32) i32;
-
-extern fn zphp_unum_open(style: i32, pattern: ?[*]const UChar, patLen: i32, locale: [*:0]const u8, parseErr: ?*anyopaque, err: *UErrorCode) ?*UNumberFormat;
-extern fn zphp_unum_close(f: *UNumberFormat) void;
-extern fn zphp_unum_clone(f: *const UNumberFormat, err: *UErrorCode) ?*UNumberFormat;
-extern fn zphp_unum_formatInt64(f: *const UNumberFormat, v: i64, buf: [*]UChar, cap: i32, pos: ?*anyopaque, err: *UErrorCode) i32;
-extern fn zphp_unum_formatDouble(f: *const UNumberFormat, v: f64, buf: [*]UChar, cap: i32, pos: ?*anyopaque, err: *UErrorCode) i32;
-extern fn zphp_unum_formatDoubleCurrency(f: *const UNumberFormat, v: f64, ccy: [*]UChar, buf: [*]UChar, cap: i32, pos: ?*anyopaque, err: *UErrorCode) i32;
-extern fn zphp_unum_parseDouble(f: *const UNumberFormat, src: [*]const UChar, srcLen: i32, parsePos: ?*i32, err: *UErrorCode) f64;
-extern fn zphp_unum_setAttribute(f: *UNumberFormat, attr: i32, v: i32) void;
-extern fn zphp_unum_setDoubleAttribute(f: *UNumberFormat, attr: i32, v: f64) void;
-extern fn zphp_unum_getAttribute(f: *const UNumberFormat, attr: i32) i32;
 
 extern fn zphp_utrans_openU(id: [*]const UChar, idLen: i32, dir: i32, rules: ?[*]const UChar, rulesLen: i32, parseErr: ?*anyopaque, err: *UErrorCode) ?*UTransliterator;
 extern fn zphp_utrans_close(t: *UTransliterator) void;
@@ -221,12 +209,10 @@ fn closeHook(comptime T: type, comptime kind: NativeHandle.Kind, comptime closeF
     }.hook;
 }
 
-const closeNumFmt = closeHook(UNumberFormat, .number_formatter, zphp_unum_close);
 const closeTranslit = closeHook(UTransliterator, .transliterator, zphp_utrans_close);
 const closeListFmt = closeHook(UListFormatter, .list_formatter, zphp_ulistfmt_close);
 const closeBrk = closeHook(ZphpBrk, .break_iterator, zphp_ubrk_close);
 
-const cloneNumFmt = cloneHook(UNumberFormat, .number_formatter, zphp_unum_clone, zphp_unum_close);
 const cloneTranslit = cloneHook(UTransliterator, .transliterator, zphp_utrans_clone, zphp_utrans_close);
 const cloneBrk = cloneHook(ZphpBrk, .break_iterator, zphp_ubrk_clone, zphp_ubrk_close);
 
@@ -313,124 +299,6 @@ fn normalizerIsNormalized(ctx: *NativeContext, args: []const Value) RuntimeError
     const ok = zphp_unorm2_isNormalized(norm, u16src.ptr, @intCast(u16src.len), &status);
     if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
     return NativeResult.scalar(.{ .bool = ok != 0 });
-}
-
-// ---------------- NumberFormatter ----------------
-
-fn getNumFmt(obj: *const PhpObject) ?*UNumberFormat {
-    return obj.native.get(UNumberFormat, .number_formatter);
-}
-
-fn openNumFmt(ctx: *NativeContext, locale: []const u8, style: i32, pattern: ?[]const u8) !?*UNumberFormat {
-    const loc_z = try localeZ(ctx, locale);
-    var status: UErrorCode = U_ZERO_ERROR;
-    // pattern is consumed by ICU for PATTERN_DECIMAL/PATTERN_RULEBASED styles
-    // (and ignored otherwise). encode to UTF-16 for ICU
-    var pat_ptr: ?[*]const UChar = null;
-    var pat_len: i32 = 0;
-    var pat_owned: ?[]u16 = null;
-    defer if (pat_owned) |slice| ctx.allocator.free(slice);
-    if (pattern) |p| if (p.len > 0) {
-        const enc = try utf8ToU16(ctx, p);
-        pat_owned = enc;
-        pat_ptr = enc.ptr;
-        pat_len = @intCast(enc.len);
-    };
-    const f = zphp_unum_open(style, pat_ptr, pat_len, loc_z.ptr, null, &status);
-    if (intlRecord(ctx.vm, status)) return null;
-    return f;
-}
-
-fn nfConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
-    const style: i32 = if (args[1] == .int) @intCast(args[1].int) else 1;
-    const pattern: ?[]const u8 = if (args.len >= 3 and args[2] == .string) args[2].string.bytes() else null;
-    const f = (try openNumFmt(ctx, args[0].string.bytes(), style, pattern)) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.number_formatter, f);
-    return NativeResult.scalar(.null);
-}
-
-fn nfCreateStatic(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = try ctx.createObject("NumberFormatter");
-    const style: i32 = if (args[1] == .int) @intCast(args[1].int) else 1;
-    const pattern: ?[]const u8 = if (args.len >= 3 and args[2] == .string) args[2].string.bytes() else null;
-    const f = (try openNumFmt(ctx, args[0].string.bytes(), style, pattern)) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.number_formatter, f);
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn nfFormat(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getNumFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-
-    var buf: [128]UChar = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    var n: i32 = 0;
-
-    switch (args[0]) {
-        .int => |i| n = zphp_unum_formatInt64(f, i, &buf, @intCast(buf.len), null, &status),
-        .float => |fl| n = zphp_unum_formatDouble(f, fl, &buf, @intCast(buf.len), null, &status),
-        else => return NativeResult.scalar(.{ .bool = false }),
-    }
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(n)]);
-}
-
-fn nfFormatCurrency(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getNumFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const amount: f64 = switch (args[0]) {
-        .int => |i| @floatFromInt(i),
-        .float => |fl| fl,
-        else => return NativeResult.scalar(.{ .bool = false }),
-    };
-    const ccy_u16 = try utf8ToU16(ctx, args[1].string.bytes());
-    defer ctx.allocator.free(ccy_u16);
-    var buf: [128]UChar = undefined;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const n = zphp_unum_formatDoubleCurrency(f, amount, ccy_u16.ptr, &buf, @intCast(buf.len), null, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    return try u16ToResult(ctx, buf[0..@intCast(n)]);
-}
-
-fn nfParse(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getNumFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const u16src = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(u16src);
-    var pos: i32 = 0;
-    var status: UErrorCode = U_ZERO_ERROR;
-    const result = zphp_unum_parseDouble(f, u16src.ptr, @intCast(u16src.len), &pos, &status);
-    if (intlRecord(ctx.vm, status)) return NativeResult.scalar(.{ .bool = false });
-    if (@trunc(result) == result and result < 1e15 and result > -1e15) {
-        return NativeResult.scalar(.{ .int = @intFromFloat(result) });
-    }
-    return NativeResult.scalar(.{ .float = result });
-}
-
-fn nfSetAttribute(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getNumFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    switch (args[1]) {
-        .int => |i| zphp_unum_setAttribute(f, @intCast(args[0].int), @intCast(i)),
-        .float => |fl| zphp_unum_setDoubleAttribute(f, @intCast(args[0].int), fl),
-        .bool => |b| zphp_unum_setAttribute(f, @intCast(args[0].int), if (b) 1 else 0),
-        else => return NativeResult.scalar(.{ .bool = false }),
-    }
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn nfGetAttribute(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const f = getNumFmt(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.scalar(.{ .int = @intCast(zphp_unum_getAttribute(f, @intCast(args[0].int))) });
 }
 
 // ---------------- Transliterator ----------------
@@ -1393,7 +1261,6 @@ fn transliteratorTransliterate(ctx: *NativeContext, args: []const Value) Runtime
 
 pub fn register(vm: *VM, a: Allocator) !void {
     try registerNormalizerClass(vm, a);
-    try registerNumberFormatterClass(vm, a);
     try registerTransliteratorClass(vm, a);
     try registerListFormatterClass(vm, a);
     try registerMessageFormatterClass(vm, a);
@@ -1513,47 +1380,6 @@ fn registerNormalizerClass(vm: *VM, a: Allocator) !void {
     try vm.native_fns.put(a, "Normalizer::isNormalized", intlWrap(normalizerIsNormalized));
 }
 
-fn registerNumberFormatterClass(vm: *VM, a: Allocator) !void {
-    var def = ClassDef{ .name = "NumberFormatter", .native_cleanup = closeNumFmt, .native_clone = cloneNumFmt };
-    try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 2 });
-    try def.methods.put(a, "create", .{ .name = "create", .arity = 2, .is_static = true });
-    try def.methods.put(a, "format", .{ .name = "format", .arity = 1 });
-    try def.methods.put(a, "formatCurrency", .{ .name = "formatCurrency", .arity = 2 });
-    try def.methods.put(a, "parse", .{ .name = "parse", .arity = 1 });
-    try def.methods.put(a, "setAttribute", .{ .name = "setAttribute", .arity = 2 });
-    try def.methods.put(a, "getAttribute", .{ .name = "getAttribute", .arity = 1 });
-
-    const nfs = .{
-        .{ "PATTERN_DECIMAL", 0 },         .{ "DECIMAL", 1 },                  .{ "CURRENCY", 2 },
-        .{ "PERCENT", 3 },                 .{ "SCIENTIFIC", 4 },               .{ "SPELLOUT", 5 },
-        .{ "ORDINAL", 6 },                 .{ "DURATION", 7 },                 .{ "PATTERN_RULEBASED", 9 },
-        .{ "IGNORE", 0 },                  .{ "DEFAULT_STYLE", 1 },            .{ "ROUND_CEILING", 0 },
-        .{ "ROUND_FLOOR", 1 },             .{ "ROUND_DOWN", 2 },               .{ "ROUND_UP", 3 },
-        .{ "ROUND_HALFEVEN", 4 },          .{ "ROUND_HALFDOWN", 5 },           .{ "ROUND_HALFUP", 6 },
-        .{ "PAD_BEFORE_PREFIX", 0 },       .{ "PAD_AFTER_PREFIX", 1 },         .{ "PAD_BEFORE_SUFFIX", 2 },
-        .{ "PAD_AFTER_SUFFIX", 3 },        .{ "PARSE_INT_ONLY", 0 },           .{ "GROUPING_USED", 1 },
-        .{ "DECIMAL_ALWAYS_SHOWN", 2 },    .{ "MAX_INTEGER_DIGITS", 3 },       .{ "MIN_INTEGER_DIGITS", 4 },
-        .{ "INTEGER_DIGITS", 5 },          .{ "MAX_FRACTION_DIGITS", 6 },      .{ "MIN_FRACTION_DIGITS", 7 },
-        .{ "FRACTION_DIGITS", 8 },         .{ "MULTIPLIER", 9 },               .{ "GROUPING_SIZE", 10 },
-        .{ "ROUNDING_MODE", 11 },          .{ "ROUNDING_INCREMENT", 12 },      .{ "FORMAT_WIDTH", 13 },
-        .{ "PADDING_POSITION", 14 },       .{ "SECONDARY_GROUPING_SIZE", 15 }, .{ "SIGNIFICANT_DIGITS_USED", 16 },
-        .{ "MIN_SIGNIFICANT_DIGITS", 17 }, .{ "MAX_SIGNIFICANT_DIGITS", 18 },  .{ "LENIENT_PARSE", 19 },
-    };
-    inline for (nfs) |k| {
-        try def.constant_order.append(a, k[0]);
-        try def.constants.put(a, k[0], .{ .int = k[1] });
-    }
-
-    try vm.classes.put(a, "NumberFormatter", def);
-    try vm.native_fns.put(a, "NumberFormatter::__construct", intlWrap(nfConstruct));
-    try vm.native_fns.put(a, "NumberFormatter::create", intlWrap(nfCreateStatic));
-    try vm.native_fns.put(a, "NumberFormatter::format", intlWrap(nfFormat));
-    try vm.native_fns.put(a, "NumberFormatter::formatCurrency", intlWrap(nfFormatCurrency));
-    try vm.native_fns.put(a, "NumberFormatter::parse", intlWrap(nfParse));
-    try vm.native_fns.put(a, "NumberFormatter::setAttribute", intlWrap(nfSetAttribute));
-    try vm.native_fns.put(a, "NumberFormatter::getAttribute", intlWrap(nfGetAttribute));
-}
-
 fn registerListFormatterClass(vm: *VM, a: Allocator) !void {
     var def = ClassDef{ .name = "IntlListFormatter", .is_final = true, .native_cleanup = closeListFmt };
     inline for (.{ .{ "TYPE_AND", 0 }, .{ "TYPE_OR", 1 }, .{ "TYPE_UNITS", 2 }, .{ "WIDTH_WIDE", 0 }, .{ "WIDTH_SHORT", 1 }, .{ "WIDTH_NARROW", 2 } }) |c| {
@@ -1588,7 +1414,6 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
     for (objects.items) |obj| {
         if (obj.pooled) continue;
         switch (obj.native.kind) {
-            .number_formatter => if (getNumFmt(obj)) |f| zphp_unum_close(f),
             .transliterator => if (getTranslit(obj)) |t| zphp_utrans_close(t),
             .break_iterator => if (getBrk(obj)) |w| zphp_ubrk_close(w),
             .list_formatter => if (obj.native.get(UListFormatter, .list_formatter)) |f| zphp_ulistfmt_close(f),
