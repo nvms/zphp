@@ -91,6 +91,7 @@ pub const classes = std.StaticStringMap(Rule).initComptime(.{
     .{ "ReflectionType", Rule.always },
     .{ "ReflectionUnionType", Rule.always },
     .{ "ReflectionZendExtension", Rule.always },
+    .{ "ResourceBundle", Rule.always },
     .{ "SensitiveParameterValue", Rule.always },
     .{ "SimpleXMLElement", Rule.always },
     .{ "SimpleXMLIterator", Rule.always },

@@ -55,7 +55,10 @@ pub fn getCode(vm: *VM, err: ?*const IntlError) UErrorCode {
 // get_active_function_or_method_name
 pub fn activeFunction(vm: *VM) []const u8 {
     if (vm.native_call) |call| return call.label;
-    return "";
+    // an object handler (ResourceBundle's [] read) runs in the script's own
+    // frame
+    if (vm.frame_count == 0) return "";
+    return if (vm.currentFrame().func) |f| f.name else "main";
 }
 
 // intl_error_set_custom_msg: the global error also warns at

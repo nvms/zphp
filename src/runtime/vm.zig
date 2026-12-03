@@ -10836,6 +10836,21 @@ pub const VM = struct {
                         const cell = try self.newRefCell();
                         self.setCell(cell, result);
                         try self.bindRefSlot(&frame.ref_slots, dst_name, cell);
+                    } else if (append_ref and arr_val == .object and self.classHook(arr_val.object.class_name, "native_read_dimension") != null) {
+                        // a class's own read_dimension sees `[]` as a NULL
+                        // offset (ResourceBundle refuses it)
+                        var ctx = self.makeContext(null);
+                        const got = self.classHook(arr_val.object.class_name, "native_read_dimension").?(&ctx, arr_val.object, .undef, false) catch {
+                            if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                            return error.RuntimeError;
+                        };
+                        if (got == null) {
+                            if (try self.refuseDimWrite(arr_val)) |handled| {
+                                if (handled) continue;
+                                return error.RuntimeError;
+                            }
+                        }
+                        try self.bindRefSlot(&frame.ref_slots, dst_name, try self.newRefCell());
                     } else if (arr_val != .array) {
                         if (try self.refuseDimWrite(arr_val)) |handled| {
                             if (handled) continue;

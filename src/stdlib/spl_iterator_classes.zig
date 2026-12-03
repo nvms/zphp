@@ -2364,6 +2364,8 @@ pub const foreach_fixedarray: u8 = 3;
 pub const foreach_period: u8 = 4;
 pub const foreach_pdo: u8 = 5;
 pub const foreach_intl: u8 = 6;
+// an intl class's own get_iterator (ResourceBundle, IntlBreakIterator)
+pub const foreach_intl_object: u8 = 7;
 
 pub fn foreachDirect(vm: *VM, obj: *PhpObject) u8 {
     if (vm.isInstanceOf(obj.class_name, "SplDoublyLinkedList") and !userIterated(vm, obj.class_name)) return foreach_dllist;
@@ -2376,6 +2378,7 @@ pub fn foreachDirect(vm: *VM, obj: *PhpObject) u8 {
     // IntlIterator's get_iterator (common_enum.cpp), unless a subclass
     // overrides a method
     if (vm.isInstanceOf(obj.class_name, "IntlIterator") and !@import("intl/common_enum.zig").userIterated(vm, obj.class_name)) return foreach_intl;
+    if (@import("intl/php_intl.zig").objectIterator(vm, obj) != null) return foreach_intl_object;
     if (!ownIterator(vm, obj)) return 0;
     const r = recRaw(obj) orelse return 0;
     return if (r.levels() != null) foreach_recursive else 0;
@@ -2420,6 +2423,27 @@ pub fn foreachStep(vm: *VM, obj: *PhpObject, marker: *PhpObject, comptime step: 
             .current => result = try intl_enum.iterCurrent(&ctx, obj),
             .key => result = intl_enum.iterKey(obj),
             .next => try intl_enum.iterNext(&ctx, obj),
+        }
+        if (pending(&ctx)) return error.RuntimeError;
+        return result;
+    }
+    if (marker.native.extra == foreach_intl_object) {
+        const f = @import("intl/php_intl.zig").objectIterator(vm, obj).?;
+        var result: Value = .null;
+        switch (step) {
+            .rewind => {
+                try f.init(&ctx, obj, marker);
+                if (!pending(&ctx)) try f.rewind(&ctx, obj, marker);
+                try marker.set(ctx.allocator, "__oi_index", .{ .int = 0 });
+            },
+            .valid => result = .{ .bool = try f.valid(&ctx, obj, marker) },
+            .current => result = try f.current(&ctx, obj, marker),
+            .key => result = if (f.key) |key| try key(&ctx, obj, marker) else marker.get("__oi_index"),
+            .next => {
+                try f.next(&ctx, obj, marker);
+                const ix = marker.get("__oi_index");
+                try marker.set(ctx.allocator, "__oi_index", .{ .int = (if (ix == .int) ix.int else 0) + 1 });
+            },
         }
         if (pending(&ctx)) return error.RuntimeError;
         return result;
@@ -2475,6 +2499,7 @@ const ApplyKind = enum { to_array, to_values, count, call };
 
 // spl_iterator_apply over a Traversable object or generator
 fn iteratorApply(ctx: *NativeContext, subject: Value, kind: ApplyKind, out: ?*PhpArray, callback: Value, cb_args: []const Value) RuntimeError!i64 {
+    if (subject == .object) if (@import("intl/php_intl.zig").objectIterator(ctx.vm, subject.object)) |f| return intlIteratorApply(ctx, subject.object, f, kind, out, callback, cb_args);
     const target = try iterTarget(ctx, subject);
     if (target == .undef) return 0;
     if (target == .object) if (foreachRefusal(ctx.vm, target.object)) |msg| {
@@ -2520,6 +2545,49 @@ fn iteratorApply(ctx: *NativeContext, subject: Value, kind: ApplyKind, out: ?*Ph
         }
         try it.next(ctx);
         if (pending(ctx)) return count;
+    }
+    return count;
+}
+
+// spl_iterator_apply over an intl class's own get_iterator: the
+// zend_object_iterator is an object of its own (a handle), freed as the
+// walk ends; no getIterator() call
+fn intlIteratorApply(ctx: *NativeContext, obj: *PhpObject, f: *const @import("intl/php_intl.zig").ObjectIterator, kind: ApplyKind, out: ?*PhpArray, callback: Value, cb_args: []const Value) RuntimeError!i64 {
+    const it = try ctx.vm.allocObject(.{ .class_name = "InternalIterator" });
+    VM.retainValue(.{ .object = it });
+    defer ctx.vm.releaseValue(.{ .object = it });
+    try f.init(ctx, obj, it);
+    if (pending(ctx)) return 0;
+    try f.rewind(ctx, obj, it);
+    var count: i64 = 0;
+    var index: i64 = 0;
+    while (!pending(ctx) and try f.valid(ctx, obj, it)) {
+        if (pending(ctx)) return count;
+        switch (kind) {
+            .to_array, .to_values => {
+                const data = try f.current(ctx, obj, it);
+                if (pending(ctx)) return count;
+                if (kind == .to_array) {
+                    hold(data);
+                    defer unhold(ctx, data);
+                    const key = if (f.key) |k| try k(ctx, obj, it) else Value{ .int = index };
+                    if (pending(ctx)) return count;
+                    try setZvalKey(ctx, out.?, key, data);
+                    if (pending(ctx)) return count;
+                } else try out.?.append(ctx.allocator, data);
+            },
+            .count => {
+                if (count == std.math.maxInt(i64)) return count;
+                count += 1;
+            },
+            .call => {
+                count += 1;
+                const r = try callValue(ctx, callback, cb_args);
+                if (pending(ctx) or !r.isTruthy()) return count;
+            },
+        }
+        try f.next(ctx, obj, it);
+        index += 1;
     }
     return count;
 }

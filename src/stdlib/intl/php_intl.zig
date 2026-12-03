@@ -306,6 +306,36 @@ pub fn thisObject(ctx: *NativeContext) ?*PhpObject {
     return if (v == .object) v.object else null;
 }
 
+// a class's own zend_object_iterator (get_iterator), which foreach and the
+// InternalIterator getIterator() returns both drive. its fields live on a
+// holder object (foreach's marker, or the InternalIterator); key null means
+// the iterator's index is the key
+pub const ObjectIterator = struct {
+    init: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!void,
+    rewind: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!void,
+    valid: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!bool,
+    current: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!Value,
+    key: ?*const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!Value = null,
+    next: *const fn (*NativeContext, *PhpObject, *PhpObject) RuntimeError!void,
+};
+
+// the intl class whose get_iterator an object uses: none once a subclass
+// declares its own getIterator() (zend_implement_aggregate switches to the
+// user's)
+pub fn objectIterator(vm: *VM, obj: *PhpObject) ?*const ObjectIterator {
+    const Provider = struct { []const u8, *const ObjectIterator };
+    const providers = [_]Provider{
+        .{ "ResourceBundle", &@import("resourcebundle_iterator.zig").funcs },
+    };
+    for (providers) |p| {
+        if (!vm.isInstanceOf(obj.class_name, p[0])) continue;
+        const owner = vm.findMethodInfo(obj.class_name, "getIterator") orelse return p[1];
+        if (!std.ascii.eqlIgnoreCase(owner.defining, p[0])) return null;
+        return p[1];
+    }
+    return null;
+}
+
 // php_error_docref(NULL, E_WARNING, ...): the message after the active
 // function's name
 pub fn docrefWarning(ctx: *NativeContext, comptime fmt: []const u8, args: anytype) RuntimeError!void {
@@ -412,7 +442,8 @@ pub const entries = [_]Entry{
     @import("normalizer_normalize.zig").entries ++
     @import("idn.zig").entries ++
     @import("transliterator_methods.zig").entries ++
-    @import("grapheme_string.zig").entries;
+    @import("grapheme_string.zig").entries ++
+    @import("resourcebundle_class.zig").entries;
 
 // ---------------------------------------------------------------- registration
 
@@ -447,6 +478,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("normalizer_class.zig").register(vm, a);
     try @import("transliterator_class.zig").register(vm, a);
     try @import("spoofchecker_class.zig").register(vm, a);
+    try @import("resourcebundle_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
@@ -466,6 +498,7 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .intl_range_formatter => _ = @import("rangeformatter_class.zig").cleanup(obj),
             .transliterator => _ = @import("transliterator_class.zig").cleanup(obj),
             .intl_spoofchecker => _ = @import("spoofchecker_class.zig").cleanup(obj),
+            .intl_resource_bundle => _ = @import("resourcebundle_class.zig").cleanup(obj),
             else => {},
         }
     }

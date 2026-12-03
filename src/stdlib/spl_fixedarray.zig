@@ -494,6 +494,7 @@ fn isPeriod(ctx: *NativeContext, obj: *PhpObject) bool {
 }
 
 const period_it = @import("datetime.zig");
+const php_intl = @import("intl/php_intl.zig");
 
 // ==========================================
 // debug view and clone
@@ -585,6 +586,7 @@ fn iiFetch(ctx: *NativeContext, label: []const u8, args: []const Value) RuntimeE
         try it.set(ctx.allocator, "__ii_rewound", .{ .bool = true });
         try it.set(ctx.allocator, "__ii_pos", .{ .int = 0 });
         if (isPeriod(ctx, t.object)) try period_it.periodIterRewind(ctx, t.object, it);
+        if (php_intl.objectIterator(ctx.vm, t.object)) |f| try f.rewind(ctx, t.object, it);
     }
     return .{ .it = it, .target = t.object };
 }
@@ -596,6 +598,7 @@ fn iiPos(it: *PhpObject) i64 {
 
 fn iiCurrent(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::current", args);
+    if (php_intl.objectIterator(ctx.vm, ii.target)) |f| return NativeResult.share(try f.current(ctx, ii.target, ii.it));
     if (isPeriod(ctx, ii.target)) return NativeResult.borrowed(try period_it.periodIterCurrent(ctx, ii.target));
     if (isPdo(ctx, ii.target)) return NativeResult.share(pdo_it.iterCurrent(ii.it));
     const pos = iiPos(ii.it);
@@ -608,6 +611,10 @@ fn iiCurrent(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult
 
 fn iiKey(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::key", args);
+    if (php_intl.objectIterator(ctx.vm, ii.target)) |f| {
+        if (f.key) |key| return NativeResult.share(try key(ctx, ii.target, ii.it));
+        return NativeResult.scalar(.{ .int = iiIndex(ii.it) });
+    }
     if (isPeriod(ctx, ii.target)) return NativeResult.scalar(period_it.periodIterKey(ii.it));
     if (isPdo(ctx, ii.target)) return NativeResult.scalar(pdo_it.iterKey(ii.it));
     return NativeResult.scalar(.{ .int = iiPos(ii.it) });
@@ -615,6 +622,12 @@ fn iiKey(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 
 fn iiNext(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::next", args);
+    if (php_intl.objectIterator(ctx.vm, ii.target)) |f| {
+        try f.next(ctx, ii.target, ii.it);
+        try ii.it.set(ctx.allocator, "__ii_index", .{ .int = iiIndex(ii.it) + 1 });
+        if (ctx.vm.pending_exception != null) return error.RuntimeError;
+        return NativeResult.scalar(.null);
+    }
     if (isPeriod(ctx, ii.target)) {
         try period_it.periodIterNext(ctx, ii.target, ii.it);
         return NativeResult.scalar(.null);
@@ -632,6 +645,7 @@ fn iiNext(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 
 fn iiValid(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const ii = try iiFetch(ctx, "InternalIterator::valid", args);
+    if (php_intl.objectIterator(ctx.vm, ii.target)) |f| return NativeResult.scalar(.{ .bool = try f.valid(ctx, ii.target, ii.it) });
     if (isPeriod(ctx, ii.target)) return NativeResult.scalar(.{ .bool = period_it.periodIterValid(ii.target, ii.it) });
     if (isPdo(ctx, ii.target)) return NativeResult.scalar(.{ .bool = pdo_it.iterValid(ii.it) });
     const pos = iiPos(ii.it);
@@ -641,6 +655,12 @@ fn iiValid(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 fn iiRewind(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const was_rewound = sic.thisObj(ctx) != null and sic.thisObj(ctx).?.get("__ii_rewound") == .bool and sic.thisObj(ctx).?.get("__ii_rewound").bool;
     const ii = try iiFetch(ctx, "InternalIterator::rewind", args);
+    if (php_intl.objectIterator(ctx.vm, ii.target)) |f| {
+        if (was_rewound) try f.rewind(ctx, ii.target, ii.it);
+        try ii.it.set(ctx.allocator, "__ii_index", .{ .int = 0 });
+        if (ctx.vm.pending_exception != null) return error.RuntimeError;
+        return NativeResult.scalar(.null);
+    }
     if (isPeriod(ctx, ii.target)) {
         if (was_rewound) try period_it.periodIterRewind(ctx, ii.target, ii.it);
         return NativeResult.scalar(.null);
