@@ -2216,11 +2216,12 @@ inline fn syncLocalWrite(self: *VM, ic: *InlineCache, frame: anytype, slot: u16,
 // the fast loop's return only releases locals and a closure instance: any
 // frame with more to tear down (an allocated named map or reference cells,
 // reference bindings, a generator, statics or globals to write back, its own
-// exception handlers, an including scope) returns through runLoop's popFrame
+// exception handlers, the include or eval frame popFrame keeps for its merge)
+// returns through runLoop's popFrame
 fn ownsTeardown(self: *VM, frame: anytype) bool {
     if (frame.func == null or frame.generator != null or frame.ref_owner != 0) return false;
     if (frame.vars.capacity() > 0 or frame.ref_slots.capacity() > 0) return false;
-    if (self.static_vars.items.len > 0 or self.global_vars.items.len > 0 or self.require_merge_depth != 0) return false;
+    if (self.static_vars.items.len > 0 or self.global_vars.items.len > 0 or self.require_merge_depth == self.frame_count) return false;
     if (self.handler_count > self.handler_floor and self.exception_handlers[self.handler_count - 1].frame_count >= self.frame_count) return false;
     return true;
 }
