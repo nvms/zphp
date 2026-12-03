@@ -18,7 +18,10 @@ while (strlen($got) < 2) {
     $got .= fread($client, 2);
 }
 var_dump($got);
+// stream_get_meta_data reports the socket's flag without asking
+var_dump(stream_get_meta_data($client)['eof']);
 var_dump(feof($client));
+var_dump(stream_get_meta_data($client)['eof']);
 fclose($client);
 
 // a blocking socket the peer shut down for writing

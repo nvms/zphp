@@ -4149,7 +4149,9 @@ fn stream_get_meta_data(ctx: *NativeContext, args: []const Value) RuntimeError!N
         if (s.tls) |t| try @import("openssl/xp_ssl.zig").metaData(ctx, t, result);
         try result.set(ctx.allocator, key("timed_out"), .{ .bool = obj.get("__timed_out") == .bool and obj.get("__timed_out").bool });
         try result.set(ctx.allocator, key("blocked"), .{ .bool = !(blocking == .bool and !blocking.bool) });
-        try result.set(ctx.allocator, key("eof"), .{ .bool = try streams.eof(ctx, obj) });
+        // a socket reports the flag as it stands (its META_DATA_API); the
+        // others ask php_stream_eof, which checks a socket's liveness
+        try result.set(ctx.allocator, key("eof"), .{ .bool = if (is_socket) s.eof else try streams.eof(ctx, obj) });
     }
     if (user) |w| {
         try result.set(ctx.allocator, key("wrapper_data"), .{ .object = w });
