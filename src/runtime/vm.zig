@@ -270,6 +270,11 @@ pub const NativeContext = struct {
                     const stored = vm.verifyRefAssignable(cell, value) catch return vm.refuseRefWrite();
                     if (@intFromEnum(stored) != @intFromEnum(value) or !Value.identical(stored, value)) return self.writeCallerVar(arg_index, arg_count, stored);
                 };
+                if (caller.include_parent != null) {
+                    VM.retainValue(value);
+                    vm.setVariableByName(caller, var_name, value) catch {};
+                    return;
+                }
                 // the caller's variable is a durable holder: a named local and
                 // its vars entry share one reference, so retain once and drop
                 // the single reference the slot held before
@@ -2402,14 +2407,31 @@ pub const VM = struct {
         if (self.ref_index) |ri| if (ri.fwd.get(cell)) |list| {
             aliases += @intCast(list.items.len);
         };
-        for (self.frames[0..self.frame_count]) |*fr| {
+        for (self.frames[0..self.frame_count], 0..) |*fr, fi| {
             var it = fr.ref_slots.iterator();
             while (it.next()) |entry| {
                 if (entry.value_ptr.* != cell) continue;
-                if (self.frameBindingHolds(fr, entry.key_ptr.*, cell.*)) aliases += 1;
+                const name = entry.key_ptr.*;
+                if (fr.include_parent == null) {
+                    if (self.frameBindingHolds(fr, name, cell.*)) aliases += 1;
+                    continue;
+                }
+                // an include frame's view borrows its scope root's variable:
+                // the root's slot is the holder, counted once for the chain
+                if (self.includeChainBelowBinds(fi, name, cell)) continue;
+                if (self.frameBindingHolds(&self.frames[self.scopeRootIndex(fi)], name, cell.*)) aliases += 1;
             }
         }
         return aliases;
+    }
+
+    fn includeChainBelowBinds(self: *VM, frame_idx: usize, name: []const u8, cell: *Value) bool {
+        var idx = frame_idx;
+        while (self.frames[idx].include_parent) |parent_idx| {
+            idx = parent_idx;
+            if (self.frames[idx].ref_slots.get(name) == cell) return true;
+        }
+        return false;
     }
 
     fn frameBindingHolds(self: *VM, fr: *CallFrame, name: []const u8, value: Value) bool {
@@ -6089,72 +6111,20 @@ pub const VM = struct {
         }
         try self.raiseCompileWarnings(heap_result);
 
-        try self.ensureCallRoom();
         const return_frame = self.frame_count;
         const caller_idx = self.frame_count - 1;
-        const caller = self.currentFrame();
-        const caller_slot_names = if (caller.func) |func| func.slot_names else caller.slot_names;
-        var eval_locals: []Value = &.{};
-        if (heap_result.local_count > 0) {
-            eval_locals = try self.allocator.alloc(Value, heap_result.local_count);
-            @memset(eval_locals, .undef);
-        }
-        var inherited_vars: @TypeOf(self.frames[0].vars) = .{};
-        var inherited_refs: @TypeOf(self.frames[0].ref_slots) = .{};
-        var caller_slots = SlotLookup.init(self.untracked, caller_slot_names[0..@min(caller_slot_names.len, caller.locals.len)], heap_result.slot_names.len);
-        defer caller_slots.deinit(self.untracked);
-        for (heap_result.slot_names, 0..) |name, eval_slot| {
-            if (name.len == 0 or eval_slot >= eval_locals.len) continue;
-            if (caller.ref_slots.get(name)) |cell| {
-                eval_locals[eval_slot] = cell.*;
-                continue;
-            }
-            if (caller_slots.find(name)) |caller_slot| {
-                eval_locals[eval_slot] = caller.locals[caller_slot];
-            } else {
-                if (caller.vars.get(name)) |value| eval_locals[eval_slot] = value;
-            }
-        }
-        if (caller.vars.count() > 0) {
-            var vars_iter = caller.vars.iterator();
-            while (vars_iter.next()) |entry| {
-                try inherited_vars.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
-        if (caller.ref_slots.count() > 0) {
-            var refs_iter = caller.ref_slots.iterator();
-            while (refs_iter.next()) |entry| {
-                try self.bindRefSlot(&inherited_refs, entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
-        // a caller variable that holds nothing isn't passed on: it isn't defined
-        for (caller_slot_names, 0..) |name, caller_slot| {
-            if (name.len == 0 or caller_slot >= caller.locals.len or caller.locals[caller_slot] == .undef) continue;
-            try inherited_vars.put(self.allocator, name, caller.locals[caller_slot]);
-        }
+        try self.pushIncludeFrame(heap_result);
         const saved_slot_names = self.global_slot_names;
         self.global_slot_names = heap_result.slot_names;
         const saved_strict = self.script_strict_types;
         self.script_strict_types = heap_result.strict_types;
-        try self.ensureCallRoom();
-        self.frames[self.frame_count] = .{
-            .chunk = &heap_result.chunk,
-            .ip = 0,
-            .vars = inherited_vars,
-            .locals = eval_locals,
-            .ref_slots = inherited_refs,
-            .script_path = heap_result.file_path,
-            .slot_names = heap_result.slot_names,
-            .include_parent = caller_idx,
-            .include_serial = self.nextIncludeSerial(),
-        };
-        self.frames[self.frame_count].entry_sp = self.sp;
-        self.frame_count += 1;
-        self.retainFrameObjects(self.frame_count - 1);
-        if (self.frame_count > self.frame_high_water) self.frame_high_water = self.frame_count;
+        // the frame's return leaves it in place for the merge, as require's
+        const saved_merge_depth = self.require_merge_depth;
+        self.require_merge_depth = self.frame_count;
 
         const sp_before_eval = self.sp;
         self.runUntilFrame(return_frame) catch {
+            self.require_merge_depth = saved_merge_depth;
             try self.mergeIncludeScope(return_frame, caller_idx, heap_result.slot_names);
             while (self.frame_count > return_frame) {
                 self.frame_count -= 1;
@@ -6168,11 +6138,14 @@ pub const VM = struct {
             self.sp = sp_before_eval;
             return error.RuntimeError;
         };
+        self.require_merge_depth = saved_merge_depth;
         try self.mergeIncludeScope(return_frame, caller_idx, heap_result.slot_names);
         while (self.frame_count > return_frame) {
             self.frame_count -= 1;
             self.deinitFrameSlot(self.frame_count);
         }
+        // the return left the frame's slot for the merge above
+        self.deinitFrameSlot(return_frame);
         self.global_slot_names = saved_slot_names;
         self.script_strict_types = saved_strict;
         // return_val from the eval frame pushed the returned value to the
@@ -6540,7 +6513,7 @@ pub const VM = struct {
                         self.releaseValue(val);
                         continue;
                     }
-                    if (self.currentFrame().ref_slots.contains(name)) {
+                    if (self.currentFrame().ref_slots.contains(name) or self.currentFrame().include_parent != null) {
                         // the cell takes its own reference and the slot with
                         // its vars mirror this one, as set_local stores
                         try self.setVariableByName(self.currentFrame(), name, val);
@@ -6677,6 +6650,10 @@ pub const VM = struct {
                         if (isSuperglobal(dollar_name) and self.frameInGlobalScope(self.currentFrame())) {
                             try self.putRequestVar(try self.internName(dollar_name), val);
                             self.releaseValue(val);
+                            continue;
+                        }
+                        if (self.currentFrame().include_parent != null) {
+                            try self.setVariableByName(self.currentFrame(), try self.internName(dollar_name), val);
                             continue;
                         }
                         if (self.currentFrame().ref_slots.get(dollar_name)) |cell| {
@@ -9540,6 +9517,8 @@ pub const VM = struct {
                                     if (from_request) {
                                         try self.putRequestVar(name, sv);
                                         self.arrayRelease(sep);
+                                    } else if (frame.include_parent != null) {
+                                        try self.setVariableByName(frame, name, sv);
                                     } else {
                                         const old = try frame.vars.fetchPut(self.allocator, name, sv);
                                         if (old) |kv| self.releaseValue(kv.value);
@@ -9909,6 +9888,11 @@ pub const VM = struct {
                     const sep = try self.cowSeparate(held.array);
                     fetched.* = false;
                     if (sep == held.array) continue;
+                    if (frame.include_parent != null) {
+                        self.stack[self.sp - 1] = .{ .array = sep };
+                        try self.setVariableByName(frame, name, .{ .array = sep });
+                        continue;
+                    }
                     const old = held.*;
                     held.* = .{ .array = sep };
                     self.stack[self.sp - 1] = held.*;
@@ -10665,7 +10649,12 @@ pub const VM = struct {
                 .break_var_ref => {
                     const idx = self.readU16();
                     const name = self.currentChunk().constants.items[idx].string.bytes();
-                    self.unbindRefSlot(&self.currentFrame().ref_slots, name);
+                    // an include frame's variable is its scope's
+                    var bf = self.currentFrame();
+                    while (true) {
+                        self.unbindRefSlot(&bf.ref_slots, name);
+                        bf = &self.frames[bf.include_parent orelse break];
+                    }
                 },
 
                 .make_var_ref, .make_var_var_ref => |ref_op| {
@@ -10691,19 +10680,14 @@ pub const VM = struct {
                     } else {
                         try self.bindRefSlot(&frame.ref_slots, dst_name, cell);
                         // php's ASSIGN_REF frees the variable's old value as
-                        // soon as it names the reference. an include or eval
-                        // frame shares its variables with the frame it runs
-                        // in, which its own exit syncs, so it keeps no mirror
-                        if (frame.include_parent == null) try self.mirrorBoundName(frame, dst_name, cell.*);
+                        // soon as it names the reference. in an include or
+                        // eval frame the variable is its scope's
+                        if (frame.include_parent != null) try self.bindIncludeRef(frame, dst_name, cell) else try self.mirrorBoundName(frame, dst_name, cell.*);
                         if (self.frameInGlobalScope(frame)) if (self.globals_array) |ga| if (dst_name.len > 1 and dst_name[0] == '$') {
                             try ga.set(self.allocator, .{ .string = Value.String.borrowed(dst_name[1..]) }, cell.*);
                         };
                     }
-                    if (frame.include_parent) |parent_idx| {
-                        const parent = &self.frames[parent_idx];
-                        if (!isSuperglobal(src_name)) try self.bindRefSlot(&parent.ref_slots, src_name, cell);
-                        if (!isSuperglobal(dst_name)) try self.bindRefSlot(&parent.ref_slots, dst_name, cell);
-                    }
+                    if (frame.include_parent != null and !isSuperglobal(src_name)) try self.bindIncludeRef(frame, src_name, cell);
                     // the old value's destructor runs inside the assignment,
                     // before anything reads its result
                     if (self.hasPendingReleases()) self.drainPendingDestruct();
@@ -10735,10 +10719,9 @@ pub const VM = struct {
                     if (cell.* == .array) _ = try self.separateReferencedArray(frame, name, cell, cell.array);
                     if (fresh and cellOf(cell).binders == 1) cellOf(cell).loop_made = true;
                     try self.bindRefSlot(&frame.ref_slots, holder, cell);
-                    if (frame.include_parent) |parent_idx| {
-                        const parent = &self.frames[parent_idx];
-                        try self.bindRefSlot(&parent.ref_slots, name, cell);
-                        try self.bindRefSlot(&parent.ref_slots, holder, cell);
+                    if (frame.include_parent != null) {
+                        try self.bindIncludeChain(frame, name, cell);
+                        try self.bindIncludeChain(frame, holder, cell);
                     }
                 },
 
@@ -11407,7 +11390,7 @@ pub const VM = struct {
                             ri.releaseOwner(self.allocator, self.last_return_ref_owner);
                             self.last_return_ref_owner = 0;
                         }
-                        try self.mirrorBoundName(frame, dst_name, cell.*);
+                        if (frame.include_parent != null) try self.bindIncludeRef(frame, dst_name, cell) else try self.mirrorBoundName(frame, dst_name, cell.*);
                         self.setReturnRef(null);
                     } else {
                         // callee didn't return a ref - degrade to value copy.
@@ -11430,6 +11413,8 @@ pub const VM = struct {
                             // the stack as the expression's result
                             if (frame.func != null) {
                                 try self.mirrorBoundName(frame, dst_name, val);
+                            } else if (frame.include_parent != null) {
+                                try self.setVariableByName(frame, dst_name, try self.copyValue(val));
                             } else {
                                 // the script's variable and its slot share one
                                 // count, as set_var stores them
@@ -12054,6 +12039,10 @@ pub const VM = struct {
                     } else {
                         val = try self.copyValue(peeked);
                     }
+                    if (frame.include_parent != null) {
+                        try self.writeIncludeVar(frame, includeSlotName(frame, slot), slot, val);
+                        continue;
+                    }
                     if (slot < frame.locals.len) {
                         // the slot is a mirror that owns its value even when a
                         // reference cell is bound to it (the cell owns its own)
@@ -12075,7 +12064,6 @@ pub const VM = struct {
                     } else {
                         try self.setLocalGlobal(slot, val, frame);
                     }
-                    try self.syncIncludeLocal(frame, slot, val);
                 },
                 .set_local => {
                     const slot = self.readU16();
@@ -12775,11 +12763,7 @@ pub const VM = struct {
                     // bind var_name as a true reference to the shared cell
                     try self.bindRefSlot(&st_frame.ref_slots, var_name, cell.?);
                     // the variable is the one of the scope the code runs in
-                    if (in_include) {
-                        const parent = &self.frames[st_frame.include_parent.?];
-                        try self.bindRefSlot(&parent.ref_slots, var_name, cell.?);
-                        try self.mirrorBoundName(parent, var_name, cell.?.*);
-                    }
+                    if (in_include) try self.bindIncludeRef(st_frame, var_name, cell.?);
                 },
 
                 .set_static => {},
@@ -12912,72 +12896,13 @@ pub const VM = struct {
                                 self.raiseCompileWarnings(r) catch if (try self.resumeRaised()) continue;
 
                                 const return_frame = self.frame_count;
-                                try self.ensureCallRoom();
                                 const sp_before = self.sp;
-                                var req_locals: []Value = &.{};
-                                if (r.local_count > 0) {
-                                    req_locals = try self.allocator.alloc(Value, r.local_count);
-                                    @memset(req_locals, .undef);
-                                }
-                                var inherited_vars: @TypeOf(self.frames[0].vars) = .{};
-                                var inherited_refs: @TypeOf(self.frames[0].ref_slots) = .{};
                                 const caller_idx = self.frame_count - 1;
-                                const caller = self.currentFrame();
-                                const caller_sn = if (caller.func) |func| func.slot_names else caller.slot_names;
-                                for (r.slot_names, 0..) |name, ri| {
-                                    if (name.len == 0 or ri >= req_locals.len) continue;
-                                    if (caller.ref_slots.get(name)) |cell| {
-                                        req_locals[ri] = cell.*;
-                                        continue;
-                                    }
-                                    var found = false;
-                                    for (caller_sn, 0..) |caller_name, ci| {
-                                        if (std.mem.eql(u8, caller_name, name) and ci < caller.locals.len) {
-                                            req_locals[ri] = caller.locals[ci];
-                                            found = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!found) {
-                                        if (caller.vars.get(name)) |value| req_locals[ri] = value;
-                                    }
-                                }
-                                if (caller.vars.count() > 0) {
-                                    var vit = caller.vars.iterator();
-                                    while (vit.next()) |entry| {
-                                        try inherited_vars.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
-                                    }
-                                }
-                                if (caller.ref_slots.count() > 0) {
-                                    var rit = caller.ref_slots.iterator();
-                                    while (rit.next()) |entry| {
-                                        try self.bindRefSlot(&inherited_refs, entry.key_ptr.*, entry.value_ptr.*);
-                                    }
-                                }
-                                for (caller_sn, 0..) |name, ci| {
-                                    if (name.len == 0 or ci >= caller.locals.len or inherited_vars.contains(name) or caller.locals[ci] == .undef) continue;
-                                    try inherited_vars.put(self.allocator, name, caller.locals[ci]);
-                                }
+                                try self.pushIncludeFrame(r);
                                 const saved_slot_names = self.global_slot_names;
                                 self.global_slot_names = r.slot_names;
                                 const saved_strict = self.script_strict_types;
                                 self.script_strict_types = r.strict_types;
-                                try self.ensureCallRoom();
-                                self.frames[self.frame_count] = .{
-                                    .chunk = &r.chunk,
-                                    .ip = 0,
-                                    .vars = inherited_vars,
-                                    .locals = req_locals,
-                                    .ref_slots = inherited_refs,
-                                    .script_path = r.file_path,
-                                    .slot_names = r.slot_names,
-                                    .include_parent = caller_idx,
-                                    .include_serial = self.nextIncludeSerial(),
-                                };
-                                self.frames[self.frame_count].entry_sp = self.sp;
-                                self.frame_count += 1;
-                                self.retainFrameObjects(self.frame_count - 1);
-                                if (self.frame_count > self.frame_high_water) self.frame_high_water = self.frame_count;
                                 const saved_merge_depth = self.require_merge_depth;
                                 self.require_merge_depth = self.frame_count;
                                 self.runUntilFrame(return_frame) catch {
@@ -19895,6 +19820,7 @@ pub const VM = struct {
         // frame routes through ref_slots and stays in sync across
         // recursive calls
         try self.bindRefSlot(&self.currentFrame().ref_slots, name, cell);
+        try self.bindIncludeChain(self.currentFrame(), name, cell);
         // vars/locals are one owning mirror, even for a cell.
         retainValue(cell.*);
         try self.setVariableByName(self.currentFrame(), name, cell.*);
@@ -19953,6 +19879,11 @@ pub const VM = struct {
         // top level too (`$r = &$GLOBALS['x']` in the main script)
         if (self.frame_count > 0 and self.frames[0].ref_slots.get(name) != cell.?) {
             try self.bindRefSlot(&self.frames[0].ref_slots, name, cell.?);
+        }
+        // and so is the variable of the files included at global scope
+        var fi: usize = 1;
+        while (fi < self.frame_count and self.frames[fi].include_parent == fi - 1) : (fi += 1) {
+            if (self.frames[fi].ref_slots.get(name) != cell.?) try self.bindRefSlot(&self.frames[fi].ref_slots, name, cell.?);
         }
         return cell.?;
     }
@@ -21939,6 +21870,10 @@ pub const VM = struct {
         self.setCell(cell, sv);
         try self.propagateCellWrite(cell, sv);
         if (isSuperglobal(name) and self.globals_cells.get(name) == cell) return clone;
+        if (frame.include_parent != null) {
+            try self.mirrorBoundName(frame, name, sv);
+            return clone;
+        }
         retainValue(sv);
         const names = if (frame.func) |func| func.slot_names else self.global_slot_names;
         var slot: ?usize = null;
@@ -21964,7 +21899,9 @@ pub const VM = struct {
     // function's compiled variable, or the main script's, whose slot and
     // named mirror share one count as in a function
     fn mirrorSlot(self: *VM, frame: *CallFrame, name: []const u8) ?usize {
-        const names = if (frame.func) |func| func.slot_names else if (frame.include_parent == null) self.global_slot_names else return null;
+        // the script frame's own names: an include running over it has
+        // global_slot_names pointing at the included file's
+        const names = if (frame.func) |func| func.slot_names else if (frame.include_parent != null) return null else if (frame.slot_names.len > 0) frame.slot_names else self.global_slot_names;
         for (names, 0..) |sn, si| {
             if (std.mem.eql(u8, sn, name)) return if (si < frame.locals.len) si else null;
         }
@@ -21973,8 +21910,17 @@ pub const VM = struct {
 
     // a name just bound to a reference cell mirrors the cell's value. the
     // mirror owns one reference, shared by the slot and its vars entry, and
-    // drops the one it held before
+    // drops the one it held before. an include frame's views borrow it from
+    // the scope root's mirror
     fn mirrorBoundName(self: *VM, frame: *CallFrame, name: []const u8, bound: Value) RuntimeError!void {
+        if (frame.include_parent != null) {
+            var cur = frame;
+            while (cur.include_parent) |parent_idx| {
+                try self.putIncludeView(cur, name, null, bound);
+                cur = &self.frames[parent_idx];
+            }
+            return self.mirrorBoundName(cur, name, bound);
+        }
         const slot = self.mirrorSlot(frame, name);
         const names_in_slots = slot != null and frame.func != null and frame.func.?.locals_only and frame.vars.count() == 0;
         const mirror_vars = (name.len == 0 or name[0] != 0) and !names_in_slots;
@@ -21987,6 +21933,7 @@ pub const VM = struct {
         retainValue(bound);
         if (mirror_vars) try self.putFrameVar(&frame.vars, name, bound);
         if (slot) |si| frame.locals[si] = bound;
+        if (self.frameIndexOf(frame)) |idx| try self.refreshIncludeViews(idx, name, bound);
         self.releaseValue(old);
     }
 
@@ -22058,6 +22005,7 @@ pub const VM = struct {
     // the slot takes the reference `val` carries; the value it held before is
     // released once (vars entry and local slot share one reference)
     fn storeLocalSlot(self: *VM, frame: *CallFrame, slot: u16, val: Value) !void {
+        if (frame.include_parent != null) return self.writeIncludeVar(frame, includeSlotName(frame, slot), slot, val);
         if (frame.func) |func| {
             var released_old = false;
             if (slot < func.slot_names.len) {
@@ -22082,13 +22030,17 @@ pub const VM = struct {
             }
             try self.setLocalGlobal(slot, val, frame);
         }
-        try self.syncIncludeLocal(frame, slot, val);
+    }
+
+    fn includeSlotName(frame: *const CallFrame, slot: usize) []const u8 {
+        return if (slot < frame.slot_names.len) frame.slot_names[slot] else "";
     }
 
     // assign one owned reference to a named variable of `frame`, the way
     // set_local / set_var_var do: a slot and its vars mirror share the one
     // reference, a bound reference cell takes its own and propagates
     pub fn setVariableByName(self: *VM, frame: *CallFrame, name: []const u8, val: Value) RuntimeError!void {
+        if (frame.include_parent != null) return self.writeIncludeVar(frame, name, findSlot(frame, name), val);
         const slot_names = if (frame.func) |func| func.slot_names else frame.slot_names;
         for (slot_names, 0..) |slot_name, si| {
             if (!std.mem.eql(u8, slot_name, name)) continue;
@@ -22097,16 +22049,6 @@ pub const VM = struct {
                 if (frame.func != null) {
                     if (frame.ref_slots.get(name)) |cell| try self.propagateCellWrite(cell, val);
                     try self.storeLocalSlot(frame, slot, val);
-                } else if (frame.include_parent != null) {
-                    if (frame.ref_slots.get(name)) |cell| {
-                        self.setCell(cell, val);
-                        try self.propagateCellWrite(cell, val);
-                    }
-                    if (try self.fetchPutFrameVar(&frame.vars, name, val)) |old| {
-                        self.releaseValue(old.value);
-                    } else self.releaseValue(frame.locals[slot]);
-                    frame.locals[slot] = val;
-                    try self.syncIncludeLocal(frame, slot, val);
                 } else {
                     self.releaseValue(frame.locals[slot]);
                     frame.locals[slot] = val;
@@ -22122,12 +22064,11 @@ pub const VM = struct {
         }
         const old = try self.fetchPutFrameVar(&frame.vars, name, val);
         if (old) |kv| self.releaseValue(kv.value);
-        try self.syncIncludeVar(frame, name, val);
     }
 
     // an include frame runs with no function, but its variables are global
     // only when the chain of includes started at the script frame
-    fn frameInGlobalScope(self: *const VM, frame: *const CallFrame) bool {
+    pub fn frameInGlobalScope(self: *const VM, frame: *const CallFrame) bool {
         var current = frame;
         while (current.include_parent) |parent_idx| current = &self.frames[parent_idx];
         return current.func == null;
@@ -22141,6 +22082,7 @@ pub const VM = struct {
         // copyValue clones arrays and retains objects (Stage 1) - the local
         // slot is a durable holder and needs its own ref
         const val = try self.copyValue(peeked);
+        if (frame.include_parent != null) return self.writeIncludeVar(frame, includeSlotName(frame, slot), slot, val);
         if (slot < frame.locals.len) {
             // overwrite-release: the slot is a mirror that owns its value
             // even when a reference cell is bound to it. named locals and
@@ -22166,7 +22108,6 @@ pub const VM = struct {
         } else {
             try self.setLocalGlobal(slot, val, frame);
         }
-        try self.syncIncludeLocal(frame, slot, val);
     }
 
     // a write to a variable bound to a reference that typed properties hold
@@ -26301,6 +26242,20 @@ pub const VM = struct {
         const snames = if (frame.func) |f| f.slot_names else frame.slot_names;
         const vars_populated = frame.vars.count() > 0;
         const queued = self.pending_destruct.items.len;
+        if (frame.include_parent != null) {
+            // its named variables are the scope root's: only its compiler
+            // temps are its own
+            for (frame.locals, 0..) |lv, i| {
+                if (i < snames.len and snames[i].len > 0) continue;
+                self.releaseLocal(lv, queued);
+            }
+            var old = frame.ref_slots;
+            frame.ref_slots = .{};
+            var it = old.valueIterator();
+            while (it.next()) |cell| self.unbindLocalCell(cell.*, queued);
+            old.deinit(self.allocator);
+            return;
+        }
         // zend_free_compiled_variables: the compiled variables in their
         // order (a slot whose variable lives in the table releases the
         // table's value), then the rest of the table
@@ -26477,6 +26432,9 @@ pub const VM = struct {
             frame.trampoline = true;
         }
         if (frame.generator != null) return;
+        // an include frame's named views borrow from its scope root, and its
+        // unnamed slots start empty
+        if (frame.include_parent != null) return;
         if (frame.call_name) |name| self.retainClosureByName(name);
         self.markOwnedArrayArgs(idx, frame) catch {};
         const snames = if (frame.func) |f| f.slot_names else frame.slot_names;
@@ -26572,140 +26530,249 @@ pub const VM = struct {
         return locals;
     }
 
+    // include and eval frames share the variables of the scope they run in,
+    // as php attaches included code to its includer's symbol table: the scope
+    // root (the nearest frame that is no include) holds each variable's one
+    // reference, and the include frames over it keep borrowed views of the
+    // same values in their named slots and vars. every write goes through
+    // writeIncludeVar, which updates the views and hands the reference to the
+    // root, so copy-on-write sees one holder. unnamed slots (compiler temps)
+    // stay the include frame's own
+    pub fn scopeRootIndex(self: *const VM, frame_idx: usize) usize {
+        var idx = frame_idx;
+        while (self.frames[idx].include_parent) |parent| idx = parent;
+        return idx;
+    }
+
+    // where a frame sits on the live stack; null for a saved one (a
+    // generator's or a suspended fiber's)
+    fn frameIndexOf(self: *const VM, frame: *const CallFrame) ?usize {
+        const at = @intFromPtr(frame);
+        const base = @intFromPtr(self.frames.ptr);
+        if (at < base) return null;
+        const idx = (at - base) / @sizeOf(CallFrame);
+        return if (idx < self.frame_count) idx else null;
+    }
+
+    fn frameSlotNames(frame: *const CallFrame) []const []const u8 {
+        return if (frame.func) |func| func.slot_names else frame.slot_names;
+    }
+
+    fn findSlot(frame: *const CallFrame, name: []const u8) ?usize {
+        if (name.len == 0) return null;
+        for (frameSlotNames(frame), 0..) |slot_name, si| {
+            if (std.mem.eql(u8, slot_name, name)) return if (si < frame.locals.len) si else null;
+        }
+        return null;
+    }
+
+    // an include or eval frame over the running one: its named slots and
+    // vars are borrowed views of the caller's variables, and it names the
+    // caller's reference cells
+    fn pushIncludeFrame(self: *VM, result: *const CompileResult) RuntimeError!void {
+        try self.ensureCallRoom();
+        const caller_idx = self.frame_count - 1;
+        const caller = &self.frames[caller_idx];
+        var locals: []Value = &.{};
+        if (result.local_count > 0) {
+            locals = try self.allocator.alloc(Value, result.local_count);
+            @memset(locals, .undef);
+        }
+        var vars: std.StringHashMapUnmanaged(Value) = .{};
+        var refs: std.StringHashMapUnmanaged(*Value) = .{};
+        const caller_names = frameSlotNames(caller);
+        const caller_slot_count = @min(caller_names.len, caller.locals.len);
+        var caller_slots = SlotLookup.init(self.untracked, caller_names[0..caller_slot_count], result.slot_names.len);
+        defer caller_slots.deinit(self.untracked);
+        // the value a variable has is its vars entry's when it has one, as
+        // the frame that owns it releases that one
+        for (result.slot_names, 0..) |name, slot| {
+            if (name.len == 0 or slot >= locals.len) continue;
+            if (caller.ref_slots.get(name)) |cell| {
+                locals[slot] = cell.*;
+            } else if (caller.vars.get(name)) |value| {
+                locals[slot] = value;
+            } else if (caller_slots.find(name)) |caller_slot| locals[slot] = caller.locals[caller_slot];
+        }
+        var vars_it = caller.vars.iterator();
+        while (vars_it.next()) |entry| try vars.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
+        var refs_it = caller.ref_slots.iterator();
+        while (refs_it.next()) |entry| try self.bindRefSlot(&refs, entry.key_ptr.*, entry.value_ptr.*);
+        // a caller variable that holds nothing isn't passed on: it isn't defined
+        for (caller_names[0..caller_slot_count], 0..) |name, caller_slot| {
+            if (name.len == 0 or caller.locals[caller_slot] == .undef or vars.contains(name)) continue;
+            try vars.put(self.allocator, name, caller.locals[caller_slot]);
+        }
+        self.frames[self.frame_count] = .{
+            .chunk = &result.chunk,
+            .ip = 0,
+            .vars = vars,
+            .locals = locals,
+            .ref_slots = refs,
+            .script_path = result.file_path,
+            .slot_names = result.slot_names,
+            .include_parent = caller_idx,
+            .include_serial = self.nextIncludeSerial(),
+        };
+        self.frames[self.frame_count].entry_sp = self.sp;
+        self.frame_count += 1;
+        self.retainFrameObjects(self.frame_count - 1);
+        if (self.frame_count > self.frame_high_water) self.frame_high_water = self.frame_count;
+    }
+
+    // an include frame's borrowed view of its variable
+    fn putIncludeView(self: *VM, frame: *CallFrame, name: []const u8, slot_hint: ?usize, val: Value) RuntimeError!void {
+        try self.putFrameVar(&frame.vars, name, val);
+        if (slot_hint orelse findSlot(frame, name)) |si| {
+            if (si < frame.locals.len) frame.locals[si] = val;
+        }
+    }
+
+    // the include frames running over the scope at root_idx: one contiguous
+    // run, each frame the include of the one below
+    fn refreshIncludeViews(self: *VM, root_idx: usize, name: []const u8, val: Value) RuntimeError!void {
+        var i = root_idx + 1;
+        while (i < self.frame_count and self.frames[i].include_parent == i - 1) : (i += 1) {
+            try self.putIncludeView(&self.frames[i], name, null, val);
+        }
+    }
+
+    // the scope root takes the one reference val carries: a slot and its
+    // vars entry are one binding, owned by the vars entry when there is one
+    fn takeScopeVar(self: *VM, root: *CallFrame, name: []const u8, val: Value) RuntimeError!void {
+        const slot = findSlot(root, name);
+        var old: Value = .undef;
+        if (root.vars.get(name)) |held| {
+            old = held;
+        } else if (slot) |si| old = root.locals[si];
+        _ = try self.fetchPutFrameVar(&root.vars, name, val);
+        if (slot) |si| root.locals[si] = val;
+        self.releaseValue(old);
+    }
+
+    // assign one owned reference to a variable of an include or eval frame:
+    // the bound reference cells, the views of the include frames down to the
+    // scope root, the root itself, then the global views
+    fn writeIncludeVar(self: *VM, frame: *CallFrame, name: []const u8, slot_hint: ?usize, val: Value) RuntimeError!void {
+        if (name.len == 0) {
+            // a compiler temp: the frame's own
+            if (slot_hint) |si| if (si < frame.locals.len) {
+                self.releaseValue(frame.locals[si]);
+                frame.locals[si] = val;
+                return;
+            };
+            self.releaseValue(val);
+            return;
+        }
+        var last_cell: ?*Value = null;
+        var cur = frame;
+        var hint = slot_hint;
+        while (true) {
+            if (cur.ref_slots.count() > 0) if (cur.ref_slots.get(name)) |cell| if (cell != last_cell) {
+                self.setCell(cell, val);
+                try self.propagateCellWrite(cell, val);
+                last_cell = cell;
+            };
+            const parent_idx = cur.include_parent orelse break;
+            try self.putIncludeView(cur, name, hint, val);
+            hint = null;
+            cur = &self.frames[parent_idx];
+        }
+        try self.syncGlobalView(frame, name, val);
+        if (cur.func == null) self.global_vars_dirty = true;
+        try self.takeScopeVar(cur, name, val);
+    }
+
+    // unset() of a variable an include frame shares: gone from every view,
+    // released by the scope root
     fn unsetIncludeVar(self: *VM, frame_idx: usize, name: []const u8) void {
         const frame = &self.frames[frame_idx];
+        const borrowed = frame.include_parent != null;
         const had_var = frame.vars.contains(name);
-        if (frame.vars.get(name)) |existing| self.releaseValue(existing);
+        if (!borrowed) if (frame.vars.get(name)) |existing| self.releaseValue(existing);
         _ = frame.vars.remove(name);
         if (frame.ref_slots.get(name)) |cell| {
             self.unbindRefSlot(&frame.ref_slots, name);
             self.revertUncapturedCell(cell);
         }
-        const slot_names = if (frame.func) |func| func.slot_names else if (frame.slot_names.len == 0 and frame_idx == 0) self.global_slot_names else frame.slot_names;
-        for (slot_names, 0..) |slot_name, slot| {
-            if (std.mem.eql(u8, slot_name, name) and slot < frame.locals.len) {
-                if (!had_var) self.releaseValue(frame.locals[slot]);
-                frame.locals[slot] = .undef;
-                break;
-            }
+        if (findSlot(frame, name)) |slot| {
+            if (!had_var and !borrowed) self.releaseValue(frame.locals[slot]);
+            frame.locals[slot] = .undef;
         }
         // the script's own frame mirrors its variables into $GLOBALS
-        if (frame.func == null and frame.include_parent == null and name.len > 1 and name[0] == '$') {
+        if (frame.func == null and !borrowed and name.len > 1 and name[0] == '$') {
             self.unbindRefSlot(&self.globals_cells, name);
             if (self.globals_array) |ga| ga.remove(.{ .string = Value.String.borrowed(name[1..]) });
         }
         if (frame.include_parent) |parent_idx| self.unsetIncludeVar(parent_idx, name);
     }
 
-    fn syncIncludeLocal(self: *VM, frame: *CallFrame, slot: u16, value: Value) RuntimeError!void {
-        if (slot >= frame.slot_names.len) return;
-        try self.syncIncludeVar(frame, frame.slot_names[slot], value);
+    // a reference an include frame binds is its scope's: every frame down to
+    // the root names the cell, and the root's slot mirrors it (php frees the
+    // value the variable held as the reference is assigned)
+    fn bindIncludeRef(self: *VM, frame: *CallFrame, name: []const u8, cell: *Value) RuntimeError!void {
+        try self.bindIncludeChain(frame, name, cell);
+        try self.mirrorBoundName(frame, name, cell.*);
     }
 
-    fn syncIncludeVar(self: *VM, frame: *CallFrame, name: []const u8, value: Value) RuntimeError!void {
-        const parent_idx = frame.include_parent orelse return;
-        if (name.len == 0) return;
-        const parent = &self.frames[parent_idx];
-        if (parent.ref_slots.get(name)) |cell| {
-            self.setCell(cell, value);
-            try self.propagateCellWrite(cell, value);
+    fn bindIncludeChain(self: *VM, frame: *CallFrame, name: []const u8, cell: *Value) RuntimeError!void {
+        var cur = frame;
+        while (cur.include_parent) |parent_idx| {
+            cur = &self.frames[parent_idx];
+            if (cur.ref_slots.get(name) != cell) try self.bindRefSlot(&cur.ref_slots, name, cell);
         }
-        const parent_sn = if (parent.func) |func| func.slot_names else parent.slot_names;
-        var matching_slot: ?usize = null;
-        for (parent_sn, 0..) |parent_name, parent_slot| {
-            if (std.mem.eql(u8, parent_name, name) and parent_slot < parent.locals.len) {
-                matching_slot = parent_slot;
-                break;
-            }
-        }
-        const vars_owned_values = parent.vars.count() > 0;
-        retainValue(value);
-        if (try parent.vars.fetchPut(self.allocator, name, value)) |old| {
-            self.releaseValue(old.value);
-        } else if (!vars_owned_values) {
-            if (matching_slot) |parent_slot| self.releaseValue(parent.locals[parent_slot]);
-        }
-        if (matching_slot) |parent_slot| parent.locals[parent_slot] = value;
-        if (parent.include_parent != null) try self.syncIncludeVar(parent, name, value);
     }
 
+    // an include or eval frame ending: the references it bound join the
+    // scope it ran in; its other variables already live there
     fn mergeIncludeScope(self: *VM, include_frame_idx: usize, caller_idx: usize, include_slot_names: []const []const u8) RuntimeError!void {
+        if (@import("builtin").mode == .debug) self.checkIncludeViews(include_frame_idx, include_slot_names);
         const include_frame = &self.frames[include_frame_idx];
+        if (include_frame.ref_slots.count() == 0) return;
         const caller = &self.frames[caller_idx];
-        const caller_sn = if (caller.func) |func| func.slot_names else caller.slot_names;
-        var caller_slots = SlotLookup.init(self.untracked, caller_sn, include_slot_names.len);
-        defer caller_slots.deinit(self.untracked);
-        for (include_slot_names, 0..) |name, si| {
-            if (name.len == 0 or si >= include_frame.locals.len) continue;
-            const include_cell = include_frame.ref_slots.get(name);
-            const stored = include_frame.vars.get(name);
-            if (include_cell == null and stored == null) {
-                if (caller.ref_slots.get(name)) |cell| {
-                    self.unbindRefSlot(&caller.ref_slots, name);
-                    self.revertUncapturedCell(cell);
-                }
-                // a slot and its vars entry are one owning binding: release once
-                const removed = caller.vars.fetchRemove(name);
-                if (caller_slots.find(name)) |ci| if (ci < caller.locals.len) {
-                    if (removed == null) self.releaseValue(caller.locals[ci]);
-                    caller.locals[ci] = .null;
-                };
-                if (removed) |old| self.releaseValue(old.value);
-                continue;
-            }
-
-            const value = if (include_cell) |cell| cell.* else stored.?;
-            if (include_cell) |cell| {
-                try self.bindRefSlot(&caller.ref_slots, name, cell);
-                if (include_frame.ref_owner != 0) {
-                    const owner = try self.ensureRefOwner(caller);
-                    try (try self.refIndex()).transferCell(self.allocator, include_frame.ref_owner, owner, cell);
-                }
-            } else if (caller.ref_slots.get(name)) |cell| {
-                self.setCell(cell, value);
-                try self.propagateCellWrite(cell, value);
-            }
-
-            const caller_slot = caller_slots.find(name);
-            retainValue(value);
-            const old_var = try caller.vars.fetchPut(self.allocator, name, value);
-            if (caller_slot) |ci| {
-                if (ci < caller.locals.len) {
-                    if (old_var == null) self.releaseValue(caller.locals[ci]);
-                    caller.locals[ci] = value;
-                }
-            }
-            if (old_var) |old| self.releaseValue(old.value);
-        }
-
-        var include_slots = SlotLookup.init(self.untracked, include_slot_names, include_frame.vars.count());
-        defer include_slots.deinit(self.untracked);
-        var iter_vars = include_frame.vars.iterator();
-        while (iter_vars.next()) |entry| {
-            const name = entry.key_ptr.*;
+        var names: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer names.deinit(self.allocator);
+        var it = include_frame.ref_slots.keyIterator();
+        while (it.next()) |key| try names.append(self.allocator, key.*);
+        for (names.items) |name| {
             if (name.len == 0) continue;
-            if (include_slots.find(name) != null) continue;
-            const value = if (include_frame.ref_slots.get(name)) |cell| cell.* else entry.value_ptr.*;
-            if (include_frame.ref_slots.get(name)) |cell| {
-                try self.bindRefSlot(&caller.ref_slots, name, cell);
-                if (include_frame.ref_owner != 0) {
-                    const owner = try self.ensureRefOwner(caller);
-                    try (try self.refIndex()).transferCell(self.allocator, include_frame.ref_owner, owner, cell);
-                }
-            } else if (caller.ref_slots.get(name)) |cell| {
-                self.setCell(cell, value);
-                try self.propagateCellWrite(cell, value);
+            const cell = include_frame.ref_slots.get(name) orelse continue;
+            if (caller.ref_slots.get(name) != cell) try self.bindRefSlot(&caller.ref_slots, name, cell);
+            if (include_frame.ref_owner != 0) {
+                const owner = try self.ensureRefOwner(caller);
+                try (try self.refIndex()).transferCell(self.allocator, include_frame.ref_owner, owner, cell);
             }
-            retainValue(value);
-            const replaced = try caller.vars.fetchPut(self.allocator, name, value);
-            if (replaced) |old| self.releaseValue(old.value);
-            for (caller_sn, 0..) |slot_name, i| {
-                if (std.mem.eql(u8, slot_name, name) and i < caller.locals.len) {
-                    if (replaced == null) self.releaseValue(caller.locals[i]);
-                    caller.locals[i] = value;
-                    break;
-                }
-            }
+            if (isSuperglobal(name)) continue;
+            try self.mirrorBoundName(caller, name, cell.*);
+        }
+    }
+
+    // debug builds: every write an include frame made reached its scope
+    // root, so a named variable's view matches what the root holds
+    fn checkIncludeViews(self: *VM, include_frame_idx: usize, include_slot_names: []const []const u8) void {
+        const frame = &self.frames[include_frame_idx];
+        const root = &self.frames[self.scopeRootIndex(include_frame_idx)];
+        for (include_slot_names, 0..) |name, si| {
+            if (name.len == 0 or si >= frame.locals.len) continue;
+            if (self.chainBindsName(include_frame_idx, name)) continue;
+            const view = frame.locals[si];
+            const held: Value = if (findSlot(root, name)) |ri| root.locals[ri] else root.vars.get(name) orelse .undef;
+            const view_set = view != .undef and view != .null;
+            const held_set = held != .undef and held != .null;
+            if (!view_set and !held_set) continue;
+            if (sameReferent(view, held)) continue;
+            std.debug.panic("include view of {s} in {s} diverged from its scope ({s} vs {s})", .{ name, frame.script_path, @tagName(view), @tagName(held) });
+        }
+    }
+
+    // a reference cell names the variable somewhere between an include frame
+    // and its scope root: its views mirror the cell, not the root's slot
+    fn chainBindsName(self: *VM, frame_idx: usize, name: []const u8) bool {
+        var idx = frame_idx;
+        while (true) {
+            const fr = &self.frames[idx];
+            if (fr.ref_slots.count() > 0 and fr.ref_slots.contains(name)) return true;
+            idx = fr.include_parent orelse return false;
         }
     }
 
@@ -32713,6 +32780,15 @@ pub const VM = struct {
         }
         const uframe = self.currentFrame();
         const u_is_ref = uframe.ref_slots.contains(name);
+        if (uframe.include_parent != null) {
+            // an include frame's views borrow: the scope root releases
+            self.unsetIncludeVar(self.frame_count - 1, name);
+            if (self.frameInGlobalScope(uframe) and name.len > 1 and name[0] == '$') {
+                if (self.globals_array) |ga| ga.remove(.{ .string = Value.String.borrowed(name[1..]) });
+                if (!u_is_ref) if (self.globals_cells.get(name)) |cell| self.setCell(cell, .null);
+            }
+            return;
+        }
         if (uframe.vars.get(name)) |existing| {
             // release the object the variable held (Stage 1).
             // skip ref-bound vars - the value lives in a shared
@@ -38452,9 +38528,17 @@ pub const VM = struct {
         var c = GcHolderCount{};
         for (self.stack[0..self.sp], 0..) |v, i| if (gcTargetMatches(t, v)) gcNote(&c, false, "stack[{d}]", .{i});
         for (self.frames[0..self.frame_count], 0..) |*fr, i| {
+            const snames = if (fr.func) |f| f.slot_names else fr.slot_names;
+            // an include frame's named views hold nothing of their own
+            if (fr.include_parent != null) {
+                for (fr.locals, 0..) |lv, li| {
+                    if (li < snames.len and snames[li].len > 0) continue;
+                    if (gcTargetMatches(t, lv)) gcNote(&c, false, "frame{d}.locals[{d}]", .{ i, li });
+                }
+                continue;
+            }
             var vit = fr.vars.iterator();
             while (vit.next()) |e| if (gcTargetMatches(t, e.value_ptr.*)) gcNote(&c, false, "frame{d}.vars.{s}", .{ i, e.key_ptr.* });
-            const snames = if (fr.func) |f| f.slot_names else fr.slot_names;
             const vars_populated = fr.vars.count() > 0;
             for (fr.locals, 0..) |lv, li| {
                 if (vars_populated and li < snames.len and snames[li].len > 0 and fr.vars.contains(snames[li])) continue;
@@ -39827,14 +39911,21 @@ pub const VM = struct {
         }
         const frame = &self.frames[0];
         const old = try frame.vars.fetchPut(self.allocator, name, value);
+        // without a vars entry the slot held the variable's reference
+        var old_slot: Value = .undef;
         const snames = if (frame.func) |f| f.slot_names else frame.slot_names;
         for (snames, 0..) |sn, si| {
             if (std.mem.eql(u8, sn, name)) {
-                if (si < frame.locals.len) frame.locals[si] = value;
+                if (si < frame.locals.len) {
+                    old_slot = frame.locals[si];
+                    frame.locals[si] = value;
+                }
                 break;
             }
         }
-        if (old) |kv| self.releaseValue(kv.value);
+        // the files included at global scope see the global table
+        try self.refreshIncludeViews(0, name, value);
+        if (old) |kv| self.releaseValue(kv.value) else self.releaseValue(old_slot);
     }
 
     pub fn putGlobalVar(self: *VM, name: []const u8, value: Value) !void {
