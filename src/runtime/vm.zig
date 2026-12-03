@@ -5588,7 +5588,7 @@ pub const VM = struct {
                     };
                 }
                 if (self.nativeHooks(obj.class_name).dtor) |dtor| dtor(self, obj);
-                if (self.nativeHooks(obj.class_name).release) |release| self.runNativeRelease(obj, release);
+                if (obj.native.kind != .none) if (self.nativeHooks(obj.class_name).release) |release| self.runNativeRelease(obj, release);
             }
             if (round == 0) while (next_waiting < waiting.items.len) : (next_waiting += 1) self.destroyAtShutdown(waiting.items[next_waiting]);
             if (self.pending_exception != null and self.destructors_after_shutdown) break;
@@ -37525,7 +37525,8 @@ pub const VM = struct {
             return;
         }
         obj.gc_internal_refs = 0;
-        if (self.nativeHooks(obj.class_name).release) |release| self.runNativeRelease(obj, release);
+        // only an object with native state has free_obj work to do
+        if (obj.native.kind != .none) if (self.nativeHooks(obj.class_name).release) |release| self.runNativeRelease(obj, release);
         // PHP's WeakMap drops entries whose key object is unreachable.
         // walk registered WeakMaps and remove entries keyed by this
         // now-destructed object so iteration / count / offsetGet see
