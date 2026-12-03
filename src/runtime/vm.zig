@@ -26760,7 +26760,9 @@ pub const VM = struct {
             const view_set = view != .undef and view != .null;
             const held_set = held != .undef and held != .null;
             if (!view_set and !held_set) continue;
-            if (sameReferent(view, held)) continue;
+            if (sameReferent(view, held) or std.meta.eql(view, held)) continue;
+            // NAN is the same value as itself here
+            if (view == .float and held == .float and @as(u64, @bitCast(view.float)) == @as(u64, @bitCast(held.float))) continue;
             std.debug.panic("include view of {s} in {s} diverged from its scope ({s} vs {s})", .{ name, frame.script_path, @tagName(view), @tagName(held) });
         }
     }
