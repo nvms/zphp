@@ -419,7 +419,7 @@ pub const PSK_MAX_IDENTITY_LEN: usize = 128;
 
 // php_openssl_is_psk_ce
 pub fn isPsk(v: Value) bool {
-    return v == .object and std.mem.eql(u8, v.object.class_name, psk_class);
+    return v == .object and std.ascii.eqlIgnoreCase(v.object.class_name, psk_class);
 }
 
 // php_openssl_psk_get_psk: null unless the property holds a string
@@ -498,7 +498,7 @@ pub fn sessionOf(obj: *PhpObject) ?*c.SSL_SESSION {
 
 // php_openssl_is_session_ce
 pub fn isSession(v: Value) bool {
-    return v == .object and std.mem.eql(u8, v.object.class_name, session_class);
+    return v == .object and std.ascii.eqlIgnoreCase(v.object.class_name, session_class);
 }
 
 fn setSessionId(ctx: *NativeContext, obj: *PhpObject, session: *c.SSL_SESSION) RuntimeError!void {

@@ -51,16 +51,15 @@ pub const entries = .{
 
 // a function whose stream's crypto setup threw (a TLS callback, a bad
 // context option) and went on: the exception is what the caller sees, and
-// the stream it made goes away with the discarded result
+// the stream it made goes with the discarded result unless something else
+// holds it (the exception's trace arguments do when a callback threw)
 fn thrown(comptime inner: fn (*NativeContext, []const Value) RuntimeError!NativeResult) fn (*NativeContext, []const Value) RuntimeError!NativeResult {
     return struct {
         fn wrapped(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
             const result = try inner(ctx, args);
             if (ctx.vm.pending_exception == null) return result;
             if (result.value == .resource) {
-                const obj = result.value.resource;
-                if (!value_mod.resourceClosed(obj)) _ = filesystem.closeStream(ctx, obj) catch {};
-                obj.retain();
+                result.value.resource.retain();
                 ctx.vm.releaseValue(result.value);
             }
             return error.RuntimeError;

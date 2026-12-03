@@ -186,6 +186,10 @@ try {
     }]));
 } catch (RuntimeException $e) {
     echo get_class($e), ": ", $e->getMessage(), "\n";
+    // its trace holds the callback's stream argument, which stays open
+    // until the exception goes
+    var_dump(is_resource($e->getTrace()[0]['args'][0] ?? null));
+    unset($e);
 }
 finish($pid, $pipe);
 
