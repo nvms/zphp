@@ -172,6 +172,12 @@ fn dupZ(ctx: *NativeContext, s: []const u8) ![:0]const u8 {
     return ctx.vm.transientZ(s);
 }
 
+// an empty locale is intl_locale_get_default()
+fn localeZ(ctx: *NativeContext, locale: []const u8) ![:0]const u8 {
+    if (locale.len == 0) return php_intl.localeGetDefault(ctx.vm);
+    return dupZ(ctx, locale);
+}
+
 fn cstrLen(p: [*:0]const u8) usize {
     var i: usize = 0;
     while (p[i] != 0) : (i += 1) {}
@@ -329,10 +335,10 @@ fn localeSetDefault(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
 
 // php 8.5: whether a locale's script is written right to left; "" is the
 // default locale
-fn localeIsRightToLeft(_: *NativeContext, args: []const Value) RuntimeError!NativeResult {
+fn localeIsRightToLeft(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
     const text = args[0].string.bytes();
-    if (text.len == 0) return NativeResult.scalar(.{ .bool = zphp_uloc_isRightToLeft(zphp_uloc_getDefault()) != 0 });
+    if (text.len == 0) return NativeResult.scalar(.{ .bool = zphp_uloc_isRightToLeft((try php_intl.localeGetDefault(ctx.vm)).ptr) != 0 });
     var buf: [256]u8 = undefined;
     if (text.len >= buf.len) return NativeResult.scalar(.{ .bool = false });
     @memcpy(buf[0..text.len], text);
@@ -377,7 +383,7 @@ fn displayCall(ctx: *NativeContext, args: []const Value, comptime fn_ptr: Displa
     if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.null);
     const tgt_z = try dupZ(ctx, args[0].string.bytes());
     const in_z: ?[:0]const u8 = if (args.len > 1 and args[1] == .string) try dupZ(ctx, args[1].string.bytes()) else null;
-    const in_ptr: [*:0]const u8 = if (in_z) |z| z.ptr else zphp_uloc_getDefault();
+    const in_ptr: [*:0]const u8 = if (in_z) |z| z.ptr else (try php_intl.localeGetDefault(ctx.vm)).ptr;
     var buf: [256]UChar = undefined;
     var status: UErrorCode = U_ZERO_ERROR;
     const n = fn_ptr(tgt_z.ptr, in_ptr, &buf, @intCast(buf.len), &status);
@@ -405,7 +411,7 @@ fn getCollator(obj: *const PhpObject) ?*UCollator {
 }
 
 fn openCollatorFor(ctx: *NativeContext, locale: []const u8) !?*UCollator {
-    const loc_z = try dupZ(ctx, locale);
+    const loc_z = try localeZ(ctx, locale);
     var status: UErrorCode = U_ZERO_ERROR;
     const c = zphp_ucol_open(loc_z.ptr, &status);
     if (intlRecord(ctx.vm, status)) return null;
@@ -498,7 +504,7 @@ fn getNumFmt(obj: *const PhpObject) ?*UNumberFormat {
 }
 
 fn openNumFmt(ctx: *NativeContext, locale: []const u8, style: i32, pattern: ?[]const u8) !?*UNumberFormat {
-    const loc_z = try dupZ(ctx, locale);
+    const loc_z = try localeZ(ctx, locale);
     var status: UErrorCode = U_ZERO_ERROR;
     // pattern is consumed by ICU for PATTERN_DECIMAL/PATTERN_RULEBASED styles
     // (and ignored otherwise). encode to UTF-16 for ICU
@@ -734,7 +740,7 @@ fn msgFormatCommon(ctx: *NativeContext, locale: []const u8, pattern: []const u8,
     if (args_val != .array) return NativeResult.scalar(.{ .bool = false });
     const arr = args_val.array;
 
-    const loc_z = try dupZ(ctx, locale);
+    const loc_z = try localeZ(ctx, locale);
     const pat_u16 = try utf8ToU16(ctx, pattern);
     defer ctx.allocator.free(pat_u16);
 
@@ -823,11 +829,7 @@ fn getBrk(obj: *const PhpObject) ?*ZphpBrk {
 
 fn openBrk(ctx: *NativeContext, brk_type: c_int, locale: []const u8) !?*ZphpBrk {
     var status: UErrorCode = U_ZERO_ERROR;
-    const loc = if (locale.len > 0) locale else blk: {
-        const def = zphp_uloc_getDefault();
-        break :blk def[0..cstrLen(def)];
-    };
-    const loc_z = try dupZ(ctx, loc);
+    const loc_z = try localeZ(ctx, locale);
     const w = zphp_ubrk_open(brk_type, loc_z.ptr, &status);
     if (intlRecord(ctx.vm, status)) return null;
     return w;
@@ -1474,9 +1476,10 @@ fn listFmtConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!Nativ
         try ctx.vm.setPendingException("ValueError", "IntlListFormatter::__construct(): Argument #3 ($width) must be one of IntlListFormatter::WIDTH_WIDE, IntlListFormatter::WIDTH_SHORT, or IntlListFormatter::WIDTH_NARROW");
         return error.RuntimeError;
     }
+    const list_locale = if (locale.len == 0) try php_intl.localeGetDefault(ctx.vm) else locale;
     var loc_buf: [128]u8 = undefined;
-    const n = @min(locale.len, loc_buf.len - 1);
-    @memcpy(loc_buf[0..n], locale[0..n]);
+    const n = @min(list_locale.len, loc_buf.len - 1);
+    @memcpy(loc_buf[0..n], list_locale[0..n]);
     loc_buf[n] = 0;
     var status: UErrorCode = U_ZERO_ERROR;
     const fmt = zphp_ulistfmt_open(@ptrCast(&loc_buf), @intCast(kind), @intCast(width), &status);

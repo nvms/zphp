@@ -14,3 +14,9 @@ try {
 } catch (ValueError $e) {
     echo $e->getMessage(), "\n";
 }
+// an empty locale is the default one
+Locale::setDefault('de_DE');
+var_dump((new NumberFormatter('', NumberFormatter::DECIMAL))->format(1234.5));
+var_dump(locale_get_display_language('fr'), locale_is_right_to_left(''));
+Locale::setDefault('he');
+var_dump(locale_is_right_to_left(''));
