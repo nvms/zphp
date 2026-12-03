@@ -202,7 +202,7 @@ pub fn parseConfig(ctx: *NativeContext, req: *X509Request, optional_args: ?*PhpA
     if (confGetString(req.req_config, null, "oid_file")) |str| {
         var path_buf: openssl.PathBuf = undefined;
         if (try openssl.checkPathEx(ctx, std.mem.span(str), &path_buf, 0, false, false, "oid_file")) |path| {
-            if (c.BIO_new_file(path.ptr, "r")) |oid_bio| {
+            if (c.BIO_new_file(path.ptr, bioModeR(c.PKCS7_BINARY))) |oid_bio| {
                 _ = c.OBJ_create_objects(oid_bio);
                 _ = c.BIO_free(oid_bio);
                 storeErrors(ctx.vm);
@@ -344,7 +344,7 @@ pub fn x509FromStr(ctx: *NativeContext, cert_str: []const u8, arg_num: usize, is
     if (cert_str.len > 7 and std.mem.startsWith(u8, cert_str, "file://")) {
         var path_buf: openssl.PathBuf = undefined;
         const path = try openssl.checkPathEx(ctx, cert_str, &path_buf, arg_num, true, is_from_array, option_name) orelse return null;
-        in = c.BIO_new_file(path.ptr, "r");
+        in = c.BIO_new_file(path.ptr, bioModeR(c.PKCS7_BINARY));
         if (in == null) {
             storeErrors(ctx.vm);
             return null;
@@ -450,7 +450,7 @@ pub fn pkeyFromZval(ctx: *NativeContext, val_in: Value, public_key: bool, passph
             } else {
                 // not a certificate: a public key
                 openssl.errorsRestoreMark(ctx.vm);
-                const in = (if (is_file) c.BIO_new_file(file_path.ptr, "r") else memBio(val_str)) orelse {
+                const in = (if (is_file) c.BIO_new_file(file_path.ptr, bioModeR(c.PKCS7_BINARY)) else memBio(val_str)) orelse {
                     storeErrors(ctx.vm);
                     return null;
                 };
@@ -458,7 +458,7 @@ pub fn pkeyFromZval(ctx: *NativeContext, val_in: Value, public_key: bool, passph
                 _ = c.BIO_free(in);
             }
         } else {
-            const in = (if (is_file) c.BIO_new_file(file_path.ptr, "r") else memBio(val_str)) orelse return null;
+            const in = (if (is_file) c.BIO_new_file(file_path.ptr, bioModeR(c.PKCS7_BINARY)) else memBio(val_str)) orelse return null;
             if (passphrase) |pw| {
                 var password = PemPassword{ .key = pw };
                 key = v3.pemReadBioPrivateKey(in, pemPasswordCb, &password);
@@ -637,6 +637,18 @@ pub fn dhPubFromPriv(ctx: *NativeContext, priv_key: *c.BIGNUM, g: *c.BIGNUM, p: 
         return null;
     }
     return pub_key;
+}
+
+// PHP_OPENSSL_BIO_MODE_R/W: windows opens a binary-flagged file in binary
+// mode, so no crlf translation happens on either side
+pub fn bioModeR(flags: c_long) [*:0]const u8 {
+    if (comptime @import("builtin").os.tag == .windows) return if (flags & c.PKCS7_BINARY != 0) "rb" else "r";
+    return "r";
+}
+
+pub fn bioModeW(flags: c_long) [*:0]const u8 {
+    if (comptime @import("builtin").os.tag == .windows) return if (flags & c.PKCS7_BINARY != 0) "wb" else "w";
+    return "w";
 }
 
 // php_openssl_bio_new_file

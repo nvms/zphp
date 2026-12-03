@@ -697,7 +697,7 @@ fn openssl_pkey_export_to_file(ctx: *NativeContext, args: []const Value) Runtime
     var req: backend.X509Request = .{};
     defer backend.disposeConfig(&req);
     if (!try parseConfig(ctx, &req, options)) return boolResult(false);
-    const bio_out = c.BIO_new_file(file_path.ptr, "w") orelse {
+    const bio_out = c.BIO_new_file(file_path.ptr, backend.bioModeW(c.PKCS7_BINARY)) orelse {
         storeErrors(ctx.vm);
         return boolResult(false);
     };
