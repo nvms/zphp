@@ -865,10 +865,33 @@ const PropRefKeyContext = struct {
 pub const RefIndex = struct {
     pub const OwnerId = u64;
     pub const OwnedBinding = struct { cell: *Value, target: BindingTarget };
+    // where one of the cell's bindings sits: its owner's list and index there
+    const CellOwner = struct { owner: OwnerId, pos: u32 };
+    // a cell's bindings; nearly every cell has one, kept inline
+    const CellOwners = struct {
+        first: CellOwner,
+        more: std.ArrayListUnmanaged(CellOwner) = .empty,
+
+        fn len(p: *const CellOwners) usize {
+            return 1 + p.more.items.len;
+        }
+        fn at(p: *CellOwners, i: usize) *CellOwner {
+            return if (i == 0) &p.first else &p.more.items[i - 1];
+        }
+        // the caller drops the whole entry instead when this is the last one
+        fn removeAt(p: *CellOwners, i: usize) void {
+            if (i == 0) p.first = p.more.pop().? else _ = p.more.swapRemove(i - 1);
+        }
+    };
 
     fwd: std.AutoHashMapUnmanaged(*Value, std.ArrayListUnmanaged(BindingTarget)) = .{},
     prop_rev: std.HashMapUnmanaged(PropRefKey, std.ArrayListUnmanaged(*Value), PropRefKeyContext, 80) = .{},
     by_owner: std.AutoHashMapUnmanaged(OwnerId, std.ArrayListUnmanaged(OwnedBinding)) = .{},
+    // each cell's bindings by owner and position, so finding, deduplicating
+    // and removing a binding touch only that cell's few entries, never every
+    // binding an owner holds (a frame or the persistent owner can hold
+    // thousands)
+    cell_owners: std.AutoHashMapUnmanaged(*Value, CellOwners) = .{},
     // the property names bindings refer to, copied once and kept until clear,
     // so a binding never borrows bytes its creator may free
     names: std.StringHashMapUnmanaged(void) = .{},
@@ -880,6 +903,20 @@ pub const RefIndex = struct {
         return owner;
     }
 
+    fn bindingAt(self: *RefIndex, at: CellOwner) OwnedBinding {
+        return self.by_owner.getPtr(at.owner).?.items[at.pos];
+    }
+
+    // the index of owner's binding of cell to target in the cell's entries
+    fn findBinding(self: *RefIndex, pairs: *CellOwners, owner: ?OwnerId, target: BindingTarget) ?usize {
+        for (0..pairs.len()) |i| {
+            const at = pairs.at(i).*;
+            if (owner) |o| if (at.owner != o) continue;
+            if (targetEql(self.bindingAt(at).target, target)) return i;
+        }
+        return null;
+    }
+
     pub fn addOwned(self: *RefIndex, a: std.mem.Allocator, owner: OwnerId, cell: *Value, given: BindingTarget) !void {
         std.debug.assert(owner != 0);
         const target: BindingTarget = switch (given) {
@@ -887,18 +924,69 @@ pub const RefIndex = struct {
             .static => |st| .{ .static = .{ .class_name = st.class_name, .prop_name = try self.keepName(a, st.prop_name) } },
             .array, .capture => given,
         };
-        const gop = try self.by_owner.getOrPut(a, owner);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        for (gop.value_ptr.items) |existing| {
-            if (existing.cell == cell and targetEql(existing.target, target)) return;
+        if (self.cell_owners.getPtr(cell)) |pairs| {
+            if (self.findBinding(pairs, owner, target) != null) return;
         }
-        try gop.value_ptr.append(a, .{ .cell = cell, .target = target });
+        try self.cell_owners.ensureUnusedCapacity(a, 1);
+        const list = try self.by_owner.getOrPut(a, owner);
+        if (!list.found_existing) list.value_ptr.* = .empty;
+        const at: CellOwner = .{ .owner = owner, .pos = @intCast(list.value_ptr.items.len) };
+        if (self.cell_owners.getPtr(cell)) |pairs| try pairs.more.append(a, at);
+        errdefer self.dropCellEntry(a, cell, at);
+        try list.value_ptr.append(a, .{ .cell = cell, .target = target });
+        if (!self.cell_owners.contains(cell)) self.cell_owners.putAssumeCapacity(cell, .{ .first = at });
         try self.addForward(a, cell, target);
         switch (target) {
             .object => |o| try self.addPropRev(a, .{ .object = o.object, .class_name = "", .prop_name = o.prop_name }, cell),
             .static => |s| try self.addPropRev(a, .{ .object = null, .class_name = s.class_name, .prop_name = s.prop_name }, cell),
             .array, .capture => {},
         }
+    }
+
+    fn dropCellEntry(self: *RefIndex, a: std.mem.Allocator, cell: *Value, at: CellOwner) void {
+        const pairs = self.cell_owners.getPtr(cell) orelse return;
+        for (0..pairs.len()) |i| {
+            if (pairs.at(i).owner != at.owner or pairs.at(i).pos != at.pos) continue;
+            if (pairs.len() == 1) {
+                pairs.more.deinit(a);
+                _ = self.cell_owners.remove(cell);
+            } else pairs.removeAt(i);
+            return;
+        }
+    }
+
+    // removes the binding at owner's pos, whose cell entry is already gone;
+    // the binding moved into its place gets its entry's position fixed
+    fn removeOwnedAt(self: *RefIndex, a: std.mem.Allocator, owner: OwnerId, pos: u32) void {
+        const list = self.by_owner.getPtr(owner) orelse return;
+        const last: u32 = @intCast(list.items.len - 1);
+        _ = list.swapRemove(pos);
+        if (pos != last) {
+            const moved = list.items[pos];
+            const pairs = self.cell_owners.getPtr(moved.cell).?;
+            for (0..pairs.len()) |i| {
+                const at = pairs.at(i);
+                if (at.owner == owner and at.pos == last) {
+                    at.pos = pos;
+                    break;
+                }
+            }
+        }
+        if (list.items.len == 0) {
+            list.deinit(a);
+            _ = self.by_owner.remove(owner);
+        }
+    }
+
+    // removes the cell's binding at index i of its entries
+    fn removeBinding(self: *RefIndex, a: std.mem.Allocator, cell: *Value, i: usize) void {
+        const pairs = self.cell_owners.getPtr(cell).?;
+        const at = pairs.at(i).*;
+        if (pairs.len() == 1) {
+            pairs.more.deinit(a);
+            _ = self.cell_owners.remove(cell);
+        } else pairs.removeAt(i);
+        self.removeOwnedAt(a, at.owner, at.pos);
     }
 
     fn keepName(self: *RefIndex, a: std.mem.Allocator, name: []const u8) ![]const u8 {
@@ -915,61 +1003,36 @@ pub const RefIndex = struct {
     pub fn releaseOwner(self: *RefIndex, a: std.mem.Allocator, owner: OwnerId) void {
         const removed = self.by_owner.fetchRemove(owner) orelse return;
         var bindings = removed.value;
+        defer bindings.deinit(a);
+        for (bindings.items, 0..) |binding, pos| self.dropCellEntry(a, binding.cell, .{ .owner = owner, .pos = @intCast(pos) });
         for (bindings.items) |binding| {
             if (!self.edgeHasOwner(binding.cell, binding.target)) self.removeTarget(a, binding.cell, binding.target);
         }
-        bindings.deinit(a);
     }
 
     pub fn transferCell(self: *RefIndex, a: std.mem.Allocator, from: OwnerId, to: OwnerId, cell: *Value) !void {
-        const source = self.by_owner.getPtr(from) orelse return;
-        var moving: std.ArrayListUnmanaged(BindingTarget) = .empty;
-        defer moving.deinit(a);
-        for (source.items) |binding| if (binding.cell == cell) try moving.append(a, binding.target);
-        for (moving.items) |target| try self.addOwned(a, to, cell, target);
-        const current = self.by_owner.getPtr(from) orelse return;
-        var i: usize = 0;
-        while (i < current.items.len) {
-            if (current.items[i].cell == cell) _ = current.swapRemove(i) else i += 1;
-        }
-        if (current.items.len == 0) {
-            current.deinit(a);
-            _ = self.by_owner.remove(from);
+        while (self.cell_owners.getPtr(cell)) |pairs| {
+            const i = for (0..pairs.len()) |i| {
+                if (pairs.at(i).owner == from) break i;
+            } else return;
+            const target = self.bindingAt(pairs.at(i).*).target;
+            try self.addOwned(a, to, cell, target);
+            const now = self.findBinding(self.cell_owners.getPtr(cell).?, from, target).?;
+            self.removeBinding(a, cell, now);
         }
     }
 
     pub fn removeOwnedTarget(self: *RefIndex, a: std.mem.Allocator, owner: OwnerId, cell: *Value, target: BindingTarget) void {
-        if (self.by_owner.getPtr(owner)) |list| {
-            var i: usize = 0;
-            while (i < list.items.len) {
-                const binding = list.items[i];
-                if (binding.cell == cell and targetEql(binding.target, target)) _ = list.swapRemove(i) else i += 1;
-            }
-            if (list.items.len == 0) {
-                list.deinit(a);
-                _ = self.by_owner.remove(owner);
-            }
+        if (self.cell_owners.getPtr(cell)) |pairs| {
+            if (self.findBinding(pairs, owner, target)) |i| self.removeBinding(a, cell, i);
         }
         if (!self.edgeHasOwner(cell, target)) self.removeTarget(a, cell, target);
     }
 
     pub fn removeTargetAllOwners(self: *RefIndex, a: std.mem.Allocator, cell: *Value, target: BindingTarget) void {
-        var empty_owners: std.ArrayListUnmanaged(OwnerId) = .empty;
-        defer empty_owners.deinit(a);
-        var owner_it = self.by_owner.iterator();
-        while (owner_it.next()) |entry| {
-            var i: usize = 0;
-            while (i < entry.value_ptr.items.len) {
-                const binding = entry.value_ptr.items[i];
-                if (binding.cell == cell and targetEql(binding.target, target)) _ = entry.value_ptr.swapRemove(i) else i += 1;
-            }
-            if (entry.value_ptr.items.len == 0) empty_owners.append(a, entry.key_ptr.*) catch {};
-        }
-        for (empty_owners.items) |owner| {
-            if (self.by_owner.fetchRemove(owner)) |removed| {
-                var list = removed.value;
-                list.deinit(a);
-            }
+        while (self.cell_owners.getPtr(cell)) |pairs| {
+            const i = self.findBinding(pairs, null, target) orelse break;
+            self.removeBinding(a, cell, i);
         }
         self.removeTarget(a, cell, target);
     }
@@ -980,11 +1043,8 @@ pub const RefIndex = struct {
     }
 
     fn edgeHasOwner(self: *RefIndex, cell: *Value, target: BindingTarget) bool {
-        var it = self.by_owner.valueIterator();
-        while (it.next()) |list| for (list.items) |binding| {
-            if (binding.cell == cell and targetEql(binding.target, target)) return true;
-        };
-        return false;
+        const pairs = self.cell_owners.getPtr(cell) orelse return false;
+        return self.findBinding(pairs, null, target) != null;
     }
 
     pub fn addForward(self: *RefIndex, a: std.mem.Allocator, cell: *Value, target: BindingTarget) !void {
@@ -1047,26 +1107,7 @@ pub const RefIndex = struct {
     // drop every target/cell associated with this cell (frame teardown, unset,
     // generator suspend). O(targets-for-this-cell), never a global scan
     pub fn removeCell(self: *RefIndex, a: std.mem.Allocator, cell: *Value) void {
-        var owners = self.by_owner.iterator();
-        var empty_owners: std.ArrayListUnmanaged(OwnerId) = .empty;
-        defer empty_owners.deinit(a);
-        while (owners.next()) |entry| {
-            var i: usize = 0;
-            while (i < entry.value_ptr.items.len) {
-                if (entry.value_ptr.items[i].cell == cell) {
-                    _ = entry.value_ptr.swapRemove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            if (entry.value_ptr.items.len == 0) empty_owners.append(a, entry.key_ptr.*) catch {};
-        }
-        for (empty_owners.items) |owner| {
-            if (self.by_owner.fetchRemove(owner)) |removed| {
-                var list = removed.value;
-                list.deinit(a);
-            }
-        }
+        while (self.cell_owners.contains(cell)) self.removeBinding(a, cell, 0);
         if (self.fwd.fetchRemove(cell)) |kv| {
             var list = kv.value;
             // also scrub this cell from any prop_rev lists it appears in
@@ -1100,6 +1141,9 @@ pub const RefIndex = struct {
         var owners = self.by_owner.valueIterator();
         while (owners.next()) |list| list.deinit(a);
         self.by_owner.clearRetainingCapacity();
+        var cells = self.cell_owners.valueIterator();
+        while (cells.next()) |pairs| pairs.more.deinit(a);
+        self.cell_owners.clearRetainingCapacity();
         var it = self.fwd.valueIterator();
         while (it.next()) |list| list.deinit(a);
         self.fwd.clearRetainingCapacity();
@@ -1116,6 +1160,7 @@ pub const RefIndex = struct {
         self.fwd.deinit(a);
         self.prop_rev.deinit(a);
         self.by_owner.deinit(a);
+        self.cell_owners.deinit(a);
         self.names.deinit(a);
     }
 };
