@@ -1,0 +1,5 @@
+# what the tests read in place of the system's openssl.cnf, which a
+# platform may not have
+[ req ]
+default_bits = 2048
+default_md = sha256

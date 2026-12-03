@@ -4,6 +4,9 @@
 $dir = __DIR__ . '/fixtures/openssl';
 $priv_pem = file_get_contents("$dir/rsa1024.pem");
 $pub_pem = file_get_contents("$dir/rsa1024.pub.pem");
+// a config of its own: the system's may be missing (key generation and
+// export fail without one)
+$cfg = ['config' => "$dir/openssl.cnf"];
 
 var_dump(class_exists('OpenSSLAsymmetricKey'), class_exists('OpenSSLCertificateSigningRequest'));
 var_dump(OPENSSL_KEYTYPE_RSA, OPENSSL_KEYTYPE_DSA, OPENSSL_KEYTYPE_DH, OPENSSL_KEYTYPE_EC, OPENSSL_KEYTYPE_X25519, OPENSSL_KEYTYPE_ED25519, OPENSSL_KEYTYPE_X448, OPENSSL_KEYTYPE_ED448);
@@ -29,8 +32,8 @@ var_dump(openssl_pkey_get_details($cert_key)['key'] === $pub_pem);
 var_dump(openssl_pkey_get_details(openssl_get_publickey("file://$dir/rsa1024_cert.pem"))['bits']);
 
 // export: unencrypted pkcs#8 is the same pem back
-var_dump(openssl_pkey_export($priv, $out), $out === $priv_pem);
-var_dump(openssl_pkey_export($priv, $enc_out, "secret"), str_contains($enc_out, "ENCRYPTED PRIVATE KEY"));
+var_dump(openssl_pkey_export($priv, $out, null, $cfg), $out === $priv_pem);
+var_dump(openssl_pkey_export($priv, $enc_out, "secret", $cfg), str_contains($enc_out, "ENCRYPTED PRIVATE KEY"));
 var_dump(openssl_pkey_get_details(openssl_pkey_get_private($enc_out, "secret"))['key'] === $pub_pem);
 var_dump(openssl_pkey_get_private($enc_out, "wrong"));
 var_dump(openssl_pkey_get_private($enc_out));
@@ -38,7 +41,7 @@ var_dump(openssl_pkey_get_private([$enc_out, "secret"]) instanceof OpenSSLAsymme
 var_dump(openssl_pkey_get_private(["file://$dir/rsa1024_pass_php.pem", "php"]) instanceof OpenSSLAsymmetricKey);
 var_dump(openssl_pkey_get_private([1 => "php", 0 => "file://$dir/rsa1024_pass_php.pem"]) instanceof OpenSSLAsymmetricKey);
 var_dump(openssl_pkey_get_private(["file://$dir/rsa1024_pass_php.pem", 123]));
-var_dump(openssl_pkey_export($priv, $no_cipher, "secret", ['encrypt_key' => false]), $no_cipher === $priv_pem);
+var_dump(openssl_pkey_export($priv, $no_cipher, "secret", ['encrypt_key' => false] + $cfg), $no_cipher === $priv_pem);
 
 // keys that are not keys
 var_dump(openssl_pkey_get_private("not a key"));
@@ -142,7 +145,7 @@ var_dump(openssl_seal("ecb data", $sealed, $ekeys, [$pub], "aes-128-ecb"), opens
 $ec = openssl_pkey_get_private(file_get_contents("$dir/ec_p256.pem"));
 $ecd = openssl_pkey_get_details($ec);
 var_dump($ecd['bits'], $ecd['type'], array_keys($ecd['ec']), $ecd['ec']['curve_name'], $ecd['ec']['curve_oid']);
-$ec2 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+$ec2 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1'] + $cfg);
 $s1 = openssl_pkey_derive($ecd['key'], $ec2);
 $s2 = openssl_pkey_derive(openssl_pkey_get_details($ec2)['key'], $ec);
 var_dump(strlen($s1), $s1 === $s2);
@@ -155,12 +158,12 @@ var_dump(openssl_pkey_get_details($pub_only)['key'] === $ecd['key'], isset(opens
 var_dump(openssl_pkey_new(['ec' => ['curve_name' => 'nope']]));
 var_dump(openssl_pkey_new(['ec' => []]));
 var_dump(openssl_pkey_new(['ec' => ['p' => 'x']]));
-var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC]));
-var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'nope']));
+var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC] + $cfg));
+var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'nope'] + $cfg));
 
 // keys from parts and fresh keys
 $rsa = openssl_pkey_new(['rsa' => ['n' => $d['rsa']['n'], 'e' => $d['rsa']['e'], 'd' => $d['rsa']['d'], 'p' => $d['rsa']['p'], 'q' => $d['rsa']['q'], 'dmp1' => $d['rsa']['dmp1'], 'dmq1' => $d['rsa']['dmq1'], 'iqmp' => $d['rsa']['iqmp']]]);
-var_dump(openssl_pkey_export($rsa, $rsa_out), $rsa_out === $priv_pem);
+var_dump(openssl_pkey_export($rsa, $rsa_out, null, $cfg), $rsa_out === $priv_pem);
 var_dump(openssl_pkey_new(['rsa' => ['n' => 'x']]));
 $x25519 = openssl_pkey_new(['x25519' => []]);
 $x25519d = openssl_pkey_get_details($x25519);
@@ -170,13 +173,13 @@ var_dump(openssl_pkey_get_details($x25519b)['x25519']['pub_key'] === $x25519d['x
 $x25519pub = openssl_pkey_new(['x25519' => ['pub_key' => $x25519d['x25519']['pub_key']]]);
 var_dump(array_keys(openssl_pkey_get_details($x25519pub)['x25519']));
 var_dump(strlen(openssl_pkey_derive($x25519pub, openssl_pkey_new(['x25519' => []]))));
-$ed448 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_ED448]);
+$ed448 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_ED448] + $cfg);
 var_dump(openssl_pkey_get_details($ed448)['type'], openssl_pkey_get_details($ed448)['bits']);
-var_dump(openssl_pkey_get_details(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 512]))['bits']);
-var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 256]));
-var_dump(openssl_pkey_new(['private_key_type' => 42]));
-var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 512, 'encrypt_key_cipher' => 99]));
-var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 512, 'config' => "$dir/missing.cnf"]));
+var_dump(openssl_pkey_get_details(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 512] + $cfg))['bits']);
+var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 256] + $cfg));
+var_dump(openssl_pkey_new(['private_key_type' => 42] + $cfg));
+var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 512, 'encrypt_key_cipher' => 99] + $cfg));
+var_dump(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 512, 'config' => "$dir/missing.cnf"] + $cfg));
 try {
     openssl_pkey_new("x");
 } catch (TypeError $e) {
