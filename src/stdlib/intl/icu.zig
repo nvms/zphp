@@ -372,7 +372,7 @@ pub const UBRK_LINE: i32 = 2;
 pub const UBRK_SENTENCE: i32 = 3;
 pub const UBRK_TITLE: i32 = 4;
 pub const UBRK_DONE: i32 = -1;
-pub extern fn zphp_icu_ubrk_open(t: i32, locale: [*:0]const u8, status: *UErrorCode) ?*UBreakIterator;
+pub extern fn zphp_icu_ubrk_open(t: i32, locale: ?[*:0]const u8, status: *UErrorCode) ?*UBreakIterator;
 pub extern fn zphp_icu_ubrk_openRules(rules: [*]const UChar, len: i32, pe: *UParseError, status: *UErrorCode) ?*UBreakIterator;
 pub extern fn zphp_icu_ubrk_openBinaryRules(rules: [*]const u8, len: i32, status: *UErrorCode) ?*UBreakIterator;
 pub extern fn zphp_icu_ubrk_getBinaryRules(bi: *UBreakIterator, buf: ?[*]u8, cap: i32, status: *UErrorCode) i32;

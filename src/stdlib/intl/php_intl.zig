@@ -24,6 +24,8 @@ pub const Entry = struct { []const u8, NativeFn };
 pub const Globals = struct {
     g_error: intl_error.IntlError = .{},
     override: ?Override = null,
+    // grapheme_*'s character break iterator, cloned for each use
+    grapheme_iterator: ?*icu.UBreakIterator = null,
 
     pub const Override = struct { use_exceptions: bool, error_level: i64 };
 };
@@ -41,6 +43,7 @@ pub fn requestShutdown(vm: *VM) void {
     const p = vm.intl_globals orelse return;
     const g: *Globals = @ptrCast(@alignCast(p));
     g.g_error.deinit();
+    if (g.grapheme_iterator) |bi| icu.zphp_icu_ubrk_close(bi);
     vm.allocator.destroy(g);
     vm.intl_globals = null;
 }
@@ -408,7 +411,8 @@ pub const entries = [_]Entry{
     @import("msgformat.zig").entries ++
     @import("normalizer_normalize.zig").entries ++
     @import("idn.zig").entries ++
-    @import("transliterator_methods.zig").entries;
+    @import("transliterator_methods.zig").entries ++
+    @import("grapheme_string.zig").entries;
 
 // ---------------------------------------------------------------- registration
 

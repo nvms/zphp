@@ -97,6 +97,7 @@ pub fn isByRef(name: []const u8, index: usize) bool {
         .{ .name = "NumberFormatter::parse", .index = 2 },
         .{ .name = "NumberFormatter::parseCurrency", .index = 1 },
         .{ .name = "NumberFormatter::parseCurrency", .index = 2 },
+        .{ .name = "grapheme_extract", .index = 4 },
         .{ .name = "idn_to_ascii", .index = 3 },
         .{ .name = "idn_to_utf8", .index = 3 },
         .{ .name = "getmxrr", .index = 1 },
@@ -143,7 +144,7 @@ const by_ref_names = std.StaticStringMap(void).initComptime(.{
     .{"intltz_get_canonical_id"},      .{"intltimezone::getcanonicalid"},       .{"datefmt_parse"},              .{"datefmt_localtime"},      .{"intldateformatter::parse"},
     .{"intldateformatter::localtime"}, .{"intldateformatter::parsetocalendar"}, .{"collator_sort"},              .{"collator_asort"},         .{"collator_sort_with_sort_keys"},
     .{"collator::sort"},               .{"collator::asort"},                    .{"collator::sortwithsortkeys"}, .{"numfmt_parse"},           .{"numfmt_parse_currency"},
-    .{"numberformatter::parse"},       .{"numberformatter::parsecurrency"},     .{"idn_to_ascii"},               .{"idn_to_utf8"},
+    .{"numberformatter::parse"},       .{"numberformatter::parsecurrency"},     .{"idn_to_ascii"},               .{"idn_to_utf8"},            .{"grapheme_extract"},
 });
 
 pub fn hasByRefParams(name: []const u8) bool {
