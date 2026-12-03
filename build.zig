@@ -532,6 +532,15 @@ fn addIcuShim(b: *std.Build, mod: *std.Build.Module) void {
         .file = b.path("src/stdlib/intl/icu_date_shim.cpp"),
         .flags = cpp_flags.items,
     });
+    // the locale, collator, number/message/list/range format parts
+    mod.addCSourceFile(.{
+        .file = b.path("src/stdlib/intl/icu_locale_shim.cpp"),
+        .flags = cpp_flags.items,
+    });
+    mod.addCSourceFile(.{
+        .file = b.path("src/stdlib/intl/icu_fmt_shim.cpp"),
+        .flags = cpp_flags.items,
+    });
     mod.link_libcpp = true;
 }
 

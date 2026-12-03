@@ -63,8 +63,6 @@ extern fn zphp_uloc_getDisplayScript(loc: [*:0]const u8, inLoc: [*:0]const u8, b
 extern fn zphp_ucol_open(loc: [*:0]const u8, err: *UErrorCode) ?*UCollator;
 extern fn zphp_ucol_close(c: *UCollator) void;
 extern fn zphp_ucol_strcoll(c: *const UCollator, a: [*]const UChar, aLen: i32, b: [*]const UChar, bLen: i32) i32;
-extern fn zphp_ucol_setStrength(c: *UCollator, strength: i32) void;
-extern fn zphp_ucol_getStrength(c: *const UCollator) i32;
 
 extern fn zphp_unum_open(style: i32, pattern: ?[*]const UChar, patLen: i32, locale: [*:0]const u8, parseErr: ?*anyopaque, err: *UErrorCode) ?*UNumberFormat;
 extern fn zphp_unum_close(f: *UNumberFormat) void;
@@ -223,7 +221,6 @@ fn closeHook(comptime T: type, comptime kind: NativeHandle.Kind, comptime closeF
     }.hook;
 }
 
-const closeCollator = closeHook(UCollator, .collator, zphp_ucol_close);
 const closeNumFmt = closeHook(UNumberFormat, .number_formatter, zphp_unum_close);
 const closeTranslit = closeHook(UTransliterator, .transliterator, zphp_utrans_close);
 const closeListFmt = closeHook(UListFormatter, .list_formatter, zphp_ulistfmt_close);
@@ -402,99 +399,6 @@ fn localeGetDisplayRegion(ctx: *NativeContext, args: []const Value) RuntimeError
 }
 fn localeGetDisplayScript(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     return displayCall(ctx, args, zphp_uloc_getDisplayScript);
-}
-
-// ---------------- Collator ----------------
-
-fn getCollator(obj: *const PhpObject) ?*UCollator {
-    return obj.native.get(UCollator, .collator);
-}
-
-fn openCollatorFor(ctx: *NativeContext, locale: []const u8) !?*UCollator {
-    const loc_z = try localeZ(ctx, locale);
-    var status: UErrorCode = U_ZERO_ERROR;
-    const c = zphp_ucol_open(loc_z.ptr, &status);
-    if (intlRecord(ctx.vm, status)) return null;
-    return c;
-}
-
-fn collConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
-    const c = (try openCollatorFor(ctx, args[0].string.bytes())) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.collator, c);
-    try obj.set(ctx.allocator, "__locale", .{ .string = args[0].string });
-    return NativeResult.scalar(.null);
-}
-
-fn collCreateStatic(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.null);
-    const obj = try ctx.createObject("Collator");
-    const c = (try openCollatorFor(ctx, args[0].string.bytes())) orelse return NativeResult.scalar(.null);
-    obj.native = handle(.collator, c);
-    try obj.set(ctx.allocator, "__locale", .{ .string = args[0].string });
-    return NativeResult.borrowed(.{ .object = obj });
-}
-
-fn collCompare(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 2 or args[0] != .string or args[1] != .string) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const c = getCollator(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    const a = try utf8ToU16(ctx, args[0].string.bytes());
-    defer ctx.allocator.free(a);
-    const b = try utf8ToU16(ctx, args[1].string.bytes());
-    defer ctx.allocator.free(b);
-    return NativeResult.scalar(.{ .int = @intCast(zphp_ucol_strcoll(c, a.ptr, @intCast(a.len), b.ptr, @intCast(b.len))) });
-}
-
-fn collSetStrength(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .int) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const c = getCollator(obj) orelse return NativeResult.scalar(.{ .bool = false });
-    zphp_ucol_setStrength(c, @intCast(args[0].int));
-    return NativeResult.scalar(.{ .bool = true });
-}
-
-fn collGetStrength(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .int = 0 });
-    const c = getCollator(obj) orelse return NativeResult.scalar(.{ .int = 0 });
-    return NativeResult.scalar(.{ .int = @intCast(zphp_ucol_getStrength(c)) });
-}
-
-fn collGetLocale(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
-    const obj = getThis(ctx) orelse return try NativeResult.copyString(ctx.allocator, "");
-    const v = obj.get("__locale");
-    if (v == .string) return NativeResult.share(v);
-    return try NativeResult.copyString(ctx.allocator, "");
-}
-
-fn collSort(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .array) return NativeResult.scalar(.{ .bool = false });
-    const obj = getThis(ctx) orelse return NativeResult.scalar(.{ .bool = false });
-    const c = getCollator(obj) orelse return NativeResult.scalar(.{ .bool = false });
-
-    const arr = args[0].array;
-    const SortContext = struct { coll: *UCollator, ctx: *NativeContext };
-    var sctx = SortContext{ .coll = c, .ctx = ctx };
-
-    const lessThan = struct {
-        fn lt(sc: *SortContext, ka: PhpArray.Entry, kb: PhpArray.Entry) bool {
-            const sa = if (ka.value == .string) ka.value.string.bytes() else "";
-            const sb = if (kb.value == .string) kb.value.string.bytes() else "";
-            const ua = utf8ToU16(sc.ctx, sa) catch return false;
-            defer sc.ctx.allocator.free(ua);
-            const ub = utf8ToU16(sc.ctx, sb) catch return false;
-            defer sc.ctx.allocator.free(ub);
-            return zphp_ucol_strcoll(sc.coll, ua.ptr, @intCast(ua.len), ub.ptr, @intCast(ub.len)) < 0;
-        }
-    }.lt;
-    std.sort.pdq(PhpArray.Entry, arr.entries.items, &sctx, lessThan);
-
-    for (arr.entries.items, 0..) |*e, i| e.key = .{ .int = @intCast(i) };
-    arr.string_index.clearRetainingCapacity();
-    arr.next_int_key = @intCast(arr.entries.items.len);
-    arr.has_int_keys = true;
-    return NativeResult.scalar(.{ .bool = true });
 }
 
 // ---------------- NumberFormatter ----------------
@@ -1587,7 +1491,6 @@ fn transliteratorTransliterate(ctx: *NativeContext, args: []const Value) Runtime
 pub fn register(vm: *VM, a: Allocator) !void {
     try registerNormalizerClass(vm, a);
     try registerLocaleClass(vm, a);
-    try registerCollatorClass(vm, a);
     try registerNumberFormatterClass(vm, a);
     try registerTransliteratorClass(vm, a);
     try registerListFormatterClass(vm, a);
@@ -1868,39 +1771,6 @@ fn localeAcceptFromHttp(ctx: *NativeContext, args: []const Value) RuntimeError!N
     return try NativeResult.copyString(ctx.allocator, slice);
 }
 
-fn registerCollatorClass(vm: *VM, a: Allocator) !void {
-    var def = ClassDef{ .name = "Collator", .native_cleanup = closeCollator };
-    try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 1 });
-    try def.methods.put(a, "create", .{ .name = "create", .arity = 1, .is_static = true });
-    try def.methods.put(a, "compare", .{ .name = "compare", .arity = 2 });
-    try def.methods.put(a, "setStrength", .{ .name = "setStrength", .arity = 1 });
-    try def.methods.put(a, "getStrength", .{ .name = "getStrength", .arity = 0 });
-    try def.methods.put(a, "getLocale", .{ .name = "getLocale", .arity = 0 });
-    try def.methods.put(a, "sort", .{ .name = "sort", .arity = 1 });
-
-    const cs = .{
-        .{ "PRIMARY", 0 },        .{ "SECONDARY", 1 },      .{ "TERTIARY", 2 },
-        .{ "QUATERNARY", 3 },     .{ "IDENTICAL", 15 },     .{ "DEFAULT_STRENGTH", 2 },
-        .{ "DEFAULT_VALUE", -1 }, .{ "OFF", 16 },           .{ "ON", 17 },
-        .{ "SHIFTED", 20 },       .{ "NON_IGNORABLE", 21 }, .{ "LOWER_FIRST", 24 },
-        .{ "UPPER_FIRST", 25 },   .{ "SORT_REGULAR", 0 },   .{ "SORT_STRING", 1 },
-        .{ "SORT_NUMERIC", 2 },
-    };
-    inline for (cs) |k| {
-        try def.constant_order.append(a, k[0]);
-        try def.constants.put(a, k[0], .{ .int = k[1] });
-    }
-
-    try vm.classes.put(a, "Collator", def);
-    try vm.native_fns.put(a, "Collator::__construct", intlWrap(collConstruct));
-    try vm.native_fns.put(a, "Collator::create", intlWrap(collCreateStatic));
-    try vm.native_fns.put(a, "Collator::compare", intlWrap(collCompare));
-    try vm.native_fns.put(a, "Collator::setStrength", intlWrap(collSetStrength));
-    try vm.native_fns.put(a, "Collator::getStrength", intlWrap(collGetStrength));
-    try vm.native_fns.put(a, "Collator::getLocale", intlWrap(collGetLocale));
-    try vm.native_fns.put(a, "Collator::sort", intlWrap(collSort));
-}
-
 fn registerNumberFormatterClass(vm: *VM, a: Allocator) !void {
     var def = ClassDef{ .name = "NumberFormatter", .native_cleanup = closeNumFmt, .native_clone = cloneNumFmt };
     try def.methods.put(a, "__construct", .{ .name = "__construct", .arity = 2 });
@@ -1976,7 +1846,6 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
     for (objects.items) |obj| {
         if (obj.pooled) continue;
         switch (obj.native.kind) {
-            .collator => if (getCollator(obj)) |c| zphp_ucol_close(c),
             .number_formatter => if (getNumFmt(obj)) |f| zphp_unum_close(f),
             .transliterator => if (getTranslit(obj)) |t| zphp_utrans_close(t),
             .break_iterator => if (getBrk(obj)) |w| zphp_ubrk_close(w),

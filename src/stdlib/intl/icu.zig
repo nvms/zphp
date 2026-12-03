@@ -185,6 +185,119 @@ pub extern fn zphp_dtpg_static_skeleton(p: [*]const UChar, len: i32, status: *UE
 pub extern fn zphp_dtpg_static_base_skeleton(p: [*]const UChar, len: i32, status: *UErrorCode) *UStr;
 pub extern fn zphp_dtpg_best_pattern(g: *DateTimePatternGenerator, skeleton: *const UStr, status: *UErrorCode) *UStr;
 
+// locales (icu_locale_shim.cpp)
+pub const UEnumeration = opaque {};
+pub extern fn zphp_loc_get_tag(which: i32, loc: [*:0]const u8, buf: [*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_loc_get_display(which: i32, loc: [*:0]const u8, disp: [*:0]const u8, buf: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_loc_get_display_keyword(kw: [*:0]const u8, disp: [*:0]const u8, buf: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_loc_get_display_keyword_value(loc: [*:0]const u8, kw: [*:0]const u8, disp: [*:0]const u8, buf: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_loc_open_keywords(loc: [*:0]const u8, status: *UErrorCode) ?*UEnumeration;
+pub extern fn zphp_loc_get_keyword_value(loc: [*:0]const u8, kw: [*:0]const u8, buf: [*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_uenum_next(e: *UEnumeration, len: *i32, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_uenum_close(e: ?*UEnumeration) void;
+pub extern fn zphp_ures_open_available_locales(status: *UErrorCode) ?*UEnumeration;
+pub extern fn zphp_loc_accept_language_from_http(buf: [*]u8, cap: i32, out_result: *i32, http: [*:0]const u8, available: ?*UEnumeration, status: *UErrorCode) i32;
+pub extern fn zphp_loc_accept_failed() i32;
+pub extern fn zphp_loc_is_right_to_left(loc: [*:0]const u8) i32;
+pub extern fn zphp_loc_add_likely_subtags(loc: [*:0]const u8, buf: [*]u8, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_loc_minimize_subtags(loc: [*:0]const u8, buf: [*]u8, cap: i32, status: *UErrorCode) i32;
+
+// collators
+pub const UCollator = opaque {};
+pub extern fn zphp_coll_open(loc: [*:0]const u8, status: *UErrorCode) ?*UCollator;
+pub extern fn zphp_coll_close(c: *UCollator) void;
+pub extern fn zphp_coll_get_attribute(c: *const UCollator, attr: i32, status: *UErrorCode) i32;
+pub extern fn zphp_coll_set_attribute(c: *UCollator, attr: i32, value: i32, status: *UErrorCode) void;
+pub extern fn zphp_coll_get_strength(c: *const UCollator) i32;
+pub extern fn zphp_coll_set_strength(c: *UCollator, strength: i32) void;
+pub extern fn zphp_coll_get_locale_by_type(c: *const UCollator, t: i32, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_coll_strcoll(c: *const UCollator, a: [*]const UChar, alen: i32, b: [*]const UChar, blen: i32) i32;
+pub extern fn zphp_coll_get_sort_key(c: *const UCollator, s: [*]const UChar, len: i32, buf: ?[*]u8, cap: i32) i32;
+pub extern fn zphp_coll_isspace(c: i32) i32;
+
+// number formats (icu_fmt_shim.cpp)
+pub const NumberFormat = opaque {};
+pub const Formattable = opaque {};
+pub extern fn zphp_numfmt_create(locale: [*:0]const u8, style: i32, pattern: ?[*]const UChar, len: i32, status: *UErrorCode) ?*NumberFormat;
+pub extern fn zphp_numfmt_clone(nf: *const NumberFormat) ?*NumberFormat;
+pub extern fn zphp_numfmt_delete(nf: *NumberFormat) void;
+pub extern fn zphp_numfmt_get_attribute(nf: *const NumberFormat, attr: i32) i32;
+pub extern fn zphp_numfmt_get_double_attribute(nf: *const NumberFormat, attr: i32) f64;
+pub extern fn zphp_numfmt_set_attribute(nf: *NumberFormat, attr: i32, value: i32) void;
+pub extern fn zphp_numfmt_set_double_attribute(nf: *NumberFormat, attr: i32, value: f64) void;
+pub extern fn zphp_numfmt_get_text_attribute(nf: *const NumberFormat, attr: i32, buf: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_numfmt_set_text_attribute(nf: *NumberFormat, attr: i32, value: [*]const UChar, len: i32, status: *UErrorCode) void;
+pub extern fn zphp_numfmt_symbol_count() i32;
+pub extern fn zphp_numfmt_get_symbol(nf: *const NumberFormat, symbol: i32, buf: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_numfmt_set_symbol(nf: *NumberFormat, symbol: i32, value: [*]const UChar, len: i32, status: *UErrorCode) void;
+pub extern fn zphp_numfmt_to_pattern(nf: *const NumberFormat, buf: [*]UChar, cap: i32, status: *UErrorCode) i32;
+pub extern fn zphp_numfmt_apply_pattern(nf: *NumberFormat, pattern: [*]const UChar, len: i32, line: *i32, offset: *i32, status: *UErrorCode) void;
+pub extern fn zphp_numfmt_get_locale_by_type(nf: *const NumberFormat, t: i32, status: *UErrorCode) ?[*:0]const u8;
+pub extern fn zphp_numfmt_format_int32(nf: *const NumberFormat, v: i32, status: *UErrorCode) *UStr;
+pub extern fn zphp_numfmt_format_int64(nf: *const NumberFormat, v: i64, status: *UErrorCode) *UStr;
+pub extern fn zphp_numfmt_format_double(nf: *const NumberFormat, v: f64, status: *UErrorCode) *UStr;
+pub extern fn zphp_numfmt_format_currency(nf: *const NumberFormat, number: f64, currency: [*]const UChar, len: i32, status: *UErrorCode) ?*UStr;
+pub extern fn zphp_numfmt_parse(nf: *const NumberFormat, text: [*]const UChar, len: i32, position: i32, index: *i32, error_index: *i32) *Formattable;
+pub extern fn zphp_fmtable_delete(f: *Formattable) void;
+pub extern fn zphp_fmtable_get_long(f: *const Formattable, status: *UErrorCode) i32;
+pub extern fn zphp_fmtable_get_int64(f: *const Formattable, status: *UErrorCode) i64;
+pub extern fn zphp_fmtable_get_double(f: *const Formattable, status: *UErrorCode) f64;
+pub extern fn zphp_numfmt_parse_currency(nf: *const NumberFormat, text: [*]const UChar, len: i32, position: i32, index: *i32, number: *f64, currency: *?*UStr, status: *UErrorCode) i32;
+
+// message formats
+pub const UMessageFormat = opaque {};
+pub const MfArgs = opaque {};
+// UParseError
+pub const UParseError = extern struct {
+    line: i32 = 0,
+    offset: i32 = 0,
+    preContext: [16]UChar = @splat(0),
+    postContext: [16]UChar = @splat(0),
+};
+pub const U_PARSE_ERROR: UErrorCode = 9;
+pub const U_INVALID_FORMAT_ERROR: UErrorCode = 3;
+pub const U_ARGUMENT_TYPE_MISMATCH: UErrorCode = 0x1010c;
+pub const U_PATTERN_SYNTAX_ERROR: UErrorCode = 0x10107;
+pub extern fn zphp_mf_open(pattern: ?[*]const UChar, len: i32, locale: [*:0]const u8, pe: ?*UParseError, status: *UErrorCode) ?*UMessageFormat;
+pub extern fn zphp_mf_close(f: ?*UMessageFormat) void;
+pub extern fn zphp_mf_clone(f: *const UMessageFormat, status: *UErrorCode) ?*UMessageFormat;
+pub extern fn zphp_mf_apply_pattern(f: *UMessageFormat, pattern: ?[*]const UChar, len: i32, pe: *UParseError, status: *UErrorCode) void;
+pub extern fn zphp_mf_get_locale(f: *const UMessageFormat) [*:0]const u8;
+pub extern fn zphp_mf_uses_named_arguments(f: *const UMessageFormat) i32;
+pub extern fn zphp_mf_arg_type_list(f: *const UMessageFormat, out: [*]i32, cap: i32) i32;
+pub extern fn zphp_mf_part_count(f: *const UMessageFormat) i32;
+pub extern fn zphp_mf_part(f: *const UMessageFormat, i: i32, t: *i32, arg_type: *i32, value: *i32) void;
+pub extern fn zphp_mf_part_substring(f: *const UMessageFormat, i: i32) *UStr;
+pub extern fn zphp_mf_date_format_count(f: *const UMessageFormat) i32;
+pub extern fn zphp_mf_adopt_time_zone(f: *UMessageFormat, tz: *const TimeZone) void;
+pub extern fn zphp_mf_args_new(count: i32) *MfArgs;
+pub extern fn zphp_mf_args_free(a: *MfArgs) void;
+pub extern fn zphp_mf_args_set_name(a: *MfArgs, i: i32, name: [*]const UChar, len: i32) void;
+pub extern fn zphp_mf_args_set_string(a: *MfArgs, i: i32, s: [*]const UChar, len: i32) void;
+pub extern fn zphp_mf_args_set_double(a: *MfArgs, i: i32, d: f64) void;
+pub extern fn zphp_mf_args_set_long(a: *MfArgs, i: i32, l: i32) void;
+pub extern fn zphp_mf_args_set_int64(a: *MfArgs, i: i32, l: i64) void;
+pub extern fn zphp_mf_args_set_date(a: *MfArgs, i: i32, d: f64) void;
+pub extern fn zphp_mf_format(f: *const UMessageFormat, a: *MfArgs, count: i32, status: *UErrorCode) *UStr;
+pub extern fn zphp_mf_parse(f: *const UMessageFormat, src: [*]const UChar, len: i32, count: *i32, status: *UErrorCode) ?*Formattable;
+pub extern fn zphp_mf_results_free(r: *Formattable) void;
+pub extern fn zphp_mf_result_type(r: *const Formattable, i: i32) i32;
+pub extern fn zphp_mf_result_date(r: *const Formattable, i: i32) f64;
+pub extern fn zphp_mf_result_double(r: *const Formattable, i: i32) f64;
+pub extern fn zphp_mf_result_long(r: *const Formattable, i: i32) i32;
+pub extern fn zphp_mf_result_int64(r: *const Formattable, i: i32) i64;
+pub extern fn zphp_mf_result_string(r: *const Formattable, i: i32) *UStr;
+
+// list and number range formats
+pub const ListFormatter = opaque {};
+pub const RangeFormatter = opaque {};
+pub extern fn zphp_listfmt_create(locale: [*:0]const u8, t: i32, width: i32, status: *UErrorCode) ?*ListFormatter;
+pub extern fn zphp_listfmt_delete(lf: *ListFormatter) void;
+pub extern fn zphp_listfmt_format(lf: *const ListFormatter, items: [*]const [*]const UChar, lens: [*]const i32, count: i32, status: *UErrorCode) *UStr;
+pub extern fn zphp_rangefmt_create(skeleton: [*]const u8, len: i32, locale: [*:0]const u8, collapse: i32, fallback: i32, status: *UErrorCode) ?*RangeFormatter;
+pub extern fn zphp_rangefmt_delete(f: *RangeFormatter) void;
+pub extern fn zphp_rangefmt_format(f: *const RangeFormatter, start_double: i32, start_d: f64, start_l: i64, end_double: i32, end_d: f64, end_l: i64, status: *UErrorCode) *UStr;
+
 // the code units of a UStr
 pub fn ustrSlice(s: *const UStr) []const UChar {
     var len: i32 = 0;

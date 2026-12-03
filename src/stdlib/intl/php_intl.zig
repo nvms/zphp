@@ -197,6 +197,25 @@ pub const Call = struct {
         return self.zpp().strOrNull(self.base + i, self.paramName(self.base + i));
     }
 
+    // Z_PARAM_PATH
+    pub fn path(self: Call, i: usize) RuntimeError![]const u8 {
+        return self.zpp().path(self.base + i, self.paramName(self.base + i));
+    }
+
+    // Z_PARAM_PATH_OR_NULL
+    pub fn pathOrNull(self: Call, i: usize) RuntimeError!?[]const u8 {
+        const s = (try self.strOrNull(i)) orelse return null;
+        if (std.mem.indexOfScalar(u8, s, 0) != null) return self.zpp().valueError(self.base + i, self.paramName(self.base + i), "must not contain any null bytes");
+        return s;
+    }
+
+    // Z_PARAM_ARRAY
+    pub fn array(self: Call, i: usize) RuntimeError!*value_mod.PhpArray {
+        const v = self.arg(i);
+        if (v == .array) return v.array;
+        return self.zpp().typeError(self.base + i, self.paramName(self.base + i), "array");
+    }
+
     // Z_PARAM_OBJECT_OF_CLASS for a parameter after the object
     pub fn objectOf(self: Call, i: usize, class: []const u8) RuntimeError!*PhpObject {
         return self.zpp().object(self.base + i, self.paramName(self.base + i), class);
@@ -373,7 +392,8 @@ pub const entries = [_]Entry{
 } ++ @import("calendar_methods.zig").entries ++
     @import("gregoriancalendar_methods.zig").entries ++
     @import("timezone_methods.zig").entries ++
-    @import("dateformat.zig").entries;
+    @import("dateformat.zig").entries ++
+    @import("collator.zig").entries;
 
 // ---------------------------------------------------------------- registration
 
@@ -399,6 +419,7 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try @import("calendar_class.zig").register(vm, a);
     try @import("dateformat_class.zig").register(vm, a);
     try @import("datepatterngenerator.zig").register(vm, a);
+    try @import("collator_class.zig").register(vm, a);
 }
 
 // the objects a script never let go of, when the vm goes
@@ -411,6 +432,7 @@ pub fn cleanupResources(objects: std.ArrayListUnmanaged(*PhpObject)) void {
             .date_formatter => _ = @import("dateformat_class.zig").cleanup(obj),
             .intl_date_pattern_generator => _ = @import("datepatterngenerator.zig").cleanup(obj),
             .intl_iterator => _ = @import("common_enum.zig").cleanup(obj),
+            .collator => _ = @import("collator_class.zig").cleanup(obj),
             else => {},
         }
     }

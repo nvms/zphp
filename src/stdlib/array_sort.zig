@@ -189,7 +189,7 @@ fn compareLeft(a: []const u8, ap: *usize, b: []const u8, bp: *usize) i32 {
 }
 
 // zval_get_double: an object without a numeric cast warns and counts as 1
-fn toDouble(ctx: *NativeContext, v: Value) RuntimeError!f64 {
+pub fn toDouble(ctx: *NativeContext, v: Value) RuntimeError!f64 {
     return switch (v) {
         .array => |arr| if (arr.entries.items.len > 0) 1.0 else 0.0,
         .object => |o| {
