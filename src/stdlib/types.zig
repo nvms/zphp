@@ -804,6 +804,8 @@ fn method_exists(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     // a class named by string is looked up first, autoloading it, as
     // zend_lookup_class does; its ancestors are loaded with it
     if (args[0] == .string and !ctx.vm.classes.contains(current.?)) try ctx.vm.tryAutoload(current.?);
+    // the object's get_method handler: a PDO handle's driver methods
+    if (args[0] == .object and @import("pdo/pdo.zig").driverMethodExists(args[0].object, method_name)) return NativeResult.scalar(.{ .bool = true });
     var buf: [256]u8 = undefined;
     var depth: usize = 0;
     while (current) |cn| {

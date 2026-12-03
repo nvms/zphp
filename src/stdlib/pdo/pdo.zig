@@ -291,6 +291,16 @@ pub fn register(vm: *VM, a: Allocator) !void {
     try vm.native_fns.put(a, "pdo_drivers", pdoDrivers);
 }
 
+// dbh_method_get: a constructed handle answers its driver's methods
+pub fn driverMethodExists(obj: *PhpObject, name: []const u8) bool {
+    const dbh = driver.dbhOf(obj) orelse return false;
+    if (dbh.driver != &sqlite_driver.pdo_sqlite_driver) return false;
+    for ([_][]const u8{ "sqliteCreateFunction", "sqliteCreateAggregate", "sqliteCreateCollation" }) |m| {
+        if (std.ascii.eqlIgnoreCase(m, name)) return true;
+    }
+    return false;
+}
+
 // the statement's own foreach iterator (pdo_stmt_iter_get), unless a
 // subclass has a getIterator() of its own
 pub const iterBegin = stmt_mod.iterBegin;
