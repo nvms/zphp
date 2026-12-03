@@ -27,11 +27,18 @@ fn createTransliterator(ctx: *NativeContext, call: Call, str_id: []const u8, dir
         return call.argumentError("ValueError", 2, "must be either Transliterator::FORWARD or Transliterator::REVERSE", .{});
     }
     const obj = try ctx.createObject(tc.class_name);
+    // zval_ptr_dtor(object) on every failure
+    if (try openById(ctx, obj, str_id, direction)) return obj;
+    ctx.vm.discardOrphan(.{ .object = obj });
+    return null;
+}
+
+fn openById(ctx: *NativeContext, obj: *PhpObject, str_id: []const u8, direction: i64) RuntimeError!bool {
     const to = try tc.fetchNoCheck(ctx.vm, obj);
     const ustr_id = (try intl_convert.utf8ToUtf16(ctx.allocator, str_id, &to.err.code)) orelse {
         intl_error.setCode(ctx.vm, null, to.err.code);
         try intl_error.setCustomMsg(ctx.vm, null, "String conversion of id to UTF-16 failed");
-        return null;
+        return false;
     };
     var parse_error: icu.UParseError = std.mem.zeroes(icu.UParseError);
     const utrans = icu.zphp_icu_utrans_openU(ustr_id.ptr, @intCast(ustr_id.len), @intCast(direction), null, -1, &parse_error, &to.err.code);
@@ -41,14 +48,14 @@ fn createTransliterator(ctx: *NativeContext, call: Call, str_id: []const u8, dir
         const msg = try std.fmt.allocPrint(ctx.allocator, "unable to open ICU transliterator with id \"{s}\"", .{cstr(str_id)});
         defer ctx.allocator.free(msg);
         try intl_error.setCustomMsg(ctx.vm, null, msg);
-        return null;
+        return false;
     }
     if (!try tc.objectConstruct(ctx, obj, utrans.?, &to.err.code) or icu.failure(to.err.code)) {
         intl_error.setCode(ctx.vm, null, to.err.code);
         try intl_error.setCustomMsg(ctx.vm, null, "internal constructor call failed");
-        return null;
+        return false;
     }
-    return obj;
+    return true;
 }
 
 // a %s of a C string stops at its first NUL
@@ -72,10 +79,16 @@ fn createFromRules(ctx: *NativeContext, args: []const Value) RuntimeError!Native
         return call.argumentError("ValueError", 2, "must be either Transliterator::FORWARD or Transliterator::REVERSE", .{});
     }
     const obj = try ctx.createObject(tc.class_name);
+    if (try openFromRules(ctx, obj, str_rules, direction)) return NativeResult.borrowed(.{ .object = obj });
+    ctx.vm.discardOrphan(.{ .object = obj });
+    return NativeResult.scalar(.null);
+}
+
+fn openFromRules(ctx: *NativeContext, obj: *PhpObject, str_rules: []const u8, direction: i64) RuntimeError!bool {
     const to = try tc.fetchNoCheck(ctx.vm, obj);
     const ustr_rules = (try intl_convert.utf8ToUtf16(ctx.allocator, str_rules, &to.err.code)) orelse {
         _ = try intl_data.methodCheckStatus(ctx.vm, &to.err, "String conversion of rules to UTF-16 failed");
-        return NativeResult.scalar(.null);
+        return false;
     };
     // "RulesTransPHP"
     const id = [_]u16{ 'R', 'u', 'l', 'e', 's', 'T', 'r', 'a', 'n', 's', 'P', 'H', 'P' };
@@ -89,11 +102,10 @@ fn createFromRules(ctx: *NativeContext, args: []const Value) RuntimeError!Native
         const msg = try std.fmt.allocPrint(ctx.allocator, "unable to create ICU transliterator from rules ({s})", .{pe});
         defer ctx.allocator.free(msg);
         try intl_error.errorsSetCustomMsg(ctx.vm, &to.err, msg);
-        return NativeResult.scalar(.null);
+        return false;
     }
     _ = try tc.objectConstruct(ctx, obj, utrans.?, &to.err.code);
-    if (!try intl_data.methodCheckStatus(ctx.vm, &to.err, "internal constructor call failed")) return NativeResult.scalar(.null);
-    return NativeResult.borrowed(.{ .object = obj });
+    return intl_data.methodCheckStatus(ctx.vm, &to.err, "internal constructor call failed");
 }
 
 fn createInverse(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
@@ -103,10 +115,12 @@ fn createInverse(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     const obj = try ctx.createObject(tc.class_name);
     const to = try tc.fetchNoCheck(ctx.vm, obj);
     const utrans = icu.zphp_icu_utrans_openInverse(to_orig.utrans.?, &to.err.code);
-    if (!try intl_data.methodCheckStatus(ctx.vm, &to.err, "could not create inverse ICU transliterator")) return NativeResult.scalar(.null);
-    _ = try tc.objectConstruct(ctx, obj, utrans.?, &to.err.code);
-    if (!try intl_data.methodCheckStatus(ctx.vm, &to.err, "internal constructor call failed")) return NativeResult.scalar(.null);
-    return NativeResult.borrowed(.{ .object = obj });
+    if (try intl_data.methodCheckStatus(ctx.vm, &to.err, "could not create inverse ICU transliterator")) {
+        _ = try tc.objectConstruct(ctx, obj, utrans.?, &to.err.code);
+        if (try intl_data.methodCheckStatus(ctx.vm, &to.err, "internal constructor call failed")) return NativeResult.borrowed(.{ .object = obj });
+    }
+    ctx.vm.discardOrphan(.{ .object = obj });
+    return NativeResult.scalar(.null);
 }
 
 fn listIDs(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
@@ -160,7 +174,10 @@ fn transliterate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
             };
             obj = tmp_object.?;
         } else obj = arg1_obj.?;
-    } else {
+    }
+    // the transliterator made from an id goes with the call
+    defer if (tmp_object) |t| ctx.vm.discardOrphan(.{ .object = t });
+    if (is_method) {
         obj = php_intl.thisObject(ctx).?;
         str = try call.str(0);
         if (call.has(1)) start = try call.long(1);
