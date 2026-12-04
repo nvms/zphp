@@ -600,7 +600,7 @@ fn getRelaxNG(ctx: *NativeContext, source: [:0]const u8, load: u8) RuntimeError!
             const valid_file = try validFilePath(ctx, source) orelse return null;
             parser = c.xmlRelaxNGNewParserCtxt(valid_file.ptr);
         },
-        else => parser = c.xmlRelaxNGNewMemParserCtxt(source.ptr, @intCast(source.len)),
+        else => parser = c.xmlRelaxNGNewMemParserCtxt(source.ptr, @bitCast(@as(u32, @truncate(source.len)))),
     }
     const pctx = parser orelse return null;
     const saved = libxml.sanitizeGlobals();
@@ -651,7 +651,8 @@ fn fromStringImpl(ctx: *NativeContext, a: []const Value, instance_ce: []const u8
     if (self) |obj| freeResources(try ensure(obj));
     if (source.len == 0) return mustNotBeEmpty(ctx, p, 0, "source");
     if (!validEncoding(encoding)) return p.valueError(1, "encoding", "must be a valid character encoding");
-    const len: c_int = std.math.cast(c_int, source.len) orelse std.math.maxInt(c_int);
+    // the size_t length narrowed to an int, as the C call takes it
+    const len: c_int = @bitCast(@as(u32, @truncate(source.len)));
     const inputbfr = c.xmlParserInputBufferCreateMem(source.ptr, len, c.XML_CHAR_ENCODING_NONE);
     if (inputbfr != null) {
         // the working directory is the document's base

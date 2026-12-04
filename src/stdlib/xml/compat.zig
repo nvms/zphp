@@ -318,7 +318,7 @@ pub fn parserCreate(encoding: ?[*:0]const u8, sep: ?[]const u8) ?*Parser {
 
 // XML_Parse
 pub fn parse(parser: *Parser, data: []const u8, is_final: bool) c_int {
-    const err = c.xmlParseChunk(parser.parser, data.ptr, @intCast(data.len), @intFromBool(is_final));
+    const err = c.xmlParseChunk(parser.parser, data.ptr, @bitCast(@as(u32, @truncate(data.len))), @intFromBool(is_final));
     if (err == 0) {
         const error_data = c.xmlCtxtGetLastError(parser.parser);
         return @intFromBool(error_data == null or error_data.*.level <= c.XML_ERR_WARNING);
@@ -452,7 +452,9 @@ pub fn getCurrentColumnNumber(parser: *Parser) c_int {
 
 pub fn getCurrentByteIndex(parser: *Parser) c_long {
     const input = parser.parser.input;
-    return @intCast(@as(u64, input.*.consumed) + (@intFromPtr(input.*.cur) - @intFromPtr(input.*.base)));
+    // narrowed to a long as the C expression is
+    const index: u64 = @as(u64, input.*.consumed) +% (@intFromPtr(input.*.cur) - @intFromPtr(input.*.base));
+    return if (@bitSizeOf(c_long) == 64) @bitCast(index) else @bitCast(@as(u32, @truncate(index)));
 }
 
 // XML_ParserFree
