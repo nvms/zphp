@@ -85,7 +85,7 @@ fn extFunctionPhp(ctxt_opt: ?*c.xmlXPathParserContext, nargs: c_int, mode: callb
     const ctxt = ctxt_opt orelse return;
     const vm = libxml.activeVm() orelse return callbacks.cleanArgumentStack(ctxt, @intCast(nargs));
     const i = extFetchIntern(ctxt) orelse return callbacks.cleanArgumentStack(ctxt, @intCast(nargs));
-    var ctx = vm.makeContext(null);
+    var ctx = vm.makeContext(libxml.activeFunction(vm));
     callbacks.callPhpNs(&ctx, &i.xpath.?.callbacks, ctxt, nargs, mode, i, proxyFactory) catch {};
 }
 
@@ -101,7 +101,7 @@ fn extFunctionTrampoline(ctxt_opt: ?*c.xmlXPathParserContext, nargs: c_int) call
     const ctxt = ctxt_opt orelse return;
     const vm = libxml.activeVm() orelse return callbacks.cleanArgumentStack(ctxt, @intCast(nargs));
     const i = extFetchIntern(ctxt) orelse return callbacks.cleanArgumentStack(ctxt, @intCast(nargs));
-    var ctx = vm.makeContext(null);
+    var ctx = vm.makeContext(libxml.activeFunction(vm));
     callbacks.callCustomNs(&ctx, &i.xpath.?.callbacks, ctxt, nargs, .nodeset_to_nodeset, i, proxyFactory) catch {};
 }
 

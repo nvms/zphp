@@ -10,6 +10,7 @@ const vm_mod = @import("../../runtime/vm.zig");
 const value_mod = @import("../../runtime/value.zig");
 const NativeResult = @import("../../runtime/native_result.zig").NativeResult;
 const filesystem = @import("../filesystem.zig");
+const open_basedir = @import("../open_basedir.zig");
 const user_streams = @import("../user_streams.zig");
 const platform = @import("../../platform.zig");
 const VM = vm_mod.VM;
@@ -775,8 +776,10 @@ const IoContext = struct {
     stream: *PhpObject,
 };
 
+// the context libxml's io and loader callbacks run in: the native that
+// called into libxml names their warnings and calls
 fn ioCtx(vm: *VM) NativeContext {
-    return vm.makeContext(null);
+    return vm.makeContext(activeFunction(vm));
 }
 
 fn hasPercentNul(s: []const u8) bool {
@@ -802,6 +805,8 @@ fn quietStatFails(vm: *VM, path: []const u8) bool {
         return false;
     }
     if (local.len == 0) return true;
+    // the plain wrapper's stat checks open_basedir quietly
+    if (!(open_basedir.check(vm, activeFunction(vm), local, false) catch false)) return true;
     _ = @import("../../sys.zig").stat(local) catch return true;
     return false;
 }
@@ -962,7 +967,7 @@ fn externalEntityLoader(vm: *VM, url: [*c]const u8, id: [*c]const u8, context: c
 }
 
 fn userEntityLoader(vm: *VM, callback: Value, url: [*c]const u8, id: [*c]const u8, context: c.xmlParserCtxtPtr) RuntimeError!c.xmlParserInputPtr {
-    var ctx = vm.makeContext(null);
+    var ctx = ioCtx(vm);
     const id_v = stringOrNull(vm, id) catch return error.OutOfMemory;
     defer vm.releaseValue(id_v);
     const url_v = stringOrNull(vm, url) catch return error.OutOfMemory;

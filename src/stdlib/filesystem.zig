@@ -1539,7 +1539,7 @@ fn isPlainPath(path: []const u8) bool {
 
 // php's php_check_open_basedir on a plain path, with its warning; true when
 // open_basedir refuses it
-pub fn basedirDenies(ctx: *NativeContext, comptime func: []const u8, path: []const u8) RuntimeError!bool {
+pub fn basedirDenies(ctx: *NativeContext, func: []const u8, path: []const u8) RuntimeError!bool {
     if (open_basedir.setting(ctx.vm) == null or !isPlainPath(path)) return false;
     return !try open_basedir.allows(ctx.vm, func, path);
 }
@@ -3149,7 +3149,7 @@ fn openWithWrapper(ctx: *NativeContext, args: []const Value) RuntimeError!Native
         }
         const payload = parseDataUri(ctx.allocator, path) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = "RFC2397" }, "Failed to open stream: {s}", .{ dataUriErrorText(err) });
+            try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = "RFC2397" }, "Failed to open stream: {s}", .{dataUriErrorText(err)});
             return NativeResult.scalar(.{ .bool = false });
         };
         const obj = try ctx.createResource("FileHandle");
@@ -3371,10 +3371,12 @@ fn openPlainStream(ctx: *NativeContext, path: []const u8, mode: []const u8) Runt
     const is_memory_stream = std.mem.startsWith(u8, path, "php://temp") or std.mem.startsWith(u8, path, "php://memory");
     // a plain file opens in one of php's fopen modes
     if (!is_memory_stream and (mode.len == 0 or std.mem.indexOfScalar(u8, "rwaxc", mode[0]) == null)) {
-        try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.plainfile }, "Failed to open stream: `{s}' is not a valid mode for fopen", .{ mode });
+        try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.plainfile }, "Failed to open stream: `{s}' is not a valid mode for fopen", .{mode});
         return NativeResult.scalar(.{ .bool = false });
     }
-    if (!is_memory_stream and try basedirDenies(ctx, "fopen", localPath(path) orelse path)) {
+    // the running function names the restriction (an extension opening a
+    // stream for its own work, libxml's io)
+    if (!is_memory_stream and try basedirDenies(ctx, ctx.call_name orelse "fopen", localPath(path) orelse path)) {
         try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.plainfile }, "Failed to open stream: Operation not permitted", .{});
         return NativeResult.scalar(.{ .bool = false });
     }
@@ -3402,10 +3404,10 @@ fn openPlainStream(ctx: *NativeContext, path: []const u8, mode: []const u8) Runt
         return NativeResult.borrowed(.{ .resource = obj });
     }
     const file = openWithMode(path, mode) catch |err| {
-            const reason = errorText(err);
-            try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.plainfile }, "Failed to open stream: {s}", .{reason});
-            return NativeResult.scalar(.{ .bool = false });
-        };
+        const reason = errorText(err);
+        try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.plainfile }, "Failed to open stream: {s}", .{reason});
+        return NativeResult.scalar(.{ .bool = false });
+    };
 
     const obj = try ctx.createResource("FileHandle");
     try obj.set(ctx.allocator, "__fd", .{ .int = platform.fdFromFile(file) });
@@ -3458,7 +3460,7 @@ fn openFdStream(ctx: *NativeContext, path: []const u8, mode: []const u8) Runtime
     }
     const limit: i64 = if (std.posix.getrlimit(.NOFILE)) |lim| @intCast(@min(lim.cur, std.math.maxInt(c_int))) else |_| 1024;
     if (number < 0 or number >= limit) {
-        try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.php_wrapper }, "Failed to open stream: The file descriptors must be non-negative numbers smaller than {d}", .{ limit });
+        try se.raise(ctx, .{ .code = .OpenFailed, .wrapper = se.php_wrapper }, "Failed to open stream: The file descriptors must be non-negative numbers smaller than {d}", .{limit});
         return NativeResult.scalar(.{ .bool = false });
     }
     const fd: i64 = if (number <= 2) number else blk: {
@@ -5391,7 +5393,7 @@ fn dupCloexec(fd: std.posix.fd_t) !std.posix.fd_t {
     return @intCast(try sys.fcntl(fd, std.c.F.DUPFD_CLOEXEC, 0));
 }
 
-fn procChildDup(src:std.posix.fd_t, target: std.posix.fd_t, err_fd: std.posix.fd_t) void {
+fn procChildDup(src: std.posix.fd_t, target: std.posix.fd_t, err_fd: std.posix.fd_t) void {
     sys.dup2(src, target) catch |e| procChildFail(err_fd, e);
 }
 
@@ -5857,7 +5859,7 @@ fn cacheProcTerm(ctx: *NativeContext, proc: *PhpObject, status: u32, reaper: enu
         proc.set(ctx.allocator, "__exit", .{ .int = -1 }) catch {};
         proc.set(ctx.allocator, "__close_status", .{ .int = if (reaper == .close) @intCast(status) else -1 }) catch {};
         if (PosixW.IFSIGNALED(status)) {
-            proc.set(ctx.allocator, "__termsig", .{ .int = @intFromEnum(PosixW.TERMSIG(status)) }) catch {};
+            proc.set(ctx.allocator, "__termsig", .{ .int = @backingInt(PosixW.TERMSIG(status)) }) catch {};
             proc.set(ctx.allocator, "__signaled", .{ .bool = true }) catch {};
         }
     }
@@ -5933,7 +5935,7 @@ const c_kill = kill;
 fn native_proc_terminate(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     const proc = try processArg(ctx, args, "proc_terminate");
     // the signal narrows as C's int parameter does, as in php
-    const sig: c_int = if (args.len >= 2 and args[1] == .int) @truncate(args[1].int) else @intFromEnum(std.posix.SIG.TERM);
+    const sig: c_int = if (args.len >= 2 and args[1] == .int) @truncate(args[1].int) else @backingInt(std.posix.SIG.TERM);
     if (ctx.vm.lookupProcChild(proc)) |pc| {
         // a child always has a positive pid: never let 0 or -1 through to
         // kill(), which would signal the process group or every process
