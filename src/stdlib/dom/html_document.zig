@@ -327,7 +327,10 @@ fn decodeEncodeFastPath(st: *ParseState, buf_ref_ref: *[*]const u8, buf_end: [*]
         var buf: [4]u8 = undefined;
         var buf_ptr: [*c]u8 = &buf;
         const codepoint = lx.lxb_encoding_decode_utf_8_single(&dec.decode, &buf_ref, buf_end);
-        if (lx.lxb_encoding_encode_utf_8_single(&dec.encode, &buf_ptr, @as([*c]u8, &buf) + 4, codepoint) > 4) {
+        // c compares the int8_t result against sizeof, so an error (negative)
+        // counts as too big too
+        const written = lx.lxb_encoding_encode_utf_8_single(&dec.encode, &buf_ptr, @as([*c]u8, &buf) + 4, codepoint);
+        if (written < 0 or written > 4) {
             @memcpy(buf[0..3], replacement_bytes);
             buf_ptr = @as([*c]u8, &buf) + 3;
         }

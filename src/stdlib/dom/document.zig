@@ -1217,7 +1217,7 @@ fn registerNodeClassAs(ctx: *NativeContext, a: []const Value, modern: bool) Runt
     const vm = ctx.vm;
     if (vm.classes.get(base)) |def| if (def.is_abstract) return p.valueError(0, "baseClass", "must not be an abstract class");
     if (!vm.isInstanceOf(base, node_ce)) {
-        return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #1 ($baseClass) must be a class name derived from {s}, {s} given", .{ dom.label(ctx), node_ce, base });
+        return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #1 ($baseClass) must be a class name derived from {s}, \"{s}\" given", .{ dom.label(ctx), node_ce, base });
     }
     if (ce == null or vm.isInstanceOf(ce.?, base)) {
         if (ce) |cls| if (vm.classes.get(cls)) |def| if (def.is_abstract) return p.valueError(1, "extendedClass", "must not be an abstract class");

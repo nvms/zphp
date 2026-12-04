@@ -58,7 +58,6 @@ fn htmlFragmentSerialize(ctx: *NativeContext, obj: *DomObject, node: *c.xmlNode)
     }
     try dom.takeStackOverflow(ctx, dom.normalize_overflow_msg);
     if (status < 0) {
-        out.deinit(allocator);
         if (ctx.vm.pending_exception == null) try dom.throwErrorMsg(ctx, .syntax, "The resulting XML serialization is not well-formed", true);
         return error.RuntimeError;
     }

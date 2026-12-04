@@ -74,3 +74,24 @@ try {
 } catch (Dom\DOMException $e) {
     echo get_class($e), ': ', $e->getMessage(), "\n";
 }
+
+// innerHTML of an xml element must serialize well-formed
+$xml = Dom\XMLDocument::createFromString('<root><x/></root>');
+$xml->documentElement->firstChild->setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:a', '');
+try {
+    var_dump($xml->documentElement->innerHTML);
+} catch (DOMException $e) {
+    echo $e->getMessage(), "\n";
+}
+
+// a utf-8 sequence cut off at the parser's 4096 byte chunk boundary
+foreach ([str_repeat('A', 4095) . "\xf0\x90" . str_repeat('B', 10), str_repeat('A', 4095) . "\xf0\x90"] as $str) {
+    $doc = Dom\HTMLDocument::createFromString($str, LIBXML_NOERROR);
+    var_dump(strlen($doc->body->textContent), bin2hex(substr($doc->body->textContent, 4095, 4)));
+}
+
+try {
+    (new DOMDocument())->registerNodeClass('Dom\HTMLDocument', 'DOMDocument');
+} catch (TypeError $e) {
+    echo $e->getMessage(), "\n";
+}
