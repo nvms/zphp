@@ -873,6 +873,8 @@ fn openWrapper(vm: *VM, filename: [*:0]const u8, mode: []const u8, read_only: bo
         return null;
     };
     const v = opened orelse return null;
+    // PHP_STREAM_FLAG_NO_FCLOSE: fclose() can't take it from libxml
+    v.resource.set(vm.allocator, "__no_fclose", .{ .bool = true }) catch {};
     const io = allocator.create(IoContext) catch return null;
     v.resource.retain();
     io.* = .{ .vm = vm, .stream = v.resource };
