@@ -213,8 +213,10 @@ fn serializeNode(ctx: *const Context, start: ?*const c.xmlNode, bound: ?*const c
         } else {
             var up: *const c.xmlNode = node;
             while (true) {
-                up = up.parent;
-                if (up == bound) return;
+                // a detached node's bound is null, which is where the walk ends
+                const parent: ?*const c.xmlNode = up.parent;
+                if (parent == bound) return;
+                up = parent.?;
                 if (up.type == c.XML_ELEMENT_NODE) try serializeElementEnd(ctx, up);
                 if (up.next != null) break;
             }

@@ -380,10 +380,10 @@ fn validateToken(ctx: *NativeContext, s: []const u8) RuntimeError!bool {
 }
 
 fn validateTokensVarargs(ctx: *NativeContext, a: []const Value) RuntimeError!bool {
-    const p = dom.args(ctx, a);
     for (a, 0..) |v, idx| {
         if (v != .string) {
-            return p.typeError(idx, "tokens", "string");
+            // variadic args have no name in zend_wrong_parameter_type_error
+            return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #{d} must be of type string, {s} given", .{ dom.label(ctx), idx + 1, @import("../types.zig").phpTypeName(v) });
         }
         if (std.mem.indexOfScalar(u8, v.string.bytes(), 0) != null) {
             return dom.throwFmt(ctx, "ValueError", "{s}(): Argument #{d} must not contain any null bytes", .{ dom.label(ctx), idx + 1 });

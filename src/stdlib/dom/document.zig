@@ -89,7 +89,11 @@ pub fn versionRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
 
 pub fn versionWrite(ctx: *NativeContext, i: *DomObject, newval: Value) RuntimeError!void {
     const docp = try docOf(ctx, i);
-    const z = try dom.zstr(ctx, if (newval == .string) newval.string.bytes() else "");
+    const s = if (newval == .string) newval.string.bytes() else "";
+    if (dom.followSpecIntern(i) and !std.mem.eql(u8, s, "1.0") and !std.mem.eql(u8, s, "1.1")) {
+        return dom.throwFmt(ctx, "ValueError", "Invalid XML version", .{});
+    }
+    const z = try dom.zstr(ctx, s);
     if (docp.version != null) c.xmlFree.?(@ptrCast(@constCast(docp.version)));
     docp.version = c.xmlStrdup(z.ptr);
 }
@@ -107,7 +111,7 @@ fn boolProp(comptime field: []const u8) type {
 
 pub fn documentUriRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const docp = try docOf(ctx, i);
-    if (docp.URL == null) return .null;
+    if (docp.URL == null) return if (dom.followSpecIntern(i)) dom.ownedString(ctx, "about:blank") else .null;
     return dom.ownedString(ctx, span(docp.URL));
 }
 

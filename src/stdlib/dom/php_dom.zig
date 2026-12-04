@@ -441,8 +441,9 @@ pub fn matchQualifiedNameAccordingToSpec(qname: []const u8, nodep: *const c.xmlN
 
 fn matchQualifiedNameForTagNameEquality(local: []const u8, local_lower: []const u8, nodep: *const c.xmlNode, match_qname: bool) bool {
     if (!match_qname) return std.mem.eql(u8, span(nodep.name), local);
-    _ = local_lower;
-    return matchQualifiedNameAccordingToSpec(local, nodep);
+    const doc: *c.xmlDoc = nodep.doc;
+    const use_lower = doc.type == c.XML_HTML_DOCUMENT_NODE and nsc.isFast(nodep, nsc.html_token);
+    return matchQualifiedNameAccordingToSpec(if (use_lower) local_lower else local, nodep);
 }
 
 // dom_get_elements_by_tag_name_ns_raw
