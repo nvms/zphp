@@ -3,6 +3,7 @@
 // any file is opened
 $dir = sys_get_temp_dir() . '/zphp_xw_uri_' . getmypid();
 mkdir($dir);
+$cwd = getcwd();
 chdir($dir);
 foreach (["a\0b", ''] as $uri) {
     foreach ([fn() => xmlwriter_open_uri($uri), fn() => (new XMLWriter())->openUri($uri), fn() => XMLWriter::toUri($uri)] as $f) {
@@ -14,4 +15,6 @@ foreach (["a\0b", ''] as $uri) {
     }
 }
 var_dump(scandir($dir));
+// windows can't remove the working directory
+chdir($cwd);
 rmdir($dir);
