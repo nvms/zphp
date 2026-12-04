@@ -1034,6 +1034,7 @@ fn requireShare(ctx: *NativeContext, args: []const Value, name: []const u8) Runt
         if (getShareState(args[0].object)) |state| return state;
     }
     const msg = try std.fmt.allocPrint(ctx.allocator, "{s}(): Argument #1 ($share_handle) must be of type CurlShareHandle", .{name});
+    defer ctx.allocator.free(msg);
     try ctx.vm.setPendingException("TypeError", msg);
     return error.RuntimeError;
 }

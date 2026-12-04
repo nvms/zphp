@@ -110,14 +110,15 @@ fn native_hex2bin(ctx: *NativeContext, args: []const Value) RuntimeError!NativeR
     ensureInit();
     if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
     const hex = args[0].string.bytes();
-    const ignore: ?[*:0]const u8 = if (args.len > 1 and args[1] == .string)
-        (try ctx.allocator.dupeSentinel(u8, args[1].string.bytes(), 0)).ptr
+    const ignore: ?[:0]u8 = if (args.len > 1 and args[1] == .string)
+        try ctx.allocator.dupeSentinel(u8, args[1].string.bytes(), 0)
     else
         null;
+    defer if (ignore) |z| ctx.allocator.free(z);
     const out = try ctx.allocator.alloc(u8, hex.len / 2 + 1);
     defer ctx.allocator.free(out);
     var out_len: usize = 0;
-    const rc = c.sodium_hex2bin(out.ptr, out.len, hex.ptr, hex.len, ignore, &out_len, null);
+    const rc = c.sodium_hex2bin(out.ptr, out.len, hex.ptr, hex.len, if (ignore) |z| z.ptr else null, &out_len, null);
     if (rc != 0) return NativeResult.scalar(.{ .bool = false });
     return try allocStr(ctx, out[0..out_len]);
 }
