@@ -70,8 +70,16 @@ fn xwOpenMemory(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult
     return NativeResult.scalar(.{ .bool = true });
 }
 
+// the "p" parameter php's open functions take: no NUL bytes, and not empty
+fn uriArg(ctx: *NativeContext, label: []const u8, args: []const Value) RuntimeError![]const u8 {
+    const p = @import("string_ports.zig").Args.init(ctx, label, args);
+    const uri = try p.path(0, "uri");
+    if (uri.len == 0) return p.valueError(0, "uri", "must not be empty");
+    return uri;
+}
+
 fn xwOpenURI(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
+    _ = try uriArg(ctx, "XMLWriter::openUri", args);
     const obj = getThis(ctx) orelse blk: {
         const o = try ctx.createObject("XMLWriter");
         break :blk o;
@@ -99,7 +107,11 @@ fn xwToMemory(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResult {
 }
 
 fn xwToUri(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.{ .bool = false });
+    return toUri(ctx, args, "XMLWriter::toUri");
+}
+
+fn toUri(ctx: *NativeContext, args: []const Value, label: []const u8) RuntimeError!NativeResult {
+    _ = try uriArg(ctx, label, args);
     const obj = try ctx.createObject("XMLWriter");
     const path_z = try dupZ(ctx, args[0].string.bytes());
     defer ctx.allocator.free(path_z);
@@ -462,7 +474,7 @@ fn procOpenMemory(ctx: *NativeContext, _: []const Value) RuntimeError!NativeResu
     return xwToMemory(ctx, &.{});
 }
 fn procOpenURI(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    return xwToUri(ctx, args);
+    return toUri(ctx, args, "xmlwriter_open_uri");
 }
 fn procOutputMemory(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     return procCall(ctx, args, "outputMemory");
