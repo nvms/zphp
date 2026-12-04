@@ -19090,8 +19090,8 @@ pub const VM = struct {
             .bool => |b| if (!b) return null,
             .object => |o| {
                 if (self.hasMethod(o.class_name, "offsetGet")) return null;
-                // a class with its own dimension handlers
-                if (self.classHook(o.class_name, "native_write_dimension") != null) return null;
+                // a class whose handlers answer every dimension (SimpleXMLElement)
+                if (self.nativeObjectOwner(o) != null) return null;
                 return try self.throwBadArrayAccess(o.class_name);
             },
             .generator => return try self.throwBadArrayAccess("Generator"),
