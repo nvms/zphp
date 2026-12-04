@@ -1428,6 +1428,8 @@ pub const NativeHandle = struct {
         // a constructed BcMath\Number (bcmath.zig): no pointer, the value is
         // its properties; the kind routes casts and comparisons to the class
         bcmath_number,
+        // an XMLParser's xml_parser state (xml/xml.zig)
+        xml_parser,
         _,
     };
 

@@ -66,6 +66,8 @@ pub fn isByRef(name: []const u8, index: usize) bool {
         .{ .name = "proc_open", .index = 2 },
         .{ .name = "pcntl_sigprocmask", .index = 2 },
         .{ .name = "ldap_get_option", .index = 2 },
+        .{ .name = "xml_parse_into_struct", .index = 2 },
+        .{ .name = "xml_parse_into_struct", .index = 3 },
         .{ .name = "str_replace", .index = 3 },
         .{ .name = "str_ireplace", .index = 3 },
         .{ .name = "preg_replace_callback_array", .index = 3 },
@@ -171,6 +173,7 @@ const by_ref_names = std.StaticStringMap(void).initComptime(.{
     .{"idn_to_ascii"},                    .{"idn_to_utf8"},             .{"grapheme_extract"},             .{"spoofchecker::issuspicious"},   .{"spoofchecker::areconfusable"},
     .{"spoofchecker::arebidiconfusable"}, .{"uconverter::toucallback"}, .{"uconverter::fromucallback"},    .{"openssl_x509_export"},          .{"openssl_pkcs12_export"},
     .{"openssl_pkcs12_read"},             .{"openssl_csr_export"},      .{"openssl_csr_new"},              .{"openssl_pkcs7_read"},           .{"openssl_cms_read"},
+    .{"xml_parse_into_struct"},
 });
 
 pub fn hasByRefParams(name: []const u8) bool {
