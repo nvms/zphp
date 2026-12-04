@@ -202,7 +202,6 @@ const c_import_specs = [_]CImport{
     .{ .name = "c_tls", .pkgs = &.{"openssl"} },
     .{ .name = "c_sodium", .pkgs = &.{"libsodium"} },
     .{ .name = "c_xmlreader", .pkgs = &.{"libxml-2.0"} },
-    .{ .name = "c_xmlwriter", .pkgs = &.{"libxml-2.0"} },
 };
 
 const CImports = [c_import_specs.len]*std.Build.Module;

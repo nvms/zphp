@@ -21,3 +21,5 @@
 #include <libxml/xmlstring.h>
 #include <libxml/xmlmemory.h>
 #include <libxml/globals.h>
+#include <libxml/xmlwriter.h>
+#include <libxml/xmlreader.h>

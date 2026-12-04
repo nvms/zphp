@@ -3322,7 +3322,7 @@ pub const VM = struct {
         try @import("../stdlib/dom/php_dom.zig").register(vm, allocator);
         try @import("../stdlib/simplexml/simplexml.zig").register(vm, allocator);
         try @import("../stdlib/xmlreader.zig").register(vm, allocator);
-        try @import("../stdlib/xmlwriter.zig").register(vm, allocator);
+        try @import("../stdlib/xmlwriter/php_xmlwriter.zig").register(vm, allocator);
         try @import("../stdlib/xml/xml.zig").register(vm, allocator);
         try @import("../stdlib/intl/php_intl.zig").register(vm, allocator);
         try @import("../stdlib/gmp.zig").register(vm, allocator);
@@ -4362,7 +4362,7 @@ pub const VM = struct {
         @import("../stdlib/dom/php_dom.zig").cleanupResources(self.objects);
         @import("../stdlib/simplexml/simplexml.zig").cleanupResources(self.objects);
         @import("../stdlib/xmlreader.zig").cleanupResources(self.objects);
-        @import("../stdlib/xmlwriter.zig").cleanupResources(self.objects);
+        @import("../stdlib/xmlwriter/php_xmlwriter.zig").cleanupResources(self.objects);
         @import("../stdlib/xml/xml.zig").cleanupResources(self.objects);
         @import("../stdlib/intl/php_intl.zig").cleanupResources(self.objects);
         @import("../stdlib/gmp.zig").cleanupResources(self.objects);
