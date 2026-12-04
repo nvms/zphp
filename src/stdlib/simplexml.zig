@@ -671,6 +671,7 @@ fn sxmlAddChild(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
     const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
     const node = getNodePtr(obj) orelse return NativeResult.scalar(.null);
     const doc = getDocPtr(obj) orelse return NativeResult.scalar(.null);
+    libxml.invalidateNodeListCacheFromDoc(node.doc);
     const content_z: ?[:0]const u8 = if (args.len > 1 and args[1] == .string) try dupZ(ctx, args[1].string.bytes()) else null;
     const ns_str: ?[]const u8 = if (args.len > 2 and args[2] == .string and args[2].string.bytes().len > 0) args[2].string.bytes() else null;
 
@@ -919,6 +920,7 @@ fn sxmlOffsetSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     if (args.len < 2) return NativeResult.scalar(.null);
     const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
     const node = getNodePtr(obj) orelse return NativeResult.scalar(.null);
+    libxml.invalidateNodeListCacheFromDoc(node.doc);
     // numeric offset: replace text content of the Nth same-named sibling
     if (args[0] == .int) {
         const idx = args[0].int;
@@ -967,6 +969,7 @@ fn sxmlSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 2 or args[0] != .string) return NativeResult.scalar(.null);
     const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
     const node = getNodePtr(obj) orelse return NativeResult.scalar(.null);
+    libxml.invalidateNodeListCacheFromDoc(node.doc);
     const new_text: []const u8 = switch (args[1]) {
         .string => |s| s.bytes(),
         .int => |i| blk: {
@@ -997,9 +1000,32 @@ fn sxmlSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
 }
 
 fn sxmlOffsetUnset(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .string) return NativeResult.scalar(.null);
+    if (args.len < 1) return NativeResult.scalar(.null);
     const obj = getThis(ctx) orelse return NativeResult.scalar(.null);
     const node = getNodePtr(obj) orelse return NativeResult.scalar(.null);
+    // a dom node list over the same document sees the change
+    libxml.invalidateNodeListCacheFromDoc(node.doc);
+    // numeric offset: the Nth same-named sibling goes, as sxe_prop_dim_delete
+    // unlinks it (freed unless an object uses it)
+    if (args[0] == .int) {
+        const idx = args[0].int;
+        if (idx < 0 or node.name == null) return NativeResult.scalar(.null);
+        const self_name = node.name[0..cstrLen(node.name)];
+        var n: ?*c.xmlNode = if (node.parent != null) node.parent.*.children else node;
+        var found: i64 = 0;
+        while (n) |cn| : (n = cn.next) {
+            if (cn.type == c.XML_ELEMENT_NODE and cn.name != null and std.mem.eql(u8, cn.name[0..cstrLen(cn.name)], self_name)) {
+                if (found == idx) {
+                    c.xmlUnlinkNode(cn);
+                    if (cn._private == null) libxml.nodeFreeResource(cn);
+                    return NativeResult.scalar(.null);
+                }
+                found += 1;
+            }
+        }
+        return NativeResult.scalar(.null);
+    }
+    if (args[0] != .string) return NativeResult.scalar(.null);
     const name_z = try dupZ(ctx, args[0].string.bytes());
     if (c.xmlHasProp(node, @ptrCast(name_z.ptr))) |found| {
         const attr: *c.xmlNode = @ptrCast(found);
