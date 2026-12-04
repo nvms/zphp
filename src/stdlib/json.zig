@@ -294,14 +294,6 @@ const Encoder = struct {
             }
             return self.zval(obj.get("value"), options);
         };
-        if (std.mem.eql(u8, obj.class_name, "SimpleXMLElement")) {
-            // simplexml's json table: attributes under "@attributes",
-            // same-named children grouped
-            var nctx = vm.makeContext(null);
-            if (@import("simplexml.zig").elementToJsonValue(&nctx, obj) catch null) |built| {
-                return self.zval(built, options);
-            }
-        }
         if (std.mem.eql(u8, obj.class_name, "SplFixedArray")) {
             const data = obj.get("__data");
             if (data == .array) return self.zval(data, options);

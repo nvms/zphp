@@ -745,6 +745,12 @@ pub const OpCode = enum(u16) {
     // u32 n: turns the top n values over (the keys of a delayed read chain,
     // compileDelayedReadChain)
     reverse,
+    // u8 1 when the property name is on the stack: before the
+    // get_prop_coalesce(_dynamic), cast_bool and not of empty($o->p). an
+    // object whose class answers its properties itself (native_object_props)
+    // is asked has_property(check_empty) instead, as
+    // ZEND_ISSET_ISEMPTY_PROP_OBJ does, and those three are skipped
+    empty_prop_probe,
 
     // the far form of an opcode whose distance may go to Chunk.far
     pub fn farForm(self: OpCode) ?OpCode {
@@ -913,7 +919,7 @@ pub const OpCode = enum(u16) {
             .static_prop_bind_ref_source => 6,
             .yield_ref => 5,
             .arg_guard_static_prop => 9,
-            .check_rw_container, .append_incdec => 3,
+            .check_rw_container, .append_incdec, .empty_prop_probe => 3,
             .defer_class_const => 6,
             .static_call => 7,
             .less_local_local_jif => 8,

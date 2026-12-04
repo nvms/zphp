@@ -731,6 +731,10 @@ pub const NativeProp = struct {
     };
 };
 
+// the fetch type a class's own read_property gets (BP_VAR_R, BP_VAR_W,
+// BP_VAR_IS), passed to "__prop_read" as an int
+pub const PropFetch = enum(u8) { r = 0, w = 1, is = 2 };
+
 pub const StreamWrapperEntry = struct {
     // the user class, null for a builtin wrapper
     class: ?[]const u8 = null,
@@ -860,6 +864,13 @@ pub const ClassDef = struct {
     // "__prop_get" and "__prop_isset", writes "__prop_set" once the vm has
     // checked the property is writable and coerced the value to its type
     native_props: ?*const fn (*PhpObject, []const u8) ?NativeProp = null,
+    // php's read, write, has, unset and get_property_ptr_ptr handlers of a
+    // class that answers every property name itself (SimpleXMLElement): the
+    // vm routes each access as it routes a magic method's, to the class's
+    // hidden natives "__prop_read" (name, PropFetch), "__prop_write" (name,
+    // value), "__prop_has" (name, check_empty), "__prop_unset" (name) and
+    // "__prop_ptr" (name: the value a write fetch makes, or null)
+    native_object_props: bool = false,
     // set when any property-hook method ($hook_get/$hook_set) is registered on
     // this class. lets hasPropHook skip the per-access bufPrint + method lookup
     // for the >99% of classes that declare no hooks (PHP 8.4 feature). does not
@@ -1848,6 +1859,8 @@ pub const VM = struct {
     // it for `$obj[]`, which it passes as a null offset; SplFixedArray
     // refuses the append where it would refuse `$obj[null]` otherwise
     dim_append_depth: usize = std.math.maxInt(usize),
+    // a native_read_dimension hook runs for a write fetch (BP_VAR_W)
+    dim_fetch_w: bool = false,
     last_error_type: i64 = 0,
     last_error_message: []const u8 = "",
     last_error_file: []const u8 = "",
@@ -3307,7 +3320,7 @@ pub const VM = struct {
         try @import("../stdlib/random.zig").register(vm, allocator);
         try @import("../stdlib/libxml/libxml.zig").register(vm, allocator);
         try @import("../stdlib/dom/php_dom.zig").register(vm, allocator);
-        try @import("../stdlib/simplexml.zig").register(vm, allocator);
+        try @import("../stdlib/simplexml/simplexml.zig").register(vm, allocator);
         try @import("../stdlib/xmlreader.zig").register(vm, allocator);
         try @import("../stdlib/xmlwriter.zig").register(vm, allocator);
         try @import("../stdlib/xml_parser.zig").register(vm, allocator);
@@ -4347,7 +4360,7 @@ pub const VM = struct {
         @import("../stdlib/io_poll.zig").cleanupResources(self.objects);
         @import("../stdlib/filesystem.zig").cleanupHandles(self.objects);
         @import("../stdlib/dom/php_dom.zig").cleanupResources(self.objects);
-        @import("../stdlib/simplexml.zig").cleanupResources(self.objects);
+        @import("../stdlib/simplexml/simplexml.zig").cleanupResources(self.objects);
         @import("../stdlib/xmlreader.zig").cleanupResources(self.objects);
         @import("../stdlib/xmlwriter.zig").cleanupResources(self.objects);
         @import("../stdlib/intl/php_intl.zig").cleanupResources(self.objects);
@@ -7858,6 +7871,10 @@ pub const VM = struct {
                             if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
                             return error.RuntimeError;
                         };
+                    } else if (arr_val == .object and try self.nativeWriteDimension(arr_val.object, .undef, val)) {
+                        // the class's write_dimension with no offset
+                        if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                        if (self.pending_exception != null) return error.RuntimeError;
                     } else if (arr_val == .string) {
                         if (try self.throwBuiltinException("Error", "[] operator not supported for strings")) continue;
                         return error.RuntimeError;
@@ -8411,6 +8428,18 @@ pub const VM = struct {
                                 return error.RuntimeError;
                             },
                             .object => |o| {
+                                // the class's read_dimension(BP_VAR_UNSET)
+                                if (self.classHook(o.class_name, "native_read_dimension")) |hook| {
+                                    var ctx = self.makeContext(null);
+                                    const got = hook(&ctx, o, key, false) catch {
+                                        if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                                        return error.RuntimeError;
+                                    };
+                                    if (got) |v| {
+                                        self.push(v);
+                                        continue;
+                                    }
+                                }
                                 const msg = try std.fmt.allocPrint(self.allocator, "Cannot use object of type {s} as array", .{o.class_name});
                                 defer self.allocator.free(msg);
                                 if (try self.throwBuiltinException("Error", msg)) continue;
@@ -8469,6 +8498,8 @@ pub const VM = struct {
                         } else if (self.classHook(obj.class_name, "native_read_dimension")) |hook| {
                             // the class's read_dimension with no offset
                             var ctx = self.makeContext(null);
+                            self.dim_fetch_w = true;
+                            defer self.dim_fetch_w = false;
                             const got = hook(&ctx, obj, .undef, false) catch {
                                 if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
                                 return error.RuntimeError;
@@ -8552,6 +8583,8 @@ pub const VM = struct {
                             // the class's read_dimension for a write fetch
                             // (BP_VAR_W); no offset is .undef
                             var ctx = self.makeContext(null);
+                            self.dim_fetch_w = true;
+                            defer self.dim_fetch_w = false;
                             const got = hook(&ctx, obj, if (append) .undef else key, false) catch {
                                 if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
                                 return error.RuntimeError;
@@ -8693,6 +8726,22 @@ pub const VM = struct {
                             return error.RuntimeError;
                         };
                         try self.pushOverloadedElement(arr_val.object, result) orelse continue;
+                    } else if (arr_val == .object and self.classHook(arr_val.object.class_name, "native_read_dimension") != null) {
+                        // the class's read_dimension(BP_VAR_W)
+                        var ctx = self.makeContext(null);
+                        self.dim_fetch_w = true;
+                        const got = self.classHook(arr_val.object.class_name, "native_read_dimension").?(&ctx, arr_val.object, key, false) catch {
+                            self.dim_fetch_w = false;
+                            if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                            return error.RuntimeError;
+                        };
+                        self.dim_fetch_w = false;
+                        if (got) |v| {
+                            try self.pushOverloadedElement(arr_val.object, v) orelse continue;
+                        } else {
+                            if (try self.throwBadArrayAccess(arr_val.object.class_name)) continue;
+                            return error.RuntimeError;
+                        }
                     } else if (arr_val == .string) {
                         // descending through a string offset as a container,
                         // or iterating one by reference
@@ -8744,6 +8793,33 @@ pub const VM = struct {
                         return error.RuntimeError;
                     };
                     obj = obj.storage();
+                    if (self.nativeObjectOwner(obj)) |owner| {
+                        // the class's own write fetch of the property, then
+                        // the dimension write on what it gives
+                        const fetched = (implicit_call: {
+                            const handlers_before = self.handler_count;
+                            break :implicit_call self.nativeObjectFetchW(obj, owner, pname) catch {
+                                if (self.resumeAfterThrow(base_frame, handlers_before)) continue;
+                                return error.RuntimeError;
+                            };
+                        });
+                        VM.retainValue(fetched);
+                        defer self.releaseValue(fetched);
+                        if (fetched == .object and self.hasMethod(fetched.object.class_name, "offsetSet")) {
+                            _ = self.callMethod(fetched.object, "offsetSet", &.{ inner_key, v }) catch {
+                                if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                                return error.RuntimeError;
+                            };
+                        } else if (fetched == .object and try self.nativeWriteDimension(fetched.object, inner_key, v)) {
+                            if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                            if (self.pending_exception != null) return error.RuntimeError;
+                        } else if (try self.refuseDimWrite(fetched)) |handled| {
+                            if (handled) continue;
+                            return error.RuntimeError;
+                        }
+                        self.push(v);
+                        continue;
+                    }
                     if (inner_key == .resource or inner_key == .null) self.warnOffsetKey(inner_key) catch if (try self.resumeRaised()) continue;
                     const ik = Value.toArrayKey(inner_key);
                     // Hook reads must precede vivification/COW. A by-value hook
@@ -9000,6 +9076,42 @@ pub const VM = struct {
                         // ZEND_ASSIGN_DIM on the element offsetGet handed out
                         const into_array = existing == .array or existing == .null or (existing == .bool and !existing.bool);
                         if (into_array and (inner_key == .resource or inner_key == .float or inner_key == .null)) self.warnOffsetKey(inner_key) catch if (try self.resumeRaised()) continue;
+                    } else if (base == .object and self.classHook(base.object.class_name, "native_read_dimension") != null and self.classHook(base.object.class_name, "native_write_dimension") != null) {
+                        // the class's read_dimension(BP_VAR_W), then the
+                        // write on the element it gives
+                        retainValue(v);
+                        defer self.releaseValue(v);
+                        retainValue(inner_key);
+                        defer self.releaseValue(inner_key);
+                        retainValue(outer_key);
+                        defer self.releaseValue(outer_key);
+                        var ctx = self.makeContext(null);
+                        self.dim_fetch_w = true;
+                        const got = self.classHook(base.object.class_name, "native_read_dimension").?(&ctx, base.object, outer_key, false) catch {
+                            self.dim_fetch_w = false;
+                            if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                            return error.RuntimeError;
+                        };
+                        self.dim_fetch_w = false;
+                        const el = got orelse .null;
+                        retainValue(el);
+                        defer self.releaseValue(el);
+                        if (el == .object and self.hasMethod(el.object.class_name, "offsetSet")) {
+                            _ = self.callMethod(el.object, "offsetSet", &.{ inner_key, v }) catch {
+                                if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                                return error.RuntimeError;
+                            };
+                        } else if (el == .object and try self.nativeWriteDimension(el.object, inner_key, v)) {
+                            if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                            if (self.pending_exception != null) return error.RuntimeError;
+                        } else if (el == .object) {
+                            if (try self.throwBadArrayAccess(el.object.class_name)) continue;
+                            return error.RuntimeError;
+                        } else {
+                            if (try self.noticeIndirectOverloaded(base.object)) continue;
+                        }
+                        self.push(v);
+                        continue;
                     } else if (base == .string) {
                         if (self.throwWrongStringOffset(outer_key, "Cannot use string offset as an array") catch try self.resumeRaised()) continue;
                         return error.RuntimeError;
@@ -9703,6 +9815,22 @@ pub const VM = struct {
                         return error.RuntimeError;
                     }
                     const pw_obj = container.object;
+                    if (self.nativeObjectOwner(pw_obj)) |owner| {
+                        // the class's own write fetch: what it gives
+                        // replaces the container, and the get_prop after
+                        // this is skipped
+                        const fetched = (implicit_call: {
+                            const handlers_before = self.handler_count;
+                            break :implicit_call self.nativeObjectFetchW(pw_obj, owner, prop_name) catch {
+                                if (self.resumeAfterThrow(base_frame, handlers_before)) continue;
+                                return error.RuntimeError;
+                            };
+                        });
+                        _ = self.pop();
+                        self.push(fetched);
+                        self.currentFrame().ip += OpCode.get_prop.width();
+                        continue;
+                    }
                     if (pw_obj.lazy == null and !self.magicApplies(pw_obj, prop_name, .get)) {
                         const vr = self.findPropertyVisibility(pw_obj.class_name, prop_name);
                         if (vr.declared and self.propVisible(vr, prop_name, vr.visibility)) {
@@ -9781,6 +9909,27 @@ pub const VM = struct {
                         if (try self.throwBuiltinException("Error", msg)) continue;
                         return error.RuntimeError;
                     }
+                    if (hook_cell == null) if (self.nativeObjectOwner(eap_obj)) |owner| {
+                        const fetched = (implicit_call: {
+                            const handlers_before = self.handler_count;
+                            break :implicit_call self.nativeObjectFetchW(eap_obj, owner, prop_name) catch {
+                                if (self.resumeAfterThrow(base_frame, handlers_before)) continue;
+                                return error.RuntimeError;
+                            };
+                        });
+                        if (fetched == .object) {
+                            self.pushFetched(fetched);
+                            continue;
+                        }
+                        const msg = try std.fmt.allocPrint(self.allocator, "Indirect modification of overloaded property {s}::${s} has no effect", .{ eap_obj.class_name, prop_name });
+                        defer self.allocator.free(msg);
+                        self.raiseError(8, msg) catch if (try self.resumeRaised()) continue;
+                        const temp = if (fetched == .array) try self.shallowCloneCow(fetched.array) else try self.allocArray();
+                        self.stackRelease(fetched);
+                        self.pushFetched(.{ .array = temp });
+                        self.discardOrphan(.{ .array = temp });
+                        continue;
+                    };
                     // a property the scope can't reach, with __get: php's
                     // read_property(BP_VAR_W). a by-value __get hands back a
                     // copy, so the write is lost
@@ -14772,6 +14921,31 @@ pub const VM = struct {
                     }
                 },
 
+                .empty_prop_probe => {
+                    const dynamic = self.readByte() == 1;
+                    const container = self.stack[self.sp - @as(usize, if (dynamic) 2 else 1)];
+                    if (container != .object) continue;
+                    const owner = self.nativeObjectOwner(container.object) orelse continue;
+                    const frame_ep = self.currentFrame();
+                    const fetch_ip = frame_ep.ip;
+                    const fetch_width = if (dynamic) OpCode.get_prop_coalesce_dynamic.width() else OpCode.get_prop_coalesce.width();
+                    var name_hold: Value = .null;
+                    defer self.stackRelease(name_hold);
+                    const prop_name = if (dynamic) try self.popHeldName(&name_hold) else self.currentChunk().constants.items[std.mem.readInt(u16, frame_ep.chunk.code.items[fetch_ip + bytecode.op_bytes ..][0..2], .big)].string.bytes();
+                    const ep_obj = container.object;
+                    ep_obj.refcount +%= 1;
+                    defer self.objUnpin(ep_obj);
+                    const is_empty = (implicit_call: {
+                        const handlers_before = self.handler_count;
+                        break :implicit_call self.nativeObjectEmpty(ep_obj, owner, prop_name) catch {
+                            if (self.resumeAfterThrow(base_frame, handlers_before)) continue;
+                            return error.RuntimeError;
+                        };
+                    });
+                    _ = self.pop();
+                    self.push(.{ .bool = is_empty });
+                    self.currentFrame().ip = fetch_ip + fetch_width + OpCode.cast_bool.width() + OpCode.not.width();
+                },
                 .get_prop_coalesce, .get_prop_coalesce_dynamic => {
                     // non-throwing property read for `??` / `??=`. an
                     // uninitialized typed property reads as a null slot value,
@@ -17932,7 +18106,7 @@ pub const VM = struct {
             // was called from frame i's code, each other one by the native
             // outside it
             while (next_native < native_count and natives[next_native].depth == i + 1) : (next_native += 1) {
-                if (natives[next_native].label.len == 0) continue;
+                if (natives[next_native].label.len == 0 or isPropHandlerLabel(natives[next_native].label)) continue;
                 const outermost = next_native + 1 == native_count or natives[next_native + 1].depth != i + 1;
                 // a hidden frame's natives were called from its caller
                 var site_frame = i;
@@ -18011,13 +18185,19 @@ pub const VM = struct {
                 // a fiber's own natives below its first frame (the gc's
                 // gc_destructor_fiber) are still its frames
                 while (next_native < native_count and natives[next_native].depth == i) : (next_native += 1) {
-                    if (natives[next_native].label.len == 0) continue;
+                    if (natives[next_native].label.len == 0 or isPropHandlerLabel(natives[next_native].label)) continue;
                     try arr.append(self.allocator, .{ .array = try self.nativeTraceEntry(natives[next_native], null, true) });
                 }
                 break;
             }
         }
         return arr;
+    }
+
+    // a class's property handler natives (__prop_get and the rest) are php's
+    // object handlers, which no trace lists
+    fn isPropHandlerLabel(label: []const u8) bool {
+        return std.mem.indexOf(u8, label, "::__prop_") != null;
     }
 
     // what a trace shows as a frame's arguments: the ones the call passed, as
@@ -18904,6 +19084,8 @@ pub const VM = struct {
             .bool => |b| if (!b) return null,
             .object => |o| {
                 if (self.hasMethod(o.class_name, "offsetGet")) return null;
+                // a class with its own dimension handlers
+                if (self.classHook(o.class_name, "native_write_dimension") != null) return null;
                 return try self.throwBadArrayAccess(o.class_name);
             },
             .generator => return try self.throwBadArrayAccess("Generator"),
@@ -29392,6 +29574,7 @@ pub const VM = struct {
     fn coalesceMagic(self: *VM, obj: *PhpObject, name: []const u8, inaccessible: bool) RuntimeError!Value {
         // a class's own read_property answers a quiet read directly
         if (self.nativeProp(obj, name) != null) return self.callMagicProperty(obj, .get, name, .null);
+        if (self.nativeObjectOwner(obj)) |owner| return self.nativeObjectRead(obj, owner, name, .is);
         if (self.hasMethod(obj.class_name, "__isset")) {
             if (!self.magicGuarded(obj, name, .isset)) {
                 const present = try self.callMagicProperty(obj, .isset, name, .null);
@@ -34916,7 +35099,57 @@ pub const VM = struct {
         };
         if (self.splArrayAsProps(obj)) return true;
         if (self.nativeProp(obj, name) != null) return true;
+        if (self.nativeObjectOwner(obj) != null) return true;
         return self.hasMethod(obj.class_name, method) and !self.magicGuarded(obj, name, kind);
+    }
+
+    // the class (obj's or an ancestor) whose own handlers answer every
+    // property of obj (ClassDef.native_object_props)
+    pub fn nativeObjectOwner(self: *VM, obj: *PhpObject) ?[]const u8 {
+        var current: ?[]const u8 = obj.class_name;
+        var depth: usize = 0;
+        while (current) |cn| : (depth += 1) {
+            if (depth > 64) return null;
+            const def = self.classes.getPtr(cn) orelse return null;
+            if (def.native_object_props) return def.name;
+            current = def.parent;
+        }
+        return null;
+    }
+
+    // read_property with a fetch type
+    pub fn nativeObjectRead(self: *VM, obj: *PhpObject, owner: []const u8, name: []const u8, fetch: PropFetch) RuntimeError!Value {
+        const owned = try Value.String.create(self.allocator, name);
+        defer self.stackRelease(.{ .string = owned });
+        return self.callMethodAs(obj, "__prop_read", try self.nativePropMethod(owner, "__prop_read"), &.{ .{ .string = owned }, .{ .int = @intFromEnum(fetch) } });
+    }
+
+    // php's write fetch of a property (zend_fetch_property_address):
+    // get_property_ptr_ptr, and read_property(BP_VAR_W) when that has
+    // nothing to point at
+    pub fn nativeObjectFetchW(self: *VM, obj: *PhpObject, owner: []const u8, name: []const u8) RuntimeError!Value {
+        const owned = try Value.String.create(self.allocator, name);
+        defer self.stackRelease(.{ .string = owned });
+        const made = try self.callMethodAs(obj, "__prop_ptr", try self.nativePropMethod(owner, "__prop_ptr"), &.{.{ .string = owned }});
+        if (made != .null) return made;
+        return self.callMethodAs(obj, "__prop_read", try self.nativePropMethod(owner, "__prop_read"), &.{ .{ .string = owned }, .{ .int = @intFromEnum(PropFetch.w) } });
+    }
+
+    // has_property with check_empty: empty() asks the handler itself
+    pub fn nativeObjectEmpty(self: *VM, obj: *PhpObject, owner: []const u8, name: []const u8) RuntimeError!bool {
+        const owned = try Value.String.create(self.allocator, name);
+        defer self.stackRelease(.{ .string = owned });
+        const r = try self.callMethodAs(obj, "__prop_has", try self.nativePropMethod(owner, "__prop_has"), &.{ .{ .string = owned }, .{ .bool = true } });
+        return !r.isTruthy();
+    }
+
+    fn callNativeObjectProp(self: *VM, obj: *PhpObject, owner: []const u8, kind: MagicKind, name: Value, value: Value) RuntimeError!Value {
+        return switch (kind) {
+            .get => self.callMethodAs(obj, "__prop_read", try self.nativePropMethod(owner, "__prop_read"), &.{ name, .{ .int = @intFromEnum(PropFetch.r) } }),
+            .set => self.callMethodAs(obj, "__prop_write", try self.nativePropMethod(owner, "__prop_write"), &.{ name, value }),
+            .isset => self.callMethodAs(obj, "__prop_has", try self.nativePropMethod(owner, "__prop_has"), &.{ name, .{ .bool = false } }),
+            .unset => self.callMethodAs(obj, "__prop_unset", try self.nativePropMethod(owner, "__prop_unset"), &.{name}),
+        };
     }
 
     pub const NativePropOwner = struct { owner: []const u8, prop: NativeProp };
@@ -35020,6 +35253,7 @@ pub const VM = struct {
         const owned = try Value.String.create(self.allocator, name);
         defer self.stackRelease(.{ .string = owned });
         if (self.nativeProp(obj, name)) |np| return self.callNativeProp(obj, np, kind, .{ .string = owned }, value);
+        if (self.nativeObjectOwner(obj)) |owner| return self.callNativeObjectProp(obj, owner, kind, .{ .string = owned }, value);
         if (self.isSplArray(obj)) {
             if (self.splArrayAsProps(obj)) return self.splPropertyAsDimension(obj, kind, .{ .string = owned }, value);
             // php's std handlers behind ArrayObject's own: a property the

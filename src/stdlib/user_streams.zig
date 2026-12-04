@@ -87,7 +87,12 @@ fn createObject(ctx: *NativeContext, class: []const u8, context: ?*PhpObject) Ru
     const obj = try ctx.createObject(class);
     obj.retain();
     errdefer ctx.vm.releaseValue(.{ .object = obj });
-    if (!try filters.assignTypedProperty(ctx, obj, "context", if (context) |c| .{ .resource = c } else .null)) return error.RuntimeError;
+    const context_value: Value = if (context) |c| .{ .resource = c } else .null;
+    if (ctx.vm.nativeObjectOwner(obj) != null) {
+        // add_property_resource through the class's own write_property
+        _ = ctx.vm.callMagicProperty(obj, .set, "context", context_value) catch {};
+        if (ctx.vm.pending_exception != null) return error.RuntimeError;
+    } else if (!try filters.assignTypedProperty(ctx, obj, "context", context_value)) return error.RuntimeError;
     if (ctx.vm.hasMethod(class, "__construct")) {
         // called from the stream function: an ArgumentCountError names no
         // calling file and line

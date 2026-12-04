@@ -1260,6 +1260,10 @@ fn native_get_object_vars(ctx: *NativeContext, args: []const Value) RuntimeError
 pub fn getObjectVars(ctx: *NativeContext, object: *PhpObject) RuntimeError!*PhpArray {
     try ctx.vm.triggerLazyInit(object);
     const obj = object.storage();
+    // a class whose handlers answer every property: its get_properties table
+    if (ctx.vm.nativeObjectOwner(obj) != null) {
+        if (try object_properties.table(ctx.vm, obj, .array_cast)) |t| return t;
+    }
     var arr = try ctx.createArray();
     // php walks the property table as foreach does, keeping what the
     // caller's scope (bound closures included) may see; natives run inline,

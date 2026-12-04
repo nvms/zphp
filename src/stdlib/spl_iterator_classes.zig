@@ -12,6 +12,7 @@
 // as php reads EG(exception)
 
 const std = @import("std");
+const simplexml = @import("simplexml/simplexml.zig");
 const value_mod = @import("../runtime/value.zig");
 const Value = value_mod.Value;
 const PhpArray = value_mod.PhpArray;
@@ -420,6 +421,8 @@ const ObjIter = struct {
                     const have = slot(self.arr, self.base + 1);
                     if (have != .undef) return have;
                 }
+                // php_sxe_iterator_current_data: no element is NULL data
+                if (!cached and simplexml.iteratorExhausted(ctx.vm, o)) return .undef;
                 const r = try callOn(ctx, o, "current", &.{});
                 if (r == .undef) return .undef;
                 // the slot holds it either way, so the caller can borrow it
@@ -437,7 +440,11 @@ const ObjIter = struct {
 
     fn key(self: ObjIter, ctx: *NativeContext) RuntimeError!Value {
         switch (self.target()) {
-            .object => |o| return callOn(ctx, o, "key", &.{}),
+            .object => |o| {
+                // php_sxe_iterator_current_key: no element is a null key
+                if (!userIterated(ctx.vm, o.class_name) and simplexml.iteratorExhausted(ctx.vm, o)) return .null;
+                return callOn(ctx, o, "key", &.{});
+            },
             .generator => |g| {
                 try initGen(ctx, g);
                 if (pending(ctx)) return .undef;

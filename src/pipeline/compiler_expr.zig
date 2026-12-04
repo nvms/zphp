@@ -2075,7 +2075,25 @@ fn compileCallPlain(self: *Compiler, node: Ast.Node) Error!void {
                 try self.emitOp(.not);
                 return;
             }
-            if (arg.tag == .variable or arg.tag == .static_prop_access or arg.tag == .nullsafe_property_access or arg.tag == .property_access) {
+            if (arg.tag == .property_access) {
+                try compileCoalesceContainer(self, arg.data.lhs);
+                if (self.isDynamicProp(arg)) {
+                    try self.compileNode(arg.data.rhs);
+                    try self.emitOp(.empty_prop_probe);
+                    try self.emitByte(1);
+                    try self.emitOp(.get_prop_coalesce_dynamic);
+                } else {
+                    const name_idx = try self.addConstant(.{ .string = Value.String.borrowed(self.propName(arg)) });
+                    try self.emitOp(.empty_prop_probe);
+                    try self.emitByte(0);
+                    try self.emitOp(.get_prop_coalesce);
+                    try self.emitU16(name_idx);
+                }
+                try self.emitOp(.cast_bool);
+                try self.emitOp(.not);
+                return;
+            }
+            if (arg.tag == .variable or arg.tag == .static_prop_access or arg.tag == .nullsafe_property_access) {
                 try compileCoalesceFetch(self, args[0]);
                 try self.emitOp(.cast_bool);
                 try self.emitOp(.not);
