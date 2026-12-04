@@ -282,7 +282,7 @@ pub fn tryGetLong(ctx: *NativeContext, v: Value) RuntimeError!?i64 {
 
 // zend_dval_to_lval_safe: a float an int can't hold warns (and wraps), a
 // fractional one is deprecated
-fn dvalToLvalSafe(ctx: *NativeContext, d: f64) RuntimeError!i64 {
+pub fn dvalToLvalSafe(ctx: *NativeContext, d: f64) RuntimeError!i64 {
     var buf: [64]u8 = undefined;
     if (!Value.floatFitsInt(d)) {
         const shown: []const u8 = if (std.math.isNan(d)) "NAN" else if (std.math.isInf(d)) (if (d < 0) "-INF" else "INF") else @import("../formatted_print.zig").gcvt(d, -1, '.', 'E', &buf);
@@ -342,6 +342,11 @@ pub fn objectIterator(vm: *VM, obj: *PhpObject) ?*const ObjectIterator {
         // dom's php_dom_get_iterator shares the mechanism
         .{ "DOMNodeList", &@import("../dom/dom_iterators.zig").funcs },
         .{ "DOMNamedNodeMap", &@import("../dom/dom_iterators.zig").funcs },
+        .{ "Dom\\NodeList", &@import("../dom/dom_iterators.zig").funcs },
+        .{ "Dom\\NamedNodeMap", &@import("../dom/dom_iterators.zig").funcs },
+        .{ "Dom\\DtdNamedNodeMap", &@import("../dom/dom_iterators.zig").funcs },
+        .{ "Dom\\HTMLCollection", &@import("../dom/dom_iterators.zig").funcs },
+        .{ "Dom\\TokenList", &@import("../dom/token_list.zig").funcs },
     };
     for (providers) |p| {
         if (!vm.isInstanceOf(obj.class_name, p[0])) continue;

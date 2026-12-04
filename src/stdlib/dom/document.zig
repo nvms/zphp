@@ -96,10 +96,10 @@ pub fn versionWrite(ctx: *NativeContext, i: *DomObject, newval: Value) RuntimeEr
 
 fn boolProp(comptime field: []const u8) type {
     return struct {
-        fn read(_: *NativeContext, i: *DomObject) RuntimeError!Value {
+        pub fn read(_: *NativeContext, i: *DomObject) RuntimeError!Value {
             return .{ .bool = @field(dom.docPropsRO(i.nobj.document), field) };
         }
-        fn write(_: *NativeContext, i: *DomObject, newval: Value) RuntimeError!void {
+        pub fn write(_: *NativeContext, i: *DomObject, newval: Value) RuntimeError!void {
             if (i.nobj.document) |d| @field(dom.docProps(d), field) = newval.isTruthy();
         }
     };
@@ -154,6 +154,31 @@ pub fn createElement(ctx: *NativeContext, a: []const Value) RuntimeError!NativeR
     return dom.retObj(ctx, n, self.intern);
 }
 
+pub fn modernCreateElement(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const name_s = try dom.args(ctx, a).str(0, "localName");
+    const name = try validName(ctx, name_s);
+    const self = try docThis(ctx);
+    if (c.xmlValidateName(name.ptr, 0) != 0) {
+        try dom.throwError(ctx, .invalid_character, true);
+        return thrown();
+    }
+    var n: ?*c.xmlNode = null;
+    if (self.doc.type == c.XML_HTML_DOCUMENT_NODE) {
+        const mapper = dom.nsc.getNsMapper(self.intern);
+        const lower = try ctx.allocator.dupeSentinel(u8, std.mem.sliceTo(name_s, 0), 0);
+        defer ctx.allocator.free(lower);
+        _ = std.ascii.lowerString(lower, lower);
+        n = c.xmlNewDocRawNode(self.doc, dom.nsc.ensureHtmlNs(mapper), lower.ptr, null);
+    } else {
+        n = c.xmlNewDocNode(self.doc, null, name.ptr, null);
+    }
+    const nn = n orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return thrown();
+    };
+    return dom.retObj(ctx, nn, self.intern);
+}
+
 pub fn createDocumentFragment(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     try node.noArgs(ctx, a);
     const self = try docThis(ctx);
@@ -188,6 +213,16 @@ pub fn createCDATASection(ctx: *NativeContext, a: []const Value) RuntimeError!Na
     const s = try dom.args(ctx, a).str(0, "data");
     const value = try dom.zstr(ctx, s);
     const self = try docThis(ctx);
+    if (dom.followSpecIntern(self.intern)) {
+        if (self.doc.type == c.XML_HTML_DOCUMENT_NODE) {
+            try dom.throwErrorMsg(ctx, .not_supported, "This operation is not supported for HTML documents", true);
+            return thrown();
+        }
+        if (std.mem.indexOf(u8, s, "]]>") != null) {
+            try dom.throwErrorMsg(ctx, .invalid_character, "Invalid character sequence \"]]>\" in CDATA section", true);
+            return thrown();
+        }
+    }
     const n = c.xmlNewCDataBlock(self.doc, value.ptr, @intCast(@min(s.len, std.math.maxInt(c_int)))) orelse {
         try dom.throwError(ctx, .invalid_state, true);
         return thrown();
@@ -196,14 +231,27 @@ pub fn createCDATASection(ctx: *NativeContext, a: []const Value) RuntimeError!Na
 }
 
 pub fn createProcessingInstruction(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return createProcessingInstructionAs(ctx, a, false);
+}
+
+pub fn modernCreateProcessingInstruction(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return createProcessingInstructionAs(ctx, a, true);
+}
+
+fn createProcessingInstructionAs(ctx: *NativeContext, a: []const Value, modern: bool) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
     const name = try dom.zstr(ctx, try p.str(0, "target"));
-    const value: ?[:0]const u8 = if (p.has(1)) try dom.zstr(ctx, try p.str(1, "data")) else null;
+    const value_s: ?[]const u8 = if (p.has(1)) try p.str(1, "data") else null;
+    const value: ?[:0]const u8 = if (value_s) |v| try dom.zstr(ctx, v) else null;
     const self = try docThis(ctx);
     if (c.xmlValidateName(name.ptr, 0) != 0) {
         try dom.throwError(ctx, .invalid_character, dom.strictError(self.intern.nobj.document));
         return dom.false_result;
     }
+    if (modern) if (value_s) |v| if (std.mem.indexOf(u8, v, "?>") != null) {
+        try dom.throwErrorMsg(ctx, .invalid_character, "Invalid character sequence \"?>\" in processing instruction", true);
+        return thrown();
+    };
     const n = c.xmlNewDocPI(self.doc, name.ptr, if (value) |v| v.ptr else null) orelse {
         try dom.throwError(ctx, .invalid_state, true);
         return thrown();
@@ -218,7 +266,13 @@ pub fn createAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
         try dom.throwError(ctx, .invalid_character, dom.strictError(self.intern.nobj.document));
         return dom.false_result;
     }
-    const n = c.xmlNewDocProp(self.doc, name.ptr, null) orelse {
+    var lower: ?[:0]u8 = null;
+    defer if (lower) |l| ctx.allocator.free(l);
+    if (self.doc.type == c.XML_HTML_DOCUMENT_NODE and dom.followSpecIntern(self.intern)) {
+        lower = try ctx.allocator.dupeSentinel(u8, std.mem.sliceTo(name, 0), 0);
+        _ = std.ascii.lowerString(lower.?, lower.?);
+    }
+    const n = c.xmlNewDocProp(self.doc, if (lower) |l| l.ptr else name.ptr, null) orelse {
         try dom.throwError(ctx, .invalid_state, true);
         return thrown();
     };
@@ -253,7 +307,7 @@ pub fn importNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResu
     if (nodep.doc == self.doc) {
         retnodep = nodep;
     } else {
-        retnodep = dom.cloneNode(nodep, self.doc, recursive) orelse return dom.false_result;
+        retnodep = dom.cloneNode(null, nodep, self.doc, recursive) orelse return dom.false_result;
         if (retnodep.type == c.XML_ATTRIBUTE_NODE and nodep.ns != null and retnodep.ns == null) {
             const root = c.xmlDocGetRootElement(self.doc);
             var nsptr = c.xmlSearchNsByHref(self.doc, root, nodep.ns.*.href);
@@ -271,6 +325,64 @@ pub fn importNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResu
         }
     }
     return dom.retObj(ctx, retnodep, self.intern);
+}
+
+// dom_modern_document_import_node
+fn modernImportNodeAs(ctx: *NativeContext, a: []const Value, node_ce: []const u8) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const node_obj = try p.object(0, "node", node_ce);
+    const recursive = if (p.has(1)) try p.boolean(1, "deep", false) else false;
+    const self = try docThis(ctx);
+    const nodep = (try dom.getObj(ctx, node_obj)).node;
+    if (dom.isDocument(nodep)) {
+        try dom.throwError(ctx, .not_supported, true);
+        return thrown();
+    }
+    var retnodep: *c.xmlNode = nodep;
+    if (nodep.doc != self.doc) {
+        retnodep = dom.cloneNode(dom.nsc.getNsMapper(self.intern), nodep, self.doc, recursive) orelse {
+            try dom.throwError(ctx, .invalid_state, true);
+            return thrown();
+        };
+    }
+    return dom.retObj(ctx, retnodep, self.intern);
+}
+
+pub fn modernImportNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return modernImportNodeAs(ctx, a, "Dom\\Node");
+}
+
+pub fn importLegacyNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return modernImportNodeAs(ctx, a, "DOMNode");
+}
+
+pub fn modernCreateElementNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const uri = try p.strOrNull(0, "namespace");
+    const name_s = try p.str(1, "qualifiedName");
+    const self = try docThis(ctx);
+    var q: dom.QName = .{};
+    defer q.free();
+    const errorcode = dom.validateAndExtract(uri, try dom.zstr(ctx, name_s), &q);
+    if (errorcode != .none) {
+        try dom.throwError(ctx, errorcode, dom.strictError(self.intern.nobj.document));
+        return thrown();
+    }
+    const mapper = dom.nsc.getNsMapper(self.intern);
+    const ns = dom.nsc.getNs(mapper, q.pre(), uri);
+    // the local name interned when the dictionary can
+    var nodep: ?*c.xmlNode = null;
+    if (c.xmlDictLookup(self.doc.dict, q.localname, -1)) |interned| {
+        nodep = c.xmlNewDocNodeEatName(self.doc, ns, @constCast(interned), null);
+    } else {
+        nodep = c.xmlNewDocNodeEatName(self.doc, ns, q.localname, null);
+        q.localname = null;
+    }
+    const n = nodep orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return thrown();
+    };
+    return dom.retObj(ctx, n, self.intern);
 }
 
 pub fn createElementNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
@@ -313,10 +425,12 @@ pub fn createAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     const uri = try p.strOrNull(0, "namespace");
     const name_s = try p.str(1, "qualifiedName");
     const self = try docThis(ctx);
-    const root = c.xmlDocGetRootElement(self.doc) orelse {
+    const modern = dom.followSpecIntern(self.intern);
+    const root = c.xmlDocGetRootElement(self.doc);
+    if (root == null and !modern) {
         try dom.warn(ctx, "Document Missing Root Element", .{});
         return dom.false_result;
-    };
+    }
     const name = try dom.zstr(ctx, name_s);
     var q: dom.QName = .{};
     defer q.free();
@@ -324,13 +438,15 @@ pub fn createAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     var errorcode = dom.validateAndExtract(uri, name, &q);
     if (errorcode != .none) {
         // classic dom reports every failure the same way
-        errorcode = .namespace;
+        if (!modern) errorcode = .namespace;
     } else {
         nodep = @ptrCast(c.xmlNewDocProp(self.doc, q.localname, null) orelse {
             try dom.throwError(ctx, .invalid_state, true);
             return thrown();
         });
-        if (uri) |u| if (u.len > 0) {
+        if (uri) |u| if (u.len > 0 and modern) {
+            nodep.?.ns = dom.nsc.getNs(dom.nsc.getNsMapper(self.intern), q.pre(), u);
+        } else if (u.len > 0) {
             const uri_z = try dom.zstr(ctx, u);
             var nsptr = c.xmlSearchNsByHref(self.doc, root, uri_z.ptr);
             const prefix = q.pre();
@@ -449,7 +565,11 @@ pub fn adoptNode(nodep: *c.xmlNode, new_doc_obj: *DomObject, new_document: ?*c.x
     libxml.invalidateNodeListCacheFromDoc(old_doc);
     if (old_doc != new_document) {
         libxml.invalidateNodeListCache(new_doc_obj.nobj.document);
-        if (c.xmlDOMWrapAdoptNode(null, old_doc, nodep, new_document, null, 0) != 0) return false;
+        if (dom.followSpecIntern(new_doc_obj)) {
+            c.xmlUnlinkNode(nodep);
+            _ = c.xmlSetTreeDoc(nodep, new_document);
+            dom.nsc.reconcileModern(dom.nsc.getNsMapper(new_doc_obj), nodep);
+        } else if (c.xmlDOMWrapAdoptNode(null, old_doc, nodep, new_document, null, 0) != 0) return false;
         if (c.LIBXML_VERSION < 21300) fixupNameAndContentOuter(old_doc, new_document, nodep);
         transferDocumentRef(nodep, new_doc_obj.nobj.document);
     } else {
@@ -459,7 +579,15 @@ pub fn adoptNode(nodep: *c.xmlNode, new_doc_obj: *DomObject, new_document: ?*c.x
 }
 
 pub fn adoptNodeMethod(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    const node_obj = try dom.args(ctx, a).object(0, "node", "DOMNode");
+    return adoptNodeAs(ctx, a, false);
+}
+
+pub fn modernAdoptNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return adoptNodeAs(ctx, a, true);
+}
+
+fn adoptNodeAs(ctx: *NativeContext, a: []const Value, modern: bool) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).object(0, "node", if (modern) "Dom\\Node" else "DOMNode");
     const got = try dom.getObj(ctx, node_obj);
     const nodep = got.node;
     switch (nodep.type) {
@@ -470,7 +598,13 @@ pub fn adoptNodeMethod(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
         else => {},
     }
     const self = try docThis(ctx);
-    if (!adoptNode(nodep, self.intern, self.doc)) return dom.false_result;
+    if (!adoptNode(nodep, self.intern, self.doc)) {
+        if (modern) {
+            try dom.throwError(ctx, .invalid_state, true);
+            return thrown();
+        }
+        return dom.false_result;
+    }
     return NativeResult.borrowed(.{ .object = node_obj });
 }
 
@@ -560,7 +694,8 @@ pub fn documentParser(ctx: *NativeContext, id: ?*DomObject, mode: LoadMode, sour
     var ctxt: ?*c.xmlParserCtxt = null;
     if (mode == .file) {
         if (std.mem.indexOfScalar(u8, source, 0) != null) {
-            return dom.throwFmt(ctx, "ValueError", "{s}(): Argument #1 ($filename) must not contain any null bytes", .{dom.label(ctx)});
+            const argname = if (std.mem.indexOf(u8, dom.label(ctx), "createFromFile") != null) "path" else "filename";
+            return dom.throwFmt(ctx, "ValueError", "{s}(): Argument #1 (${s}) must not contain any null bytes", .{ dom.label(ctx), argname });
         }
         if (try validFilePath(ctx, source)) |file_dest| ctxt = c.xmlCreateFileParserCtxt(file_dest.ptr);
     } else {
@@ -693,15 +828,28 @@ pub fn save(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
         _ = libxml.zphp_libxml_save_no_empty_tags(saveempty);
     };
     const file_z = try dom.zstr(ctx, file);
-    const bytes = libxml.dumpDocToFile(file_z.ptr, self.doc, format, self.doc.encoding);
+    const bytes = handlersOf(self.intern).dump_doc_to_file(file_z.ptr, self.doc, format, self.doc.encoding);
     try dom.checkDeferred(ctx);
     if (bytes == -1) return dom.false_result;
     return dom.longResult(bytes);
 }
 
+fn handlersOf(i: *const DomObject) *const libxml.DocumentHandlers {
+    return if (i.nobj.document) |d| d.handlers else &libxml.default_document_handlers;
+}
+
 pub fn saveXML(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return saveXmlAs(ctx, a, "DOMNode");
+}
+
+pub fn modernSaveXml(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return saveXmlAs(ctx, a, "Dom\\Node");
+}
+
+// dom_document_save_xml
+fn saveXmlAs(ctx: *NativeContext, a: []const Value, comptime node_ce: []const u8) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
-    const nodep = try p.objectOrNull(0, "node", "DOMNode");
+    const nodep = try p.objectOrNull(0, "node", node_ce);
     const options = if (p.has(1)) try p.long(1, "options") else 0;
     const self = try docThis(ctx);
     const format = dom.docPropsRO(self.intern.nobj.document).formatoutput;
@@ -714,16 +862,17 @@ pub fn saveXML(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult 
             return dom.false_result;
         }
         const old = libxml.zphp_libxml_save_no_empty_tags(noempty);
-        res = libxml.dumpNodeToStr(self.doc, n, format, self.doc.encoding);
+        res = handlersOf(self.intern).dump_node_to_str(self.doc, n, format, self.doc.encoding);
         _ = libxml.zphp_libxml_save_no_empty_tags(old);
     } else {
         var converted: c_int = c.XML_SAVE_AS_XML;
         if (options & c.XML_SAVE_NO_DECL != 0) converted |= c.XML_SAVE_NO_DECL;
         if (format) converted |= c.XML_SAVE_FORMAT;
         const old = libxml.zphp_libxml_save_no_empty_tags(noempty);
-        res = libxml.dumpDocToStr(self.doc, converted, self.doc.encoding);
+        res = handlersOf(self.intern).dump_doc_to_str(self.doc, converted, self.doc.encoding);
         _ = libxml.zphp_libxml_save_no_empty_tags(old);
     }
+    try dom.takeStackOverflow(ctx, dom.normalize_overflow_msg);
     try dom.checkDeferred(ctx);
     const r = res orelse {
         if (ctx.vm.pending_exception == null) try dom.warn(ctx, "Could not save document", .{});
@@ -764,6 +913,31 @@ fn xincludeStripFallbackReferences(basep: *c.xmlNode) void {
         }
         current = dom.nextInTreeOrder(cur, basep);
     }
+}
+
+// dom_perform_xinclude
+fn performXinclude(ctx: *NativeContext, docp: *c.xmlDoc, i: *DomObject, flags_in: i64) RuntimeError!c_int {
+    xincludeStripFallbackReferences(@ptrCast(docp));
+    const flags = flags_in | c.XML_PARSE_NOXINCNODE;
+    const saved = libxml.sanitizeGlobals();
+    const err = c.xmlXIncludeProcessFlags(docp, @intCast(flags));
+    libxml.restoreGlobals(saved);
+    libxml.invalidateNodeListCache(i.nobj.document);
+    try dom.checkDeferred(ctx);
+    return err;
+}
+
+pub fn modernXinclude(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const flags = if (p.has(0)) try p.long(0, "options") else 0;
+    if (flags < std.math.minInt(c_int) or flags > std.math.maxInt(c_int)) return p.valueError(0, "options", "is too large");
+    const self = try docThis(ctx);
+    const err = try performXinclude(ctx, self.doc, self.intern, flags);
+    if (err < 0) {
+        try dom.throwError(ctx, .invalid_modification, true);
+        return thrown();
+    }
+    return dom.longResult(err);
 }
 
 pub fn xinclude(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
@@ -1022,6 +1196,15 @@ pub fn saveHTML(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult
 }
 
 pub fn registerNodeClass(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return registerNodeClassAs(ctx, a, false);
+}
+
+pub fn modernRegisterNodeClass(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return registerNodeClassAs(ctx, a, true);
+}
+
+fn registerNodeClassAs(ctx: *NativeContext, a: []const Value, modern: bool) RuntimeError!NativeResult {
+    const node_ce: []const u8 = if (modern) "Dom\\Node" else "DOMNode";
     const p = dom.args(ctx, a);
     const base_v = if (a.len > 0) a[0] else Value.null;
     const ext_v = if (a.len > 1) a[1] else Value.null;
@@ -1029,14 +1212,14 @@ pub fn registerNodeClass(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     const ce = try classArg(ctx, p, ext_v, 1, "extendedClass", true);
     const vm = ctx.vm;
     if (vm.classes.get(base)) |def| if (def.is_abstract) return p.valueError(0, "baseClass", "must not be an abstract class");
-    if (!vm.isInstanceOf(base, "DOMNode")) {
-        return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #1 ($baseClass) must be a class name derived from DOMNode, {s} given", .{ dom.label(ctx), base });
+    if (!vm.isInstanceOf(base, node_ce)) {
+        return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #1 ($baseClass) must be a class name derived from {s}, {s} given", .{ dom.label(ctx), node_ce, base });
     }
     if (ce == null or vm.isInstanceOf(ce.?, base)) {
         if (ce) |cls| if (vm.classes.get(cls)) |def| if (def.is_abstract) return p.valueError(1, "extendedClass", "must not be an abstract class");
         const i = try dom.thisIntern(ctx);
         dom.setDocClassmap(vm, i.nobj.document, base, if (ce) |cls| vm.declaredClassName(cls) else null);
-        return dom.true_result;
+        return if (modern) dom.null_result else dom.true_result;
     }
     return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #2 ($extendedClass) must be a class name derived from {s} or null, {s} given", .{ dom.label(ctx), vm.declaredClassName(base), vm.declaredClassName(ce.?) });
 }
@@ -1057,6 +1240,8 @@ pub fn replaceChildren(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
 }
 
 const format_output_prop = boolProp("formatoutput");
+pub const formatOutputRead = format_output_prop.read;
+pub const formatOutputWrite = format_output_prop.write;
 const validate_on_parse_prop = boolProp("validateonparse");
 const resolve_externals_prop = boolProp("resolveexternals");
 const preserve_whitespace_prop = boolProp("preservewhitespace");

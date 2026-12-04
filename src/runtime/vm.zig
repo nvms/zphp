@@ -23785,6 +23785,30 @@ pub const VM = struct {
         try vm.registerEnumMethods(name, 0);
     }
 
+    // an internal string-backed enum: cases as name, value pairs
+    pub fn registerStringBackedEnum(vm: *VM, name: []const u8, cases: []const [2][]const u8) !void {
+        const allocator = vm.allocator;
+        var def = ClassDef{ .name = name, .is_enum = true, .no_dynamic_properties = true };
+        def.backed_type = .string_type;
+        try def.properties.append(allocator, .{ .name = "name", .default = .null, .is_readonly = true, .has_set_visibility = true, .set_visibility = .protected, .type_str = "string" });
+        try def.properties.append(allocator, .{ .name = "value", .default = .null, .is_readonly = true, .has_set_visibility = true, .set_visibility = .protected, .type_str = "string" });
+        for (cases) |case| {
+            const case_obj = try allocator.create(PhpObject);
+            case_obj.* = .{ .class_name = name, .enum_case = true };
+            try vm.objects.append(vm.untracked, case_obj);
+            try case_obj.set(allocator, "name", .{ .string = Value.String.borrowed(case[0]) });
+            try case_obj.set(allocator, "value", .{ .string = Value.String.borrowed(case[1]) });
+            objRetain(case_obj);
+            try def.constants.put(allocator, case[0], .{ .object = case_obj });
+            try def.constant_order.append(allocator, case[0]);
+            try def.case_order.append(allocator, case[0]);
+        }
+        try def.interfaces.append(allocator, "UnitEnum");
+        try def.interfaces.append(allocator, "BackedEnum");
+        try vm.classes.put(allocator, name, def);
+        try vm.registerEnumMethods(name, 2);
+    }
+
     fn handleEnumDecl(self: *VM) RuntimeError!void {
         const name_idx = self.readU16();
         const enum_name = self.currentChunk().constants.items[name_idx].string.bytes();

@@ -24,14 +24,19 @@ pub fn nameRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     return strOrEmpty(ctx, (try dtd(ctx, i)).name);
 }
 
+// dom_get_dtd_namednodemap_ce: by the class of the doctype object
+fn dtdMapClass(ctx: *NativeContext, i: *DomObject) []const u8 {
+    return if (ctx.vm.isInstanceOf(i.obj().class_name, "Dom\\DocumentType")) "Dom\\DtdNamedNodeMap" else "DOMNamedNodeMap";
+}
+
 pub fn entitiesRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const d = try dtd(ctx, i);
-    return node.newMap(ctx, "DOMNamedNodeMap", i, @ptrCast(d.entities), null, null, &obj_map.entities);
+    return node.newMap(ctx, dtdMapClass(ctx, i), i, @ptrCast(d.entities), null, null, &obj_map.entities);
 }
 
 pub fn notationsRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const d = try dtd(ctx, i);
-    return node.newMap(ctx, "DOMNamedNodeMap", i, @ptrCast(d.notations), null, null, &obj_map.notations);
+    return node.newMap(ctx, dtdMapClass(ctx, i), i, @ptrCast(d.notations), null, null, &obj_map.notations);
 }
 
 pub fn publicIdRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {

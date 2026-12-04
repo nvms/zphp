@@ -32,6 +32,7 @@ pub fn construct(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResul
 
 pub fn nameRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const attrp = try dom.propNode(ctx, i);
+    if (dom.followSpecIntern(i)) return dom.nodeNameAttributeOrElement(ctx, attrp, false);
     return dom.ownedString(ctx, dom.span(attrp.name));
 }
 
@@ -59,6 +60,10 @@ pub fn valueWrite(ctx: *NativeContext, i: *DomObject, newval: Value) RuntimeErro
     const s: []const u8 = if (newval == .string) newval.string.bytes() else "";
     dom.removeAllChildren(attrp);
     const z = try dom.zstr(ctx, s);
+    if (dom.followSpecIntern(i)) {
+        _ = c.xmlAddChild(attrp, c.xmlNewDocTextLen(attrp.doc, z.ptr, @intCast(@min(s.len, std.math.maxInt(c_int)))));
+        return;
+    }
     _ = c.xmlNodeSetContentLen(attrp, z.ptr, @intCast(@min(s.len, std.math.maxInt(c_int))));
 }
 

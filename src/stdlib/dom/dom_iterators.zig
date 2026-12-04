@@ -45,7 +45,13 @@ fn iterKey(ctx: *NativeContext, obj: *PhpObject, it: *PhpObject) RuntimeError!Va
     if (map.handler.nameless) return .{ .int = holderIndex(it) };
     const cur = it.get("__dom_cur");
     if (cur != .object) return .null;
-    const curnode = dom.getNode(dom.intern(cur.object)) orelse return .null;
+    const ci = dom.intern(cur.object);
+    const curnode = dom.getNode(ci) orelse return .null;
+    if (curnode.type == c.XML_ATTRIBUTE_NODE and dom.followSpecIntern(ci)) {
+        const v = try dom.nodeNameAttributeOrElement(ctx, curnode, false);
+        defer v.string.release();
+        return .{ .string = try ctx.vm.transientBytes(v.string.bytes()) };
+    }
     return .{ .string = try ctx.vm.transientBytes(dom.span(curnode.name)) };
 }
 
@@ -62,7 +68,7 @@ fn iterNext(ctx: *NativeContext, obj: *PhpObject, it: *PhpObject) RuntimeError!v
     const map = i.map orelse return;
     if (dom.intern(cur.object)) |ci| if (ci.hasPtr()) {
         // classic dom walks siblings for attributes and child nodes
-        if (map.handler == &obj_map.attributes or map.handler == &obj_map.child_nodes) {
+        if (!dom.followSpecIntern(ci) and (map.handler == &obj_map.attributes or map.handler == &obj_map.child_nodes)) {
             const curnode = dom.getNode(ci).?;
             if (@as(?*c.xmlNode, curnode.next)) |n| try it.set(ctx.allocator, "__dom_cur", try dom.createObject(ctx, n, map.baseobj));
         } else {

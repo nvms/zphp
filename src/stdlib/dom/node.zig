@@ -6,6 +6,7 @@ const dom = @import("php_dom.zig");
 const libxml = dom.libxml;
 const c = dom.c;
 const obj_map = @import("obj_map.zig");
+const tree = @import("parentnode/tree.zig");
 const vm_mod = @import("../../runtime/vm.zig");
 const NativeContext = vm_mod.NativeContext;
 const NativeResult = @import("../../runtime/native_result.zig").NativeResult;
@@ -24,7 +25,8 @@ fn str(ctx: *NativeContext, s: []const u8) RuntimeError!Value {
 pub fn nodeNameRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
     return switch (nodep.type) {
-        c.XML_ELEMENT_NODE, c.XML_ATTRIBUTE_NODE => dom.nodeNameAttributeOrElement(ctx, nodep, false),
+        c.XML_ELEMENT_NODE => dom.nodeNameAttributeOrElement(ctx, nodep, dom.followSpecIntern(i) and dom.nsc.isHtmlAndDocumentIsHtml(nodep)),
+        c.XML_ATTRIBUTE_NODE => dom.nodeNameAttributeOrElement(ctx, nodep, false),
         c.XML_NAMESPACE_DECL => blk: {
             if (@as(?*c.xmlNs, nodep.ns)) |ns| if (ns.*.prefix != null) {
                 const s = try std.fmt.allocPrint(ctx.allocator, "xmlns:{s}", .{span(ns.*.prefix)});
@@ -47,7 +49,8 @@ pub fn nodeNameRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
 pub fn nodeValueRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
     switch (nodep.type) {
-        c.XML_ELEMENT_NODE, c.XML_ATTRIBUTE_NODE, c.XML_TEXT_NODE, c.XML_COMMENT_NODE, c.XML_CDATA_SECTION_NODE, c.XML_PI_NODE => return dom.getContentValue(ctx, nodep, true),
+        c.XML_ELEMENT_NODE => return if (dom.followSpecIntern(i)) .null else dom.getContentValue(ctx, nodep, true),
+        c.XML_ATTRIBUTE_NODE, c.XML_TEXT_NODE, c.XML_COMMENT_NODE, c.XML_CDATA_SECTION_NODE, c.XML_PI_NODE => return dom.getContentValue(ctx, nodep, true),
         c.XML_NAMESPACE_DECL => {
             const content = c.xmlNodeGetContent(nodep.children) orelse return .null;
             defer c.xmlFree.?(content);
@@ -62,7 +65,16 @@ pub fn nodeValueWrite(ctx: *NativeContext, i: *DomObject, newval: Value) Runtime
     const s: []const u8 = if (newval == .string) newval.string.bytes() else "";
     switch (nodep.type) {
         c.XML_ATTRIBUTE_NODE, c.XML_ELEMENT_NODE => {
-            if (nodep.type == c.XML_ATTRIBUTE_NODE) @import("attr.zig").valueWillChange(i, @ptrCast(nodep));
+            if (nodep.type == c.XML_ATTRIBUTE_NODE) {
+                @import("attr.zig").valueWillChange(i, @ptrCast(nodep));
+                if (dom.followSpecIntern(i)) {
+                    dom.removeAllChildren(nodep);
+                    const z = try dom.zstr(ctx, s);
+                    _ = c.xmlAddChild(nodep, c.xmlNewTextLen(z.ptr, @intCast(@min(s.len, std.math.maxInt(c_int)))));
+                    libxml.invalidateNodeListCache(i.nobj.document);
+                    return;
+                }
+            }
             dom.removeAllChildren(nodep);
             try setContentLen(ctx, nodep, s);
         },
@@ -120,6 +132,11 @@ pub fn childNodesRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     return newMap(ctx, "DOMNodeList", i, null, null, null, &obj_map.child_nodes);
 }
 
+pub fn modernChildNodesRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    _ = try dom.propNode(ctx, i);
+    return newMap(ctx, "Dom\\NodeList", i, null, null, null, &obj_map.child_nodes);
+}
+
 pub fn firstChildRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
     const first = if (dom.nodeChildrenValid(nodep)) nodep.children else null;
@@ -165,7 +182,7 @@ pub fn nextElementSiblingRead(ctx: *NativeContext, i: *DomObject) RuntimeError!V
 pub fn attributesRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
     if (nodep.type != c.XML_ELEMENT_NODE) return .null;
-    return newMap(ctx, "DOMNamedNodeMap", i, null, null, null, &obj_map.attributes);
+    return newMap(ctx, if (dom.followSpecIntern(i)) "Dom\\NamedNodeMap" else "DOMNamedNodeMap", i, null, null, null, &obj_map.attributes);
 }
 
 pub fn isConnectedRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
@@ -204,6 +221,12 @@ pub fn prefixRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
         else => {},
     }
     return str(ctx, "");
+}
+
+pub fn modernPrefixRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    const nodep = try dom.propNode(ctx, i);
+    if (@as(?*c.xmlNs, nodep.ns)) |ns| if (ns.*.prefix != null) return str(ctx, span(ns.*.prefix));
+    return .null;
 }
 
 pub fn prefixWrite(ctx: *NativeContext, i: *DomObject, newval: Value) RuntimeError!void {
@@ -272,8 +295,28 @@ pub fn baseUriRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     return str(ctx, span(baseuri));
 }
 
+pub fn modernBaseUriRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    const nodep = try dom.propNode(ctx, i);
+    if (c.xmlNodeGetBase(nodep.doc, nodep)) |baseuri| {
+        defer c.xmlFree.?(baseuri);
+        return str(ctx, span(baseuri));
+    }
+    if (nodep.doc != null and nodep.doc.*.URL != null) return str(ctx, span(nodep.doc.*.URL));
+    return str(ctx, "about:blank");
+}
+
+// dom_skip_text_content: a no-op for the modern api's other node types
+fn skipTextContent(i: *const DomObject, nodep: *const c.xmlNode) bool {
+    if (!dom.followSpecIntern(i)) return false;
+    return switch (nodep.type) {
+        c.XML_DOCUMENT_FRAG_NODE, c.XML_ELEMENT_NODE, c.XML_ATTRIBUTE_NODE, c.XML_TEXT_NODE, c.XML_CDATA_SECTION_NODE, c.XML_COMMENT_NODE, c.XML_PI_NODE => false,
+        else => true,
+    };
+}
+
 pub fn textContentRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
+    if (skipTextContent(i, nodep)) return .null;
     return dom.getContentValue(ctx, nodep, false);
 }
 
@@ -623,11 +666,28 @@ pub fn cloneNodeMethod(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
     const self = try this(ctx);
     const n = self.node;
     const clone_document = dom.isDocument(n);
-    const node = dom.cloneNode(n, n.doc, recursive) orelse return dom.false_result;
+    const pdm = dom.private_data_mod;
+    var private_data: ?*pdm.PrivateData = null;
+    if (dom.followSpecIntern(self.intern)) {
+        private_data = if (clone_document) pdm.create() else pdm.getPrivateData(self.intern);
+    }
+    const node = dom.cloneNode(pdm.nsMapperFromPrivate(private_data), n, n.doc, recursive) orelse {
+        if (clone_document) if (private_data) |pd| pdm.destroy(pd);
+        return dom.false_result;
+    };
     if (clone_document) {
-        const v = try dom.createObject(ctx, node, null);
-        const new_intern = dom.intern(v.object).?;
+        var new_intern: *DomObject = undefined;
+        var v: Value = undefined;
+        if (private_data != null) {
+            // a modern document class can't be user-defined (the base is final)
+            new_intern = try dom.instantiateObjectHelper(ctx, if (n.type == c.XML_DOCUMENT_NODE) "Dom\\XMLDocument" else "Dom\\HTMLDocument", node, null);
+            v = .{ .object = new_intern.obj() };
+        } else {
+            v = try dom.createObject(ctx, node, null);
+            new_intern = dom.intern(v.object).?;
+        }
         dom.updateDocumentAfterClone(self.intern, n, new_intern, node);
+        new_intern.nobj.document.?.private_data = pdm.header(private_data);
         return NativeResult.borrowed(v);
     }
     if (node.type == c.XML_ATTRIBUTE_NODE and n.ns != null and node.ns == null) {
@@ -640,7 +700,7 @@ pub fn cloneNodeMethod(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
 pub fn normalize(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     try noArgs(ctx, a);
     const self = try this(ctx);
-    dom.normalizeLegacy(self.node);
+    if (dom.followSpecIntern(self.intern)) dom.normalizeModern(self.node) else dom.normalizeLegacy(self.node);
     try dom.takeStackOverflow(ctx, dom.normalize_overflow_msg);
     return dom.null_result;
 }
@@ -822,6 +882,11 @@ pub fn lookupNamespaceURI(ctx: *NativeContext, a: []const Value) RuntimeError!Na
     const prefix = try dom.args(ctx, a).strOrNull(0, "prefix");
     const self = try this(ctx);
     var nodep = self.node;
+    if (dom.followSpecIntern(self.intern)) {
+        const pfx: ?[]const u8 = if (prefix != null and prefix.?.len == 0) null else prefix;
+        const ns_uri = locateANamespace(nodep, pfx) orelse return dom.null_result;
+        return dom.cstrResult(ctx, ns_uri);
+    }
     if (dom.isDocument(nodep)) nodep = c.xmlDocGetRootElement(@ptrCast(nodep)) orelse return dom.null_result;
     const prefix_z: ?[*:0]const u8 = if (prefix) |pr| (try dom.zstr(ctx, pr)).ptr else null;
     const nsptr = c.xmlSearchNs(nodep.doc, nodep, prefix_z) orelse return dom.null_result;
@@ -856,6 +921,21 @@ fn canonicalization(ctx: *NativeContext, a: []const Value, mode: u1) RuntimeErro
     const ns_prefixes = try arrayOrNull(ctx, p, idx + 3, "nsPrefixes");
     const self = try this(ctx);
     const nodep = self.node;
+    var links: dom.nsc.NsLinks = .{};
+    const modern = dom.followSpecNode(nodep);
+    defer if (modern) {
+        dom.nsc.unlinkNsDecls(&links);
+        links.deinit();
+    };
+    if (modern) {
+        var root = nodep;
+        while (@as(?*c.xmlNode, root.parent)) |parent| root = parent;
+        if (root.type != c.XML_DOCUMENT_NODE and root.type != c.XML_HTML_DOCUMENT_NODE) {
+            try dom.throwErrorMsg(ctx, .hierarchy_request, "Canonicalization can only happen on nodes attached to a document.", true);
+            return error.RuntimeError;
+        }
+        if (c.xmlDocGetRootElement(nodep.doc)) |root_element| dom.nsc.relinkNsDecls(&links, root_element);
+    }
     const docp: *c.xmlDoc = nodep.doc orelse return dom.throwFmt(ctx, "Error", "Node must be associated with a document", .{});
 
     var simple_lookup = false;
@@ -1000,7 +1080,15 @@ const DOCUMENT_POSITION_CONTAINED_BY = 0x10;
 const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 0x20;
 
 pub fn compareDocumentPosition(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    const node_obj = try dom.args(ctx, a).object(0, "other", "DOMNode");
+    return compareDocumentPositionOf(ctx, a, "DOMNode");
+}
+
+pub fn modernCompareDocumentPosition(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return compareDocumentPositionOf(ctx, a, "Dom\\Node");
+}
+
+fn compareDocumentPositionOf(ctx: *NativeContext, a: []const Value, node_ce: []const u8) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).object(0, "other", node_ce);
     const self = try this(ctx);
     const other_got = try dom.getObj(ctx, node_obj);
     const this_n = self.node;
@@ -1083,6 +1171,279 @@ pub fn wakeup(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     return dom.throwFmt(ctx, "Exception", "Unserialization of '{s}' is not allowed, unless unserialization methods are implemented in a subclass", .{obj.class_name});
 }
 
+// ---------------------------------------------------------------- the modern api
+
+pub fn modernConstruct(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    _ = a;
+    const obj = dom.thisObject(ctx).?;
+    return dom.throwFmt(ctx, "Error", "Cannot directly construct {s}, use document methods instead", .{obj.class_name});
+}
+
+// dom_node_insert_before_modern
+pub fn modernInsertBefore(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const node_obj = try p.object(0, "node", "Dom\\Node");
+    const ref = try p.objectOrNull(1, "child", "Dom\\Node");
+    const parent = try this(ctx);
+    const child = (try dom.getObj(ctx, node_obj)).node;
+    if (tree.preInsertIsParentInvalid(parent.node)) {
+        try dom.throwError(ctx, .hierarchy_request, true);
+        return error.RuntimeError;
+    }
+    var refp: ?*c.xmlNode = null;
+    if (ref) |r| refp = (try dom.getObj(ctx, r)).node;
+    libxml.invalidateNodeListCache(parent.intern.nobj.document);
+    _ = try tree.preInsert(ctx, parent.intern.nobj.document, child, parent.node, refp);
+    return dom.retObj(ctx, child, parent.intern);
+}
+
+// dom_replace_node_validity_checks
+fn replaceNodeValidityChecks(ctx: *NativeContext, parent: *c.xmlNode, n: *c.xmlNode, child: *c.xmlNode) RuntimeError!bool {
+    if (tree.preInsertIsParentInvalid(parent)) {
+        try dom.throwError(ctx, .hierarchy_request, true);
+        return false;
+    }
+    if (!dom.hierarchyOk(parent, n)) {
+        try dom.throwError(ctx, .hierarchy_request, true);
+        return false;
+    }
+    if (child.parent != parent) {
+        try dom.throwError(ctx, .not_found, true);
+        return false;
+    }
+    switch (n.type) {
+        c.XML_DOCUMENT_FRAG_NODE, c.XML_DTD_NODE, c.XML_ELEMENT_NODE, c.XML_TEXT_NODE, c.XML_CDATA_SECTION_NODE, c.XML_COMMENT_NODE, c.XML_PI_NODE => {},
+        else => {
+            try dom.throwError(ctx, .hierarchy_request, true);
+            return false;
+        },
+    }
+    const parent_is_document = dom.isDocument(parent);
+    if (parent_is_document and (n.type == c.XML_TEXT_NODE or n.type == c.XML_CDATA_SECTION_NODE)) {
+        try dom.throwErrorMsg(ctx, .hierarchy_request, "Cannot insert text as a child of a document", true);
+        return false;
+    }
+    if (!parent_is_document and n.type == c.XML_DTD_NODE) {
+        try dom.throwErrorMsg(ctx, .hierarchy_request, "Cannot insert a document type into anything other than a document", true);
+        return false;
+    }
+    if (parent_is_document) {
+        if (n.type == c.XML_DOCUMENT_FRAG_NODE) {
+            if (!try tree.fragmentInsertionHierarchyCheckReplace(ctx, parent, n, child)) return false;
+        } else if (n.type == c.XML_ELEMENT_NODE) {
+            if (c.xmlDocGetRootElement(@ptrCast(parent)) != child) {
+                try dom.throwErrorMsg(ctx, .hierarchy_request, "Cannot have more than one element child in a document", true);
+                return false;
+            }
+            if (dom.hasSiblingFollowingNode(child, c.XML_DTD_NODE)) {
+                try dom.throwErrorMsg(ctx, .hierarchy_request, "Document types must be the first child in a document", true);
+                return false;
+            }
+        } else if (n.type == c.XML_DTD_NODE) {
+            const doc: *c.xmlDoc = @ptrCast(parent);
+            if (@as(?*c.xmlNode, @ptrCast(doc.intSubset)) != child or dom.hasSiblingPrecedingNode(child, c.XML_ELEMENT_NODE)) {
+                try dom.throwErrorMsg(ctx, .hierarchy_request, "Document types must be the first child in a document", true);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn modernReplaceChild(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const newnode = try p.object(0, "node", "Dom\\Node");
+    const oldnode = try p.object(1, "child", "Dom\\Node");
+    const self = try this(ctx);
+    const nodep = self.node;
+    var newchild = (try dom.getObj(ctx, newnode)).node;
+    const oldchild = (try dom.getObj(ctx, oldnode)).node;
+    if (newchild.doc != nodep.doc and newchild.doc != null) {
+        try dom.throwError(ctx, .wrong_document, dom.strictError(self.intern.nobj.document));
+        return dom.false_result;
+    }
+    if (!try replaceNodeValidityChecks(ctx, nodep, newchild, oldchild)) return error.RuntimeError;
+    if (newchild.doc == null and nodep.doc != null) {
+        _ = c.xmlSetTreeDoc(newchild, nodep.doc);
+        dom.setDocumentRefPointers(newchild, self.intern.nobj.document);
+    }
+    if (newchild.type == c.XML_DOCUMENT_FRAG_NODE) {
+        const prevsib = oldchild.prev;
+        const nextsib = oldchild.next;
+        c.xmlUnlinkNode(oldchild);
+        if (insertFragment(nodep, prevsib, nextsib, newchild)) |nc| newchild = nc;
+    } else if (oldchild != newchild) {
+        const int_subset = c.xmlGetIntSubset(nodep.doc);
+        const replacedoctype = @as(?*c.xmlNode, @ptrCast(int_subset)) == oldchild;
+        _ = c.xmlReplaceNode(oldchild, newchild);
+        if (replacedoctype) nodep.doc.*.intSubset = @ptrCast(newchild);
+    }
+    libxml.invalidateNodeListCache(self.intern.nobj.document);
+    return dom.retObj(ctx, oldchild, self.intern);
+}
+
+pub fn modernRemoveChild(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).object(0, "child", "Dom\\Node");
+    const self = try this(ctx);
+    const nodep = self.node;
+    const child = (try dom.getObj(ctx, node_obj)).node;
+    const stricterror = dom.strictError(self.intern.nobj.document);
+    if (nodep.children == null or child.parent != nodep) {
+        try dom.throwError(ctx, .not_found, stricterror);
+        return dom.false_result;
+    }
+    if (dom.nodeIsReadOnly(nodep) or (child.parent != null and dom.nodeIsReadOnly(child.parent))) {
+        try dom.throwError(ctx, .no_modification_allowed, stricterror);
+        return dom.false_result;
+    }
+    c.xmlUnlinkNode(child);
+    libxml.invalidateNodeListCache(self.intern.nobj.document);
+    return dom.retObj(ctx, child, self.intern);
+}
+
+pub fn modernAppendChild(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).object(0, "node", "Dom\\Node");
+    const self = try this(ctx);
+    const child = (try dom.getObj(ctx, node_obj)).node;
+    // pre-insertion's parent check; append doesn't do it
+    if (tree.preInsertIsParentInvalid(self.node)) {
+        try dom.throwError(ctx, .hierarchy_request, true);
+        return error.RuntimeError;
+    }
+    libxml.invalidateNodeListCache(self.intern.nobj.document);
+    try tree.nodeAppend(ctx, self.intern.nobj.document, child, self.node);
+    return dom.retObj(ctx, child, self.intern);
+}
+
+pub fn modernIsSameNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).objectOrNull(0, "otherNode", "Dom\\Node") orelse return dom.false_result;
+    const self = try this(ctx);
+    const other = try dom.getObj(ctx, node_obj);
+    return dom.boolResult(self.node == other.node);
+}
+
+pub fn modernIsEqualNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).objectOrNull(0, "otherNode", "Dom\\Node") orelse return dom.false_result;
+    const other = try dom.getObj(ctx, node_obj);
+    const self = try this(ctx);
+    if (self.node == other.node) return dom.true_result;
+    const equal = isEqualNode(self.node, other.node, true);
+    try dom.takeStackOverflow(ctx, "Maximum call stack size reached.");
+    return dom.boolResult(equal);
+}
+
+// https://dom.spec.whatwg.org/#locate-a-namespace-prefix
+fn locateANamespacePrefix(elem_in: *c.xmlNode, uri: [*:0]const u8) ?[*c]const u8 {
+    var elem: ?*c.xmlNode = elem_in;
+    while (elem) |e| {
+        if (e.ns != null and e.ns.*.prefix != null and c.xmlStrEqual(e.ns.*.href, uri) != 0) return e.ns.*.prefix;
+        var attr: ?*c.xmlAttr = e.properties;
+        while (attr) |at| : (attr = at.next) {
+            if (at.ns != null and at.children != null and c.xmlStrEqual(at.ns.*.prefix, "xmlns") != 0 and c.xmlStrEqual(at.children.*.content, uri) != 0) return at.name;
+        }
+        elem = e.parent;
+        if (elem != null and elem.?.type != c.XML_ELEMENT_NODE) break;
+    }
+    return null;
+}
+
+pub fn modernLookupPrefix(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const uri = try dom.args(ctx, a).strOrNull(0, "namespace") orelse "";
+    const self = try this(ctx);
+    const nodep = self.node;
+    if (uri.len == 0) return dom.null_result;
+    const lookupp: ?*c.xmlNode = switch (nodep.type) {
+        c.XML_ELEMENT_NODE => nodep,
+        c.XML_DOCUMENT_NODE, c.XML_HTML_DOCUMENT_NODE => c.xmlDocGetRootElement(@ptrCast(nodep)),
+        c.XML_ENTITY_NODE, c.XML_NOTATION_NODE, c.XML_DOCUMENT_FRAG_NODE, c.XML_DOCUMENT_TYPE_NODE, c.XML_DTD_NODE => return dom.null_result,
+        else => nodep.parent,
+    };
+    const l = lookupp orelse return dom.null_result;
+    const uri_z = try dom.zstr(ctx, uri);
+    const result = locateANamespacePrefix(l, uri_z.ptr) orelse return dom.null_result;
+    return dom.cstrResult(ctx, result);
+}
+
+fn eqlCiOpt(prefix: ?[]const u8, lit: []const u8) bool {
+    const pfx = prefix orelse return false;
+    return std.ascii.eqlIgnoreCase(pfx, lit);
+}
+
+// https://dom.spec.whatwg.org/#locate-a-namespace
+pub fn locateANamespace(node_in: *const c.xmlNode, prefix: ?[]const u8) ?[*c]const u8 {
+    var node: *const c.xmlNode = node_in;
+    if (node.type == c.XML_ELEMENT_NODE) {
+        if (eqlCiOpt(prefix, "xml")) return dom.DOM_XML_NS_URI;
+        if (eqlCiOpt(prefix, "xmlns")) return dom.DOM_XMLNS_NS_URI;
+        var pz_buf: [256]u8 = undefined;
+        // php compares a C string: up to the first NUL
+        const pfx_c: ?[]const u8 = if (prefix) |pr| std.mem.sliceTo(pr, 0) else null;
+        const pz: [*c]const u8 = if (pfx_c) |pr| blk: {
+            if (pr.len >= pz_buf.len) break :blk null;
+            @memcpy(pz_buf[0..pr.len], pr);
+            pz_buf[pr.len] = 0;
+            break :blk &pz_buf;
+        } else null;
+        if (pfx_c != null and pz == null) return null;
+        while (true) {
+            if (node.ns != null and c.xmlStrEqual(node.ns.*.prefix, pz) != 0) return node.ns.*.href;
+            var attr: ?*c.xmlAttr = node.properties;
+            while (attr) |at| : (attr = at.next) {
+                const ans: *c.xmlNs = at.ns orelse continue;
+                if (!dom.nsc.isFastEx(ans, dom.nsc.xmlns_token)) continue;
+                if ((pz != null and c.xmlStrEqual(ans.prefix, "xmlns") != 0 and c.xmlStrEqual(at.name, pz) != 0) or
+                    (pz == null and ans.prefix == null and c.xmlStrEqual(at.name, "xmlns") != 0))
+                {
+                    if (at.children != null and at.children.*.content[0] != 0) return at.children.*.content;
+                    return null;
+                }
+            }
+            const parent: ?*c.xmlNode = node.parent;
+            if (parent == null or parent.?.type != c.XML_ELEMENT_NODE) return null;
+            node = parent.?;
+        }
+    } else if (dom.isDocument(node)) {
+        const root = c.xmlDocGetRootElement(@ptrCast(@constCast(node))) orelse return null;
+        return locateANamespace(root, prefix);
+    } else if (node.type == c.XML_DTD_NODE or node.type == c.XML_DOCUMENT_FRAG_NODE) {
+        return null;
+    } else {
+        const parent: ?*c.xmlNode = node.parent;
+        if (parent == null or parent.?.type != c.XML_ELEMENT_NODE) return null;
+        return locateANamespace(parent.?, prefix);
+    }
+}
+
+pub fn modernIsDefaultNamespace(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const uri_in = try dom.args(ctx, a).strOrNull(0, "namespace");
+    const self = try this(ctx);
+    const uri: ?[*:0]const u8 = if (uri_in == null or uri_in.?.len == 0) null else (try dom.zstr(ctx, uri_in.?)).ptr;
+    const ns_uri = locateANamespace(self.node, null);
+    return dom.boolResult(c.xmlStrEqual(uri, ns_uri orelse null) != 0);
+}
+
+pub fn modernGetNodePath(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    try noArgs(ctx, a);
+    const self = try this(ctx);
+    const value = c.xmlGetNodePath(self.node) orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return error.RuntimeError;
+    };
+    defer c.xmlFree.?(value);
+    return dom.cstrResult(ctx, value);
+}
+
+pub fn modernContains(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const other = try dom.args(ctx, a).objectOrNull(0, "other", "Dom\\Node") orelse return dom.false_result;
+    var otherp: ?*c.xmlNode = (try dom.getObj(ctx, other)).node;
+    const thisp = (try this(ctx)).node;
+    while (otherp) |o| {
+        if (o == thisp) return dom.true_result;
+        otherp = o.parent;
+    }
+    return dom.false_result;
+}
+
 pub const props = [_]dom.Prop{
     .{ .name = "nodeName", .read = nodeNameRead, .decl = "DOMNode" },
     .{ .name = "nodeValue", .read = nodeValueRead, .write = nodeValueWrite, .type = "?string", .decl = "DOMNode" },
@@ -1102,6 +1463,24 @@ pub const props = [_]dom.Prop{
     .{ .name = "localName", .read = localNameRead, .decl = "DOMNode" },
     .{ .name = "baseURI", .read = baseUriRead, .decl = "DOMNode" },
     .{ .name = "textContent", .read = textContentRead, .write = textContentWrite, .type = "string", .decl = "DOMNode" },
+};
+
+pub const modern_props = [_]dom.Prop{
+    .{ .name = "nodeType", .read = nodeTypeRead, .decl = "Dom\\Node" },
+    .{ .name = "nodeName", .read = nodeNameRead, .decl = "Dom\\Node" },
+    .{ .name = "baseURI", .read = modernBaseUriRead, .decl = "Dom\\Node" },
+    .{ .name = "isConnected", .read = isConnectedRead, .decl = "Dom\\Node" },
+    .{ .name = "ownerDocument", .read = ownerDocumentRead, .decl = "Dom\\Node" },
+    .{ .name = "parentNode", .read = parentNodeRead, .decl = "Dom\\Node" },
+    .{ .name = "parentElement", .read = parentElementRead, .decl = "Dom\\Node" },
+    .{ .name = "childNodes", .read = modernChildNodesRead, .decl = "Dom\\Node" },
+    .{ .name = "firstChild", .read = firstChildRead, .decl = "Dom\\Node" },
+    .{ .name = "lastChild", .read = lastChildRead, .decl = "Dom\\Node" },
+    .{ .name = "previousSibling", .read = previousSiblingRead, .decl = "Dom\\Node" },
+    .{ .name = "nextSibling", .read = nextSiblingRead, .decl = "Dom\\Node" },
+    // writable as declared, but no handler here: the subclasses that write it set theirs
+    .{ .name = "nodeValue", .read = nodeValueRead, .type = "?string", .decl = "Dom\\Node", .readonly = true },
+    .{ .name = "textContent", .read = textContentRead, .type = "?string", .decl = "Dom\\Node", .readonly = true },
 };
 
 pub const namespace_node_props = [_]dom.Prop{

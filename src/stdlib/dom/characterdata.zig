@@ -22,6 +22,10 @@ pub fn longIntOvfl(n: i64) bool {
 // dom_convert_number_unsigned: false once it threw or warned
 fn convertNumberUnsigned(ctx: *NativeContext, i: *DomObject, input: i64, output: *c_uint) RuntimeError!bool {
     if (input < 0) {
+        if (dom.followSpecIntern(i)) {
+            output.* = @truncate(@as(u64, @bitCast(input)));
+            return true;
+        }
         try dom.throwError(ctx, .index_size, dom.strictError(i.nobj.document));
         return false;
     }
@@ -166,6 +170,28 @@ pub fn replaceData(ctx: *NativeContext, a: []const Value) RuntimeError!NativeRes
     if (second != null) c.xmlFree.?(second);
     if (substring != null) c.xmlFree.?(substring);
     return dom.true_result;
+}
+
+// the modern methods return nothing where the classic ones return true
+fn voidResult(r: NativeResult) NativeResult {
+    if (r.value == .bool and r.value.bool) return dom.null_result;
+    return r;
+}
+
+pub fn modernAppendData(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return voidResult(try appendData(ctx, a));
+}
+
+pub fn modernInsertData(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return voidResult(try insertData(ctx, a));
+}
+
+pub fn modernDeleteData(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return voidResult(try deleteData(ctx, a));
+}
+
+pub fn modernReplaceData(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return voidResult(try replaceData(ctx, a));
 }
 
 // a DOMText, DOMComment or DOMCdataSection constructor: the node it makes

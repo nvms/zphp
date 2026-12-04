@@ -1,0 +1,24 @@
+<?php
+$doc = Dom\XMLDocument::createFromString('<root xmlns:a="urn:a"><a:child attr="1">text</a:child><b/></root>');
+var_dump($doc->documentElement->tagName);
+echo $doc->saveXml(), "\n";
+$el = $doc->createElementNS("urn:x", "x:foo");
+$doc->documentElement->appendChild($el);
+$el->setAttribute("hello", "world");
+echo $doc->saveXml(), "\n";
+var_dump($doc->documentElement->firstElementChild->prefix);
+var_dump($el->namespaceURI, $el->localName, $el->getAttribute("nope"));
+foreach ($doc->documentElement->children as $k => $c) echo $k, " ", $c->nodeName, "\n";
+var_dump(count($doc->getElementsByTagName("b")));
+$el->classList->add("a", "b");
+var_dump($el->className, (string)$el->classList->value, $el->classList[1]);
+var_dump($doc->documentElement->getInScopeNamespaces()[0]->namespaceURI);
+$h = Dom\HTMLDocument::createFromString('<!DOCTYPE html><html><head><title> Hi  there </title></head><body><p id="x" class="c d">Hello <b>world</b></p><template><span>t</span></template></body></html>');
+var_dump($h->title);
+echo $h->saveHtml(), "\n";
+echo $h->body->innerHTML, "\n";
+$h->body->innerHTML = '<div>new &amp; stuff</div>';
+echo $h->saveHtml(), "\n";
+var_dump($h->getElementById("x"));
+echo $h->saveXml(), "\n";
+var_dump($h->documentElement);

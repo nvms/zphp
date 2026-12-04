@@ -71,6 +71,19 @@ pub const props = blk: {
     break :blk t;
 };
 
+pub fn modernChildNodesRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    const nodep = try dom.propNode(ctx, i);
+    _ = fetchAndSyncDeclaration(nodep);
+    return node.modernChildNodesRead(ctx, i);
+}
+
+pub const modern_props = dom.overwriteProps(&node.modern_props, &.{
+    .{ .name = "firstChild", .read = childRead, .decl = "Dom\\Node" },
+    .{ .name = "lastChild", .read = childRead, .decl = "Dom\\Node" },
+    .{ .name = "textContent", .read = textContentRead, .decl = "Dom\\Node", .type = "?string", .readonly = true },
+    .{ .name = "childNodes", .read = modernChildNodesRead, .decl = "Dom\\Node" },
+});
+
 pub const methods = [_]dom.Method{
     .{ .name = "__construct", .func = construct },
 };

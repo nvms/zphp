@@ -297,7 +297,7 @@ fn dispatch(ctx: *NativeContext, registry: *Callbacks, ns: ?*CallbackNs, ctxt: *
     switch (retval) {
         .undef => {},
         .object => |o| {
-            if (vm.isInstanceOf(o.class_name, "DOMNode")) {
+            if (vm.isInstanceOf(o.class_name, if (ctxt.*.context.*.doc != null and dom.followSpecNode(@ptrCast(ctxt.*.context.*.doc))) "Dom\\Node" else "DOMNode")) {
                 try registry.keep(vm, retval);
                 const nodep = dom.getNode(dom.intern(o));
                 _ = c.valuePush(ctxt, c.xmlXPathNewNodeSet(nodep));

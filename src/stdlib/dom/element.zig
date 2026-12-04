@@ -76,7 +76,8 @@ pub fn construct(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResul
 
 pub fn tagNameRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
-    return dom.nodeNameAttributeOrElement(ctx, nodep, false);
+    const uppercase = dom.followSpecIntern(i) and dom.nsc.isHtmlAndDocumentIsHtml(nodep);
+    return dom.nodeNameAttributeOrElement(ctx, nodep, uppercase);
 }
 
 fn reflectedAttributeRead(ctx: *NativeContext, i: *DomObject, name: [*:0]const u8) RuntimeError!Value {
@@ -117,8 +118,10 @@ pub fn schemaTypeInfoRead(_: *NativeContext, _: *DomObject) RuntimeError!Value {
     return .null;
 }
 
-// dom_get_attribute_or_nsdecl
-fn getAttributeOrNsDecl(elem: *c.xmlNode, name: [:0]const u8) ?*c.xmlNode {
+// dom_get_attribute_or_nsdecl: an attribute, or a classic namespace
+// declaration
+fn getAttributeOrNsDecl(i: *const DomObject, elem: *c.xmlNode, name: [:0]const u8) ?*c.xmlNode {
+    if (dom.followSpecIntern(i)) return @ptrCast(dom.getAttributeNodeByName(elem, name));
     var len: c_int = 0;
     const nqname = c.xmlSplitQName3(name.ptr, &len);
     if (nqname != null) {
@@ -151,21 +154,22 @@ fn this(ctx: *NativeContext) RuntimeError!dom.NodeAndIntern {
 pub fn getAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     const name = try dom.zstr(ctx, try dom.args(ctx, a).str(0, "qualifiedName"));
     const self = try this(ctx);
-    const attr = getAttributeOrNsDecl(self.node, name) orelse return dom.strResult(ctx, "");
+    const missing: NativeResult = if (dom.followSpecIntern(self.intern)) dom.null_result else NativeResult.literal("");
+    const attr = getAttributeOrNsDecl(self.intern, self.node, name) orelse return missing;
     switch (attr.type) {
         c.XML_ATTRIBUTE_NODE => {
-            const value = c.xmlNodeListGetString(attr.doc, attr.children, 1) orelse return dom.strResult(ctx, "");
+            const value = c.xmlNodeListGetString(attr.doc, attr.children, 1) orelse return missing;
             defer c.xmlFree.?(value);
             return dom.cstrResult(ctx, value);
         },
         c.XML_NAMESPACE_DECL => {
             const ns: *c.xmlNs = @ptrCast(attr);
-            if (ns.href == null) return dom.strResult(ctx, "");
+            if (ns.href == null) return missing;
             return dom.cstrResult(ctx, ns.href);
         },
         else => {
             const decl: *c.xmlAttribute = @ptrCast(attr);
-            if (decl.defaultValue == null) return dom.strResult(ctx, "");
+            if (decl.defaultValue == null) return missing;
             return dom.cstrResult(ctx, decl.defaultValue);
         },
     }
@@ -175,7 +179,7 @@ pub fn getAttributeNames(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     try node.noArgs(ctx, a);
     const self = try this(ctx);
     const arr = try ctx.createArray();
-    var nsptr: ?*c.xmlNs = self.node.nsDef;
+    var nsptr: ?*c.xmlNs = if (dom.followSpecIntern(self.intern)) null else self.node.nsDef;
     while (nsptr) |ns| : (nsptr = ns.*.next) {
         if (ns.*.prefix == null) {
             try arr.appendCopiedString(ctx.allocator, "xmlns");
@@ -211,7 +215,11 @@ pub fn setAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!NativeRe
         return thrown();
     }
     const self = try this(ctx);
-    if (getAttributeOrNsDecl(self.node, name)) |attr| {
+    if (dom.followSpecIntern(self.intern)) {
+        try setAttributeModern(ctx, self.intern, self.node, name_s, value);
+        return dom.null_result;
+    }
+    if (getAttributeOrNsDecl(self.intern, self.node, name)) |attr| {
         switch (attr.type) {
             c.XML_ATTRIBUTE_NODE => {
                 @import("attr.zig").valueWillChange(self.intern, @ptrCast(attr));
@@ -224,6 +232,35 @@ pub fn setAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!NativeRe
     const attr = createAttribute(self.node, name, value.ptr) orelse return p.valueError(0, "qualifiedName", "must be a valid XML attribute");
     if (attr.type == c.XML_NAMESPACE_DECL) return dom.true_result;
     return dom.retObj(ctx, attr, self.intern);
+}
+
+fn setAttributeModern(ctx: *NativeContext, i: *DomObject, nodep: *c.xmlNode, name_s: []const u8, value: [:0]const u8) RuntimeError!void {
+    var processed = name_s;
+    var lower: ?[]u8 = null;
+    defer if (lower) |l| ctx.allocator.free(l);
+    if (dom.nsc.isHtmlAndDocumentIsHtml(nodep)) {
+        lower = try ctx.allocator.alloc(u8, name_s.len);
+        processed = std.ascii.lowerString(lower.?, name_s);
+    }
+    // xmlSetNsProp doesn't match qualified names as the spec does
+    if (dom.getAttributeNodeByName(nodep, name_s)) |attr| {
+        @import("attr.zig").valueWillChange(i, attr);
+        dom.removeAllChildren(@ptrCast(attr));
+        const text = c.xmlNewDocText(attr.doc, value.ptr);
+        _ = c.xmlAddChild(@ptrCast(attr), text);
+    } else {
+        const pz = try dom.zstr(ctx, processed);
+        if (c.xmlSetNsProp(nodep, null, pz.ptr, value.ptr)) |attr| checkRegisterAttributeId(attr, i.nobj.document);
+    }
+}
+
+// dom_check_register_attribute_id: html's id attributes are ids, as xml's
+// declared ones are
+pub fn checkRegisterAttributeId(attr: *c.xmlAttr, document: ?*libxml.RefObj) void {
+    dom.markIdsModified(document);
+    if (attr.atype != c.XML_ATTRIBUTE_ID and attr.doc.*.type == c.XML_HTML_DOCUMENT_NODE and attr.ns == null and c.xmlStrEqual(attr.name, "id") != 0) {
+        attr.atype = c.XML_ATTRIBUTE_ID;
+    }
 }
 
 // dom_deep_ns_redef
@@ -299,14 +336,21 @@ fn removeAttributeNode(thisp: *c.xmlNode, attrp: *c.xmlNode, document: ?*libxml.
 pub fn removeAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     const name = try dom.zstr(ctx, try dom.args(ctx, a).str(0, "qualifiedName"));
     const self = try this(ctx);
-    const attrp = getAttributeOrNsDecl(self.node, name) orelse return dom.false_result;
+    const attrp = getAttributeOrNsDecl(self.intern, self.node, name) orelse return dom.false_result;
     return dom.boolResult(removeAttributeNode(self.node, attrp, self.intern.nobj.document));
+}
+
+pub fn modernRemoveAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const name = try dom.zstr(ctx, try dom.args(ctx, a).str(0, "qualifiedName"));
+    const self = try this(ctx);
+    if (getAttributeOrNsDecl(self.intern, self.node, name)) |attrp| _ = removeAttributeNode(self.node, attrp, self.intern.nobj.document);
+    return dom.null_result;
 }
 
 pub fn getAttributeNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     const name = try dom.zstr(ctx, try dom.args(ctx, a).str(0, "qualifiedName"));
     const self = try this(ctx);
-    const attrp = getAttributeOrNsDecl(self.node, name) orelse return dom.false_result;
+    const attrp = getAttributeOrNsDecl(self.intern, self.node, name) orelse return if (dom.followSpecIntern(self.intern)) dom.null_result else dom.false_result;
     if (attrp.type == c.XML_NAMESPACE_DECL) {
         // the parent outlives its fake child
         self.intern.obj().retain();
@@ -315,13 +359,19 @@ pub fn getAttributeNode(ctx: *NativeContext, a: []const Value) RuntimeError!Nati
     return dom.retObj(ctx, attrp, self.intern);
 }
 
-fn setAttributeNodeCommon(ctx: *NativeContext, a: []const Value, use_ns: bool) RuntimeError!NativeResult {
-    const node_obj = try dom.args(ctx, a).object(0, "attr", "DOMAttr");
+fn setAttributeNodeCommon(ctx: *NativeContext, a: []const Value, use_ns: bool, modern: bool) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).object(0, "attr", if (modern) "Dom\\Attr" else "DOMAttr");
     const self = try this(ctx);
     const nodep = self.node;
     const attr_got = try dom.getObj(ctx, node_obj);
     const attrp: *c.xmlAttr = @ptrCast(attr_got.node);
-    if (!(attrp.doc == null or attrp.doc == nodep.doc)) {
+    if (modern) {
+        if (attrp.parent != null and attrp.parent != nodep) {
+            try dom.throwError(ctx, .inuse_attribute, true);
+            return thrown();
+        }
+        if (attrp.doc != null and attrp.doc != nodep.doc) _ = @import("document.zig").adoptNode(@ptrCast(attrp), self.intern, nodep.doc);
+    } else if (!(attrp.doc == null or attrp.doc == nodep.doc)) {
         try dom.throwError(ctx, .wrong_document, dom.strictError(self.intern.nobj.document));
         return dom.false_result;
     }
@@ -346,22 +396,38 @@ fn setAttributeNodeCommon(ctx: *NativeContext, a: []const Value, use_ns: bool) R
         if (self.intern.nobj.document) |d| dom.setDocumentRefPointersAttr(attrp, d);
     }
     _ = c.xmlAddChild(nodep, @ptrCast(attrp));
-    dom.markIdsModified(self.intern.nobj.document);
-    node.reconcileAttributeNamespaceAfterInsertion(attrp);
+    if (!modern) {
+        dom.markIdsModified(self.intern.nobj.document);
+        node.reconcileAttributeNamespaceAfterInsertion(attrp);
+    } else {
+        checkRegisterAttributeId(attrp, self.intern.nobj.document);
+    }
     if (existattrp) |e| return dom.retObj(ctx, @ptrCast(e), self.intern);
     return dom.null_result;
 }
 
 pub fn setAttributeNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    return setAttributeNodeCommon(ctx, a, false);
+    return setAttributeNodeCommon(ctx, a, false, false);
 }
 
 pub fn setAttributeNodeNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    return setAttributeNodeCommon(ctx, a, true);
+    return setAttributeNodeCommon(ctx, a, true, false);
+}
+
+pub fn modernSetAttributeNodeNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return setAttributeNodeCommon(ctx, a, true, true);
 }
 
 pub fn removeAttributeNodeMethod(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    const node_obj = try dom.args(ctx, a).object(0, "attr", "DOMAttr");
+    return removeAttributeNodeOf(ctx, a, "DOMAttr");
+}
+
+pub fn modernRemoveAttributeNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return removeAttributeNodeOf(ctx, a, "Dom\\Attr");
+}
+
+fn removeAttributeNodeOf(ctx: *NativeContext, a: []const Value, ce: []const u8) RuntimeError!NativeResult {
+    const node_obj = try dom.args(ctx, a).object(0, "attr", ce);
     const self = try this(ctx);
     const attrp = (try dom.getObj(ctx, node_obj)).node;
     if (attrp.parent != self.node) {
@@ -380,27 +446,64 @@ fn pathArg(ctx: *NativeContext, p: dom.Args, idx: usize, name: []const u8) Runti
 }
 
 pub fn getElementsByTagName(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return getElementsByTagNameAs(ctx, a, "DOMNodeList");
+}
+
+pub fn modernGetElementsByTagName(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return getElementsByTagNameAs(ctx, a, "Dom\\HTMLCollection");
+}
+
+fn getElementsByTagNameAs(ctx: *NativeContext, a: []const Value, iter_ce: []const u8) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
     const name = try pathArg(ctx, p, 0, "qualifiedName");
     if (name.len > std.math.maxInt(c_int)) return p.valueError(0, "qualifiedName", "is too long");
     const i = try dom.thisIntern(ctx);
-    return NativeResult.borrowed(try node.newMap(ctx, "DOMNodeList", i, null, name, null, &obj_map.by_tag_name));
+    return NativeResult.borrowed(try node.newMap(ctx, iter_ce, i, null, name, null, &obj_map.by_tag_name));
 }
 
 pub fn getElementsByTagNameNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return getElementsByTagNameNsAs(ctx, a, "DOMNodeList");
+}
+
+pub fn modernGetElementsByTagNameNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return getElementsByTagNameNsAs(ctx, a, "Dom\\HTMLCollection");
+}
+
+fn getElementsByTagNameNsAs(ctx: *NativeContext, a: []const Value, iter_ce: []const u8) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
     const uri: []const u8 = if (a.len > 0 and a[0] == .null) "" else try pathArg(ctx, p, 0, "namespace");
     const name = try pathArg(ctx, p, 1, "localName");
+    if (uri.len > std.math.maxInt(c_int)) return p.valueError(0, "namespace", "is too long");
+    if (name.len > std.math.maxInt(c_int)) return p.valueError(1, "localName", "is too long");
     const i = try dom.thisIntern(ctx);
-    return NativeResult.borrowed(try node.newMap(ctx, "DOMNodeList", i, null, name, uri, &obj_map.by_tag_name));
+    return NativeResult.borrowed(try node.newMap(ctx, iter_ce, i, null, name, uri, &obj_map.by_tag_name));
+}
+
+pub fn getElementsByClassName(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const class_names = try pathArg(ctx, p, 0, "classNames");
+    if (class_names.len > std.math.maxInt(c_int)) return p.valueError(0, "classNames", "is too long");
+    const i = try dom.thisIntern(ctx);
+    const quirks = if (i.nobj.document) |d| d.quirks_mode == .quirks else false;
+    const token_set = @import("token_list.zig").orderedSetParserNew(class_names, quirks);
+    if (token_set.count == 0) {
+        token_set.deinit();
+        std.heap.c_allocator.destroy(token_set);
+        return NativeResult.borrowed(try node.newMap(ctx, "Dom\\HTMLCollection", i, null, null, null, &obj_map.noop));
+    }
+    const v = try node.newMap(ctx, "Dom\\HTMLCollection", i, null, null, null, &obj_map.by_class_name);
+    dom.intern(v.object).?.map.?.token_set = token_set;
+    return NativeResult.borrowed(v);
 }
 
 // dom_get_attribute_ns: the value and whether it is a libxml copy
-fn getAttributeNs(ctx: *NativeContext, elemp: *c.xmlNode, uri: ?[]const u8, name: []const u8) RuntimeError!?struct { value: [*c]const u8, free: bool } {
+fn getAttributeNs(ctx: *NativeContext, i: *const DomObject, elemp: *c.xmlNode, uri_in: ?[]const u8, name: []const u8) RuntimeError!?struct { value: [*c]const u8, free: bool } {
+    const follow_spec = dom.followSpecIntern(i);
+    const uri = if (follow_spec and uri_in != null and uri_in.?.len == 0) null else uri_in;
     const name_z = try dom.zstr(ctx, name);
     const uri_z: ?[*:0]const u8 = if (uri) |u| (try dom.zstr(ctx, u)).ptr else null;
     if (c.xmlGetNsProp(elemp, name_z.ptr, uri_z)) |strattr| return .{ .value = strattr, .free = true };
-    if (uri != null and std.mem.eql(u8, uri.?, dom.DOM_XMLNS_NS_URI)) {
+    if (!follow_spec and uri != null and std.mem.eql(u8, uri.?, dom.DOM_XMLNS_NS_URI)) {
         const nsptr = dom.getNsDecl(elemp, name) orelse return null;
         return .{ .value = nsptr.href, .free = false };
     }
@@ -412,7 +515,7 @@ pub fn getAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Native
     const uri = try p.strOrNull(0, "namespace");
     const name = try p.str(1, "localName");
     const self = try this(ctx);
-    const result = try getAttributeNs(ctx, self.node, uri, name) orelse return dom.strResult(ctx, "");
+    const result = try getAttributeNs(ctx, self.intern, self.node, uri, name) orelse return if (dom.followSpecIntern(self.intern)) dom.null_result else dom.strResult(ctx, "");
     defer if (result.free) c.xmlFree.?(@constCast(result.value));
     return dom.cstrResult(ctx, result.value);
 }
@@ -484,8 +587,24 @@ pub fn setAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Native
     const name = try p.str(1, "qualifiedName");
     const value = try dom.zstr(ctx, try p.str(2, "value"));
     const self = try this(ctx);
-    try setAttributeNsLegacy(ctx, self.intern, self.node, uri, name, value);
+    if (dom.followSpecIntern(self.intern)) {
+        try setAttributeNsModern(ctx, self.intern, self.node, uri, name, value);
+    } else {
+        try setAttributeNsLegacy(ctx, self.intern, self.node, uri, name, value);
+    }
     return dom.null_result;
+}
+
+// dom_set_attribute_ns_modern
+fn setAttributeNsModern(ctx: *NativeContext, i: *DomObject, elemp: *c.xmlNode, uri: ?[]const u8, name: []const u8, value: [:0]const u8) RuntimeError!void {
+    var q: dom.QName = .{};
+    defer q.free();
+    const errorcode = dom.validateAndExtract(uri, try dom.zstr(ctx, name), &q);
+    if (errorcode != .none) return dom.throwError(ctx, errorcode, true);
+    const mapper = dom.nsc.getNsMapper(i);
+    const ns = dom.nsc.getNs(mapper, q.pre(), uri);
+    const attr = dom.setAttributeValue(elemp, ns, q.localname, value.ptr) orelse return dom.throwError(ctx, .invalid_state, true);
+    checkRegisterAttributeId(attr, i.nobj.document);
 }
 
 fn removeEliminatedNsSingle(n: *c.xmlNode, eliminated: *c.xmlNs) void {
@@ -537,17 +656,18 @@ pub fn removeAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     const name = try p.str(1, "localName");
     const self = try this(ctx);
     const nodep = self.node;
+    const follow_spec = dom.followSpecIntern(self.intern);
     const name_z = try dom.zstr(ctx, name);
-    const uri_z: ?[*:0]const u8 = if (uri) |u| (try dom.zstr(ctx, u)).ptr else null;
+    const uri_z: ?[*:0]const u8 = if (uri) |u| (if (follow_spec and u.len == 0) null else (try dom.zstr(ctx, u)).ptr) else null;
     const attrp = c.xmlHasNsProp(nodep, name_z.ptr, uri_z);
-    if (dom.getNsDecl(nodep, name)) |nsptr| {
+    if (!follow_spec) if (dom.getNsDecl(nodep, name)) |nsptr| {
         if (c.xmlStrEqual(uri_z, nsptr.href) != 0) {
             eliminateNs(nodep, nsptr);
             libxml.invalidateNodeListCache(self.intern.nobj.document);
         } else {
             return dom.null_result;
         }
-    }
+    };
     if (attrp) |at| if (at.*.type != c.XML_ATTRIBUTE_DECL) {
         if (dom.objectGetData(@ptrCast(at)) == null) {
             dom.nodeListUnlink(at.*.children);
@@ -566,10 +686,11 @@ pub fn getAttributeNodeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Na
     const uri = try p.strOrNull(0, "namespace");
     const name = try p.str(1, "localName");
     const self = try this(ctx);
+    const follow_spec = dom.followSpecIntern(self.intern);
     const name_z = try dom.zstr(ctx, name);
-    const uri_z: ?[*:0]const u8 = if (uri) |u| (try dom.zstr(ctx, u)).ptr else null;
+    const uri_z: ?[*:0]const u8 = if (uri) |u| (if (follow_spec and u.len == 0) null else (try dom.zstr(ctx, u)).ptr) else null;
     const attrp = c.xmlHasNsProp(self.node, name_z.ptr, uri_z) orelse {
-        if (uri != null and std.mem.eql(u8, uri.?, dom.DOM_XMLNS_NS_URI)) {
+        if (!follow_spec and uri != null and std.mem.eql(u8, uri.?, dom.DOM_XMLNS_NS_URI)) {
             if (dom.getNsDecl(self.node, name)) |nsptr| {
                 self.intern.obj().retain();
                 return NativeResult.borrowed(try dom.createFakeNamespaceDecl(ctx, self.node, nsptr, self.intern));
@@ -583,7 +704,7 @@ pub fn getAttributeNodeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Na
 pub fn hasAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     const name = try dom.zstr(ctx, try dom.args(ctx, a).str(0, "qualifiedName"));
     const self = try this(ctx);
-    return dom.boolResult(getAttributeOrNsDecl(self.node, name) != null);
+    return dom.boolResult(getAttributeOrNsDecl(self.intern, self.node, name) != null);
 }
 
 pub fn hasAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
@@ -591,7 +712,7 @@ pub fn hasAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Native
     const uri = try p.strOrNull(0, "namespace");
     const name = try p.str(1, "localName");
     const self = try this(ctx);
-    const result = try getAttributeNs(ctx, self.node, uri, name) orelse return dom.false_result;
+    const result = try getAttributeNs(ctx, self.intern, self.node, uri, name) orelse return dom.false_result;
     if (result.free) c.xmlFree.?(@constCast(result.value));
     return dom.true_result;
 }
@@ -637,8 +758,16 @@ pub fn setIdAttributeNS(ctx: *NativeContext, a: []const Value) RuntimeError!Nati
 }
 
 pub fn setIdAttributeNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return setIdAttributeNodeOf(ctx, a, "DOMAttr");
+}
+
+pub fn modernSetIdAttributeNode(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return setIdAttributeNodeOf(ctx, a, "Dom\\Attr");
+}
+
+fn setIdAttributeNodeOf(ctx: *NativeContext, a: []const Value, ce: []const u8) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
-    const node_obj = try p.object(0, "attr", "DOMAttr");
+    const node_obj = try p.object(0, "attr", ce);
     const is_id = try p.boolean(1, "isId", false);
     const self = try this(ctx);
     const attrp: *c.xmlAttr = @ptrCast((try dom.getObj(ctx, node_obj)).node);
@@ -735,14 +864,21 @@ pub fn toggleAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
     }
     var lower_buf: ?[]u8 = null;
     defer if (lower_buf) |b| ctx.allocator.free(b);
-    if (thisp.doc != null and thisp.doc.*.type == c.XML_HTML_DOCUMENT_NODE and thisp.ns == null) {
+    const follow_spec = dom.followSpecIntern(self.intern);
+    if (thisp.doc != null and thisp.doc.*.type == c.XML_HTML_DOCUMENT_NODE and
+        ((!follow_spec and thisp.ns == null) or (thisp.ns != null and c.xmlStrEqual(thisp.ns.*.href, dom.nsc.DOM_XHTML_NS_URI) != 0)))
+    {
         lower_buf = try ctx.allocator.alloc(u8, qname_s.len);
         _ = std.ascii.lowerString(lower_buf.?, qname_s);
         qname_s = lower_buf.?;
     }
     const qname = try dom.zstr(ctx, qname_s);
-    const attribute = getAttributeOrNsDecl(thisp, qname) orelse {
+    const attribute = getAttributeOrNsDecl(self.intern, thisp, qname) orelse {
         if (force == null or force.?) {
+            if (follow_spec) {
+                _ = c.xmlSetNsProp(thisp, null, qname.ptr, null);
+                return dom.true_result;
+            }
             var len: c_int = 0;
             const split = c.xmlSplitQName3(qname.ptr, &len);
             if (split == null or !(std.mem.startsWith(u8, qname_s, "xmlns:") and @as(usize, @intCast(len)) + 1 == "xmlns:".len)) {
@@ -756,6 +892,256 @@ pub fn toggleAttribute(ctx: *NativeContext, a: []const Value) RuntimeError!Nativ
     };
     if (force == null or !force.?) return dom.boolResult(!removeAttributeNode(thisp, attribute, self.intern.nobj.document));
     return dom.true_result;
+}
+
+// ---------------------------------------------------------------- the modern api
+
+// Z_PARAM_ENUM of Dom\AdjacentPosition
+fn whereArg(p: dom.Args, idx: usize) RuntimeError!Where {
+    const obj = try p.object(idx, "where", "Dom\\AdjacentPosition");
+    const name = obj.get("name");
+    const n = if (name == .string) name.string.bytes() else "";
+    if (std.mem.eql(u8, n, "BeforeBegin")) return .before_begin;
+    if (std.mem.eql(u8, n, "AfterBegin")) return .after_begin;
+    if (std.mem.eql(u8, n, "BeforeEnd")) return .before_end;
+    return .after_end;
+}
+
+pub fn modernInsertAdjacentElement(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const where = try whereArg(p, 0);
+    const element = try p.object(1, "element", "Dom\\Element");
+    const self = try this(ctx);
+    const other = try dom.getObj(ctx, element);
+    return switch (try insertAdjacent(ctx, where, self.node, self.intern, other.node)) {
+        .none => dom.null_result,
+        .ok => dom.retObj(ctx, other.node, other.intern),
+        .failed => thrown(),
+    };
+}
+
+pub fn modernInsertAdjacentText(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const where = try whereArg(p, 0);
+    const data = try p.str(1, "data");
+    const self = try this(ctx);
+    if (data.len > std.math.maxInt(c_int)) return p.valueError(1, "data", "is too long");
+    const z = try dom.zstr(ctx, data);
+    const otherp = c.xmlNewDocTextLen(self.node.doc, z.ptr, @intCast(data.len));
+    const result = try insertAdjacent(ctx, where, self.node, self.intern, otherp);
+    if (result == .none) c.xmlFreeNode(otherp);
+    return dom.null_result;
+}
+
+// https://html.spec.whatwg.org/#dom-element-insertadjacenthtml
+pub fn insertAdjacentHTML(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const where = try whereArg(p, 0);
+    const string = try p.str(1, "string");
+    const self = try this(ctx);
+    const thisp = self.node;
+    var context: *c.xmlNode = undefined;
+    switch (where) {
+        .before_begin, .after_end => {
+            const parent: ?*c.xmlNode = thisp.parent;
+            if (parent == null or dom.isDocument(parent.?)) {
+                try dom.throwError(ctx, .no_modification_allowed, true);
+                return thrown();
+            }
+            context = parent.?;
+        },
+        .after_begin, .before_end => context = thisp,
+    }
+    var created_context = false;
+    defer if (created_context) c.xmlFreeNode(context);
+    if (context.type != c.XML_ELEMENT_NODE or (dom.nsc.isHtmlAndDocumentIsHtml(context) and c.xmlStrEqual(context.name, "html") != 0)) {
+        const html_ns = dom.nsc.ensureHtmlNs(dom.nsc.getNsMapper(self.intern));
+        context = c.xmlNewDocNode(thisp.doc, html_ns, "body", null) orelse {
+            try dom.throwError(ctx, .invalid_state, true);
+            return thrown();
+        };
+        created_context = true;
+    }
+    const fragment = try @import("inner_outer_html_mixin.zig").parseFragment(ctx, self.intern, context, string) orelse return dom.null_result;
+    libxml.invalidateNodeListCache(self.intern.nobj.document);
+    const doc = self.intern.nobj.document;
+    switch (where) {
+        .before_begin => _ = try tree.preInsert(ctx, doc, fragment, thisp.parent, thisp),
+        .after_end => _ = try tree.preInsert(ctx, doc, fragment, thisp.parent, thisp.next),
+        .after_begin => _ = try tree.preInsert(ctx, doc, fragment, thisp, thisp.children),
+        .before_end => try tree.nodeAppend(ctx, doc, fragment, thisp),
+    }
+    return dom.null_result;
+}
+
+fn selectorsArg(ctx: *NativeContext, a: []const Value) RuntimeError![]const u8 {
+    return dom.args(ctx, a).str(0, "selectors");
+}
+
+pub fn querySelector(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const selectors = try selectorsArg(ctx, a);
+    const self = try this(ctx);
+    return @import("parentnode/css_selectors.zig").querySelector(ctx, self.node, self.intern, selectors);
+}
+
+pub fn querySelectorAll(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const selectors = try selectorsArg(ctx, a);
+    const self = try this(ctx);
+    return @import("parentnode/css_selectors.zig").querySelectorAll(ctx, self.node, self.intern, selectors);
+}
+
+pub fn matches(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const selectors = try selectorsArg(ctx, a);
+    const self = try this(ctx);
+    return @import("parentnode/css_selectors.zig").matches(ctx, self.node, self.intern, selectors);
+}
+
+pub fn closest(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const selectors = try selectorsArg(ctx, a);
+    const self = try this(ctx);
+    return @import("parentnode/css_selectors.zig").closest(ctx, self.node, self.intern, selectors);
+}
+
+pub fn substitutedNodeValueRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    const nodep = try dom.propNode(ctx, i);
+    const content = c.xmlNodeGetContent(nodep) orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return error.RuntimeError;
+    };
+    defer c.xmlFree.?(content);
+    return dom.ownedString(ctx, span(content));
+}
+
+pub fn substitutedNodeValueWrite(ctx: *NativeContext, i: *DomObject, newval: Value) RuntimeError!void {
+    const nodep = try dom.propNode(ctx, i);
+    libxml.invalidateNodeListCache(i.nobj.document);
+    dom.removeAllChildren(nodep);
+    const s: []const u8 = if (newval == .string) newval.string.bytes() else "";
+    const z = try dom.zstr(ctx, s);
+    _ = c.xmlNodeSetContentLen(nodep, z.ptr, @intCast(@min(s.len, std.math.maxInt(c_int))));
+}
+
+// dom_element_class_list_read: one token list per element ([SameObject])
+pub fn classListRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    if (dom.probe_object) |po| return .{ .object = po };
+    if (i.class_list == null) {
+        const obj = try ctx.createObject("Dom\\TokenList");
+        obj.retain();
+        i.class_list = obj;
+        try @import("token_list.zig").ctor(ctx, dom.intern(obj) orelse try dom.ensure(ctx.vm, obj), i);
+    }
+    return .{ .object = i.class_list.? };
+}
+
+// dom_element_get_in_scope_namespace_info: xpath's namespace nodes, nearest
+// declarations winning
+fn getInScopeNamespaceInfo(ctx: *NativeContext, mapper: *dom.nsc.NsMapper, result: *dom.PhpArray, nodep: *c.xmlNode, i: *DomObject) RuntimeError!void {
+    var table: std.StringArrayHashMapUnmanaged(?*c.xmlNs) = .empty;
+    defer table.deinit(ctx.allocator);
+    var cur: ?*c.xmlNode = nodep;
+    while (cur) |n| : (cur = n.parent) {
+        if (n.type != c.XML_ELEMENT_NODE) continue;
+        var last: ?*c.xmlAttr = null;
+        var attr: ?*c.xmlAttr = n.properties;
+        while (attr) |at| : (attr = at.next) last = at;
+        // reversed, as the walk up is
+        attr = last;
+        while (attr) |at| : (attr = at.prev) {
+            const ans: *c.xmlNs = at.ns orelse continue;
+            if (!dom.nsc.isFastEx(ans, dom.nsc.xmlns_token) or at.children == null or at.children.*.content == null) continue;
+            const prefix: ?[]const u8 = if (ans.prefix == null) null else span(at.name);
+            const key = prefix orelse "";
+            const ns = dom.nsc.getNs(mapper, prefix, span(at.children.*.content));
+            const gop = try table.getOrPut(ctx.allocator, key);
+            if (!gop.found_existing) gop.value_ptr.* = ns;
+        }
+    }
+    var idx = table.count();
+    while (idx > 0) {
+        idx -= 1;
+        const prefix = table.keys()[idx];
+        const ns = table.values()[idx];
+        const has_href = ns != null and ns.?.href != null and ns.?.href[0] != 0;
+        // "the value of the xmlns attribute for the nearest such element is non-empty"
+        if (prefix.len == 0 and !has_href) continue;
+        const obj = try ctx.createObject("Dom\\NamespaceInfo");
+        if (prefix.len != 0) try obj.setCopiedString(ctx.allocator, "prefix", prefix) else try obj.set(ctx.allocator, "prefix", .null);
+        if (has_href) try obj.setCopiedString(ctx.allocator, "namespaceURI", span(ns.?.href)) else try obj.set(ctx.allocator, "namespaceURI", .null);
+        try obj.set(ctx.allocator, "element", try dom.createObject(ctx, nodep, i));
+        try result.append(ctx.allocator, .{ .object = obj });
+    }
+}
+
+pub fn getInScopeNamespaces(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    try node.noArgs(ctx, a);
+    const self = try this(ctx);
+    const arr = try ctx.createArray();
+    try getInScopeNamespaceInfo(ctx, dom.nsc.getNsMapper(self.intern), arr, self.node, self.intern);
+    return NativeResult.borrowed(.{ .array = arr });
+}
+
+pub fn getDescendantNamespaces(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    try node.noArgs(ctx, a);
+    const self = try this(ctx);
+    const mapper = dom.nsc.getNsMapper(self.intern);
+    const arr = try ctx.createArray();
+    try getInScopeNamespaceInfo(ctx, mapper, arr, self.node, self.intern);
+    var cur: ?*c.xmlNode = self.node.children;
+    while (cur) |n| {
+        if (n.type == c.XML_ELEMENT_NODE) try getInScopeNamespaceInfo(ctx, mapper, arr, n, self.intern);
+        cur = dom.nextInTreeOrder(n, self.node);
+    }
+    return NativeResult.borrowed(.{ .array = arr });
+}
+
+// Dom\Element::rename, also Dom\Attr::rename
+pub fn rename(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const namespace_uri = try p.strOrNull(0, "namespaceURI");
+    const qualified_name = try p.str(1, "qualifiedName");
+    const self = try this(ctx);
+    const nodep = self.node;
+    var q: dom.QName = .{};
+    defer q.free();
+    const errorcode = dom.validateAndExtract(namespace_uri, try dom.zstr(ctx, qualified_name), &q);
+    if (errorcode != .none) {
+        try dom.throwError(ctx, errorcode, true);
+        return thrown();
+    }
+    if (nodep.type == c.XML_ATTRIBUTE_NODE) {
+        const uri_z: ?[*:0]const u8 = if (namespace_uri != null and namespace_uri.?.len > 0 and namespace_uri.?[0] != 0) (try dom.zstr(ctx, namespace_uri.?)).ptr else null;
+        const existing = c.xmlHasNsProp(nodep.parent, q.localname, uri_z);
+        if (existing != null and @as(*c.xmlNode, @ptrCast(existing.?)) != nodep) {
+            try dom.throwErrorMsg(ctx, .invalid_modification, "An attribute with the given name in the given namespace already exists", true);
+            return thrown();
+        }
+    } else {
+        const is_currently_html_ns = dom.nsc.isFast(nodep, dom.nsc.html_token);
+        const will_be_html_ns = namespace_uri != null and std.mem.eql(u8, namespace_uri.?, dom.nsc.DOM_XHTML_NS_URI);
+        if (is_currently_html_ns != will_be_html_ns) {
+            try dom.throwErrorMsg(ctx, .invalid_modification, if (is_currently_html_ns)
+                "It is not possible to move an element out of the HTML namespace because the HTML namespace is tied to the HTMLElement class"
+            else
+                "It is not possible to move an element into the HTML namespace because the HTML namespace is tied to the HTMLElement class", true);
+            return thrown();
+        }
+        if (is_currently_html_ns and c.xmlStrEqual(nodep.name, "template") != 0 and c.xmlStrEqual(q.localname, "template") == 0) {
+            try dom.throwErrorMsg(ctx, .invalid_modification, "It is not possible to rename the template element because it hosts a document fragment", true);
+            return thrown();
+        }
+    }
+    libxml.invalidateNodeListCache(self.intern.nobj.document);
+    const mapper = dom.nsc.getNsMapper(self.intern);
+    nodep.ns = dom.nsc.getNs(mapper, q.pre(), namespace_uri);
+    const dict = nodep.doc.*.dict;
+    if (c.xmlDictOwns(dict, nodep.name) != 1) c.xmlFree.?(@ptrCast(@constCast(nodep.name)));
+    if (c.xmlDictLookup(dict, q.localname, -1)) |copy| {
+        nodep.name = copy;
+    } else {
+        nodep.name = q.localname;
+        q.localname = null;
+    }
+    return dom.null_result;
 }
 
 pub const own_props = [_]dom.Prop{

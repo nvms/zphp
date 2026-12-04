@@ -122,6 +122,113 @@ pub fn createDocument(ctx: *NativeContext, a: []const Value) RuntimeError!Native
     return NativeResult.borrowed(v);
 }
 
+// ---------------------------------------------------------------- Dom\Implementation
+
+pub fn modernCreateDocumentType(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const name = try dom.zstr(ctx, try p.path(0, "qualifiedName"));
+    const publicid = try p.path(1, "publicId");
+    const systemid = try p.path(2, "systemId");
+    if (c.xmlValidateQName(name.ptr, 0) != 0) {
+        try dom.throwError(ctx, .namespace, true);
+        return error.RuntimeError;
+    }
+    const pch1: ?[*:0]const u8 = if (publicid.len > 0) (try dom.zstr(ctx, publicid)).ptr else null;
+    const pch2: ?[*:0]const u8 = if (systemid.len > 0) (try dom.zstr(ctx, systemid)).ptr else null;
+    const doctype = c.xmlCreateIntSubset(null, name.ptr, pch1, pch2) orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return error.RuntimeError;
+    };
+    const i = try dom.instantiateObjectHelper(ctx, "Dom\\DocumentType", @ptrCast(doctype), null);
+    return NativeResult.borrowed(.{ .object = i.obj() });
+}
+
+pub fn modernCreateDocument(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const uri: ?[]const u8 = if (a.len > 0 and a[0] == .null) null else try p.path(0, "namespace");
+    const qualified_name = try p.path(1, "qualifiedName");
+    const dtd = if (p.has(2)) try p.objectOrNull(2, "doctype", "Dom\\DocumentType") else null;
+    var doctype: ?*c.xmlDtd = null;
+    if (dtd) |d| doctype = @ptrCast((try dom.getObj(ctx, d)).node);
+    const pd = dom.private_data_mod.create();
+    var pd_owned = true;
+    defer if (pd_owned) dom.private_data_mod.destroy(pd);
+    const document: *c.xmlDoc = c.xmlNewDoc("1.0") orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return error.RuntimeError;
+    };
+    document.encoding = c.xmlStrdup("UTF-8");
+    var element: ?*c.xmlNode = null;
+    if (qualified_name.len != 0) {
+        var q: dom.QName = .{};
+        defer q.free();
+        const errorcode = dom.validateAndExtract(uri, try dom.zstr(ctx, qualified_name), &q);
+        if (errorcode != .none) {
+            c.xmlFreeDoc(document);
+            try dom.throwError(ctx, errorcode, true);
+            return error.RuntimeError;
+        }
+        const ns = dom.nsc.getNs(&pd.ns_mapper, q.pre(), uri);
+        element = c.xmlNewDocNode(document, ns, q.localname, null) orelse {
+            c.xmlFreeDoc(document);
+            try dom.throwError(ctx, .invalid_state, true);
+            return error.RuntimeError;
+        };
+    }
+    const i = try dom.instantiateObjectHelper(ctx, "Dom\\XMLDocument", @ptrCast(document), null);
+    @import("xml_document.zig").setXmlClass(i.nobj.document.?);
+    i.nobj.document.?.private_data = dom.private_data_mod.header(pd);
+    pd_owned = false;
+    if (doctype) |dt| {
+        _ = @import("document.zig").adoptNode(@ptrCast(dt), i, document);
+        _ = c.xmlAddChild(@ptrCast(document), @ptrCast(dt));
+        dt.doc = document;
+        document.intSubset = dt;
+    }
+    if (element) |e| _ = c.xmlAddChild(@ptrCast(document), e);
+    return NativeResult.borrowed(.{ .object = i.obj() });
+}
+
+pub fn createHTMLDocument(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    const p = dom.args(ctx, a);
+    const title: ?[:0]const u8 = if (p.has(0) and a[0] != .null) try dom.zstr(ctx, try p.path(0, "title")) else null;
+    const doc: *c.xmlDoc = dom.createHtmlDoc() orelse {
+        try dom.throwError(ctx, .invalid_state, true);
+        return error.RuntimeError;
+    };
+    doc.encoding = c.xmlStrdup("UTF-8");
+    const dtd = c.xmlCreateIntSubset(doc, "html", null, null);
+    const pd = dom.private_data_mod.create();
+    const html_ns = dom.nsc.ensureHtmlNs(&pd.ns_mapper);
+    const html_element = c.xmlNewDocRawNode(doc, html_ns, "html", null);
+    _ = c.xmlAddChild(@ptrCast(doc), html_element);
+    const head_element = c.xmlNewDocRawNode(doc, html_ns, "head", null);
+    _ = c.xmlAddChild(html_element, head_element);
+    var title_element: ?*c.xmlNode = null;
+    if (title) |t| {
+        title_element = c.xmlNewDocRawNode(doc, html_ns, "title", t.ptr);
+        _ = c.xmlAddChild(head_element, title_element);
+    }
+    const body_element = c.xmlNewDocRawNode(doc, html_ns, "body", null);
+    _ = c.xmlAddChild(html_element, body_element);
+    if (dtd == null or html_element == null or head_element == null or (title != null and title_element == null) or body_element == null) {
+        c.xmlFreeDoc(doc);
+        dom.private_data_mod.destroy(pd);
+        try dom.throwError(ctx, .invalid_state, true);
+        return error.RuntimeError;
+    }
+    const i = try dom.instantiateObjectHelper(ctx, "Dom\\HTMLDocument", @ptrCast(doc), null);
+    @import("xml_document.zig").setXmlClass(i.nobj.document.?);
+    i.nobj.document.?.private_data = dom.private_data_mod.header(pd);
+    return NativeResult.borrowed(.{ .object = i.obj() });
+}
+
+pub const modern_methods = [_]dom.Method{
+    .{ .name = "createDocumentType", .func = modernCreateDocumentType },
+    .{ .name = "createDocument", .func = modernCreateDocument },
+    .{ .name = "createHTMLDocument", .func = createHTMLDocument },
+};
+
 pub const methods = [_]dom.Method{
     .{ .name = "hasFeature", .func = hasFeature },
     .{ .name = "createDocumentType", .func = createDocumentType },

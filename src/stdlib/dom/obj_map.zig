@@ -22,8 +22,18 @@ pub const Handler = struct {
     get_item: *const fn (*NativeContext, *NNodeMap, i64) RuntimeError!Value,
     get_ns_named_item: *const fn (*NativeContext, *NNodeMap, []const u8, ?[]const u8) RuntimeError!?*c.xmlNode,
     has_ns_named_item: *const fn (*NativeContext, *NNodeMap, []const u8, ?[]const u8) RuntimeError!bool,
+    // an html collection's walk for namedItem()
+    collection_named_item_iter: ?*const fn (*NNodeMap, *CollectionIter) void = null,
     use_cache: bool,
     nameless: bool,
+};
+
+// php_dom_obj_map_collection_iter
+pub const CollectionIter = struct {
+    cur: i64 = 0,
+    next: i64 = 0,
+    candidate: ?*c.xmlNode = null,
+    basep: *c.xmlNode,
 };
 
 // dom_nnodemap_object
@@ -41,6 +51,8 @@ pub const NNodeMap = struct {
     cached_obj_index: i64 = 0,
     dict: ?*c.xmlDict = null,
     handler: *const Handler = &noop,
+    // getElementsByClassName's class names (php's map->array)
+    token_set: ?*@import("token_list.zig").TokenSet = null,
 
     pub fn create() !*NNodeMap {
         const m = try allocator.create(NNodeMap);
@@ -57,6 +69,10 @@ pub const NNodeMap = struct {
         if (self.array) |arr| if (vm) |v| v.releaseValue(.{ .array = arr });
         if (self.baseobj) |b| if (vm) |v| v.releaseValue(.{ .object = b.obj() });
         if (self.dict) |d| c.xmlDictFree(d);
+        if (self.token_set) |ts| {
+            ts.deinit();
+            allocator.destroy(ts);
+        }
         allocator.destroy(self);
     }
 
@@ -140,6 +156,27 @@ fn byTagNameLength(map: *NNodeMap) i64 {
     var count: i64 = 0;
     const basep = map.baseNode() orelse return 0;
     _ = dom.getElementsByTagNameNsRaw(basep, dom.firstChildOfContainer(basep), map.ns, map.localSlice(), map.local_lower orelse "", &count, std.math.maxInt(i64) - 1);
+    return count;
+}
+
+// dom_matches_class_name
+fn matchesClassName(map: *const NNodeMap, nodep: *const c.xmlNode) bool {
+    if (nodep.type != c.XML_ELEMENT_NODE) return false;
+    const classes = c.xmlHasNsProp(nodep, "class", null) orelse return false;
+    const v = libxml.attrValue(classes);
+    defer if (v.free) c.xmlFree.?(@ptrCast(@constCast(v.value)));
+    const quirks = if (map.baseobj.?.nobj.document) |d| d.quirks_mode == .quirks else false;
+    return @import("token_list.zig").orderedSetAllContained(map.token_set.?, std.mem.span(v.value), quirks);
+}
+
+fn byClassNameLength(map: *NNodeMap) i64 {
+    var count: i64 = 0;
+    const basep = map.baseNode() orelse return 0;
+    var nodep = dom.firstChildOfContainer(basep);
+    while (nodep) |n| {
+        if (matchesClassName(map, n)) count += 1;
+        nodep = dom.nextInTreeOrder(n, basep);
+    }
     return count;
 }
 
@@ -258,6 +295,46 @@ fn byTagNameItem(ctx: *NativeContext, map: *NNodeMap, index: i64) RuntimeError!V
     return v;
 }
 
+fn byClassNameItem(ctx: *NativeContext, map: *NNodeMap, index: i64) RuntimeError!Value {
+    var itemnode: ?*c.xmlNode = null;
+    if (map.baseNode()) |nodep| if (index >= 0) {
+        var sp = startPoint(ctx.vm, map, nodep, index);
+        if (sp.node) |n| {
+            itemnode = n;
+        } else {
+            itemnode = dom.firstChildOfContainer(nodep);
+            while (itemnode != null and !matchesClassName(map, itemnode.?)) itemnode = dom.nextInTreeOrder(itemnode.?, nodep);
+        }
+        while (sp.index > 0 and itemnode != null) : (sp.index -= 1) {
+            itemnode = dom.nextInTreeOrder(itemnode.?, nodep);
+            while (itemnode != null and !matchesClassName(map, itemnode.?)) itemnode = dom.nextInTreeOrder(itemnode.?, nodep);
+        }
+    };
+    const v = try retNode(ctx, map, itemnode);
+    if (itemnode) |n| cacheObj(ctx.vm, map, n, index, v);
+    return v;
+}
+
+fn namedItemElementsIter(_: *NNodeMap, iter: *CollectionIter) void {
+    iter.candidate = if (iter.candidate) |cand| cand.next else iter.basep.children;
+    while (iter.candidate != null and iter.candidate.?.type != c.XML_ELEMENT_NODE) iter.candidate = iter.candidate.?.next;
+}
+
+fn namedItemNullIter(_: *NNodeMap, _: *CollectionIter) void {}
+
+fn namedItemByTagNameIter(map: *NNodeMap, iter: *CollectionIter) void {
+    const nodep = iter.candidate orelse iter.basep.children;
+    iter.candidate = dom.getElementsByTagNameNsRaw(iter.basep, nodep, map.ns, map.localSlice(), map.local_lower orelse "", &iter.cur, iter.next);
+    iter.next = iter.cur + 1;
+}
+
+fn namedItemByClassNameIter(map: *NNodeMap, iter: *CollectionIter) void {
+    const basep = iter.basep;
+    var nodep = if (iter.candidate) |cand| dom.nextInTreeOrder(cand, basep) else dom.firstChildOfContainer(basep);
+    while (nodep != null and !matchesClassName(map, nodep.?)) nodep = dom.nextInTreeOrder(nodep.?, basep);
+    iter.candidate = nodep;
+}
+
 fn nullItem(_: *NativeContext, _: *NNodeMap, _: i64) RuntimeError!Value {
     return .null;
 }
@@ -347,6 +424,7 @@ fn namedProp(ctx: *NativeContext, map: *NNodeMap, named: []const u8, ns: ?[]cons
         if (itemnode) |it| if (it.type == c.XML_ATTRIBUTE_DECL) return null;
         return itemnode;
     }
+    if (dom.followSpecIntern(map.baseobj)) return @ptrCast(dom.getAttributeNodeByName(nodep, named));
     return @ptrCast(c.xmlHasProp(nodep, name_z.ptr));
 }
 
@@ -363,10 +441,11 @@ fn hasNamedNull(_: *NativeContext, _: *NNodeMap, _: []const u8, _: ?[]const u8) 
 }
 
 pub const attributes = Handler{ .length = propLength, .get_item = attributesItem, .get_ns_named_item = namedProp, .has_ns_named_item = hasNamedProp, .use_cache = false, .nameless = false };
-pub const by_tag_name = Handler{ .length = byTagNameLength, .get_item = byTagNameItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .use_cache = true, .nameless = true };
+pub const by_tag_name = Handler{ .length = byTagNameLength, .get_item = byTagNameItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .collection_named_item_iter = namedItemByTagNameIter, .use_cache = true, .nameless = true };
+pub const by_class_name = Handler{ .length = byClassNameLength, .get_item = byClassNameItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .collection_named_item_iter = namedItemByClassNameIter, .use_cache = true, .nameless = true };
 pub const child_nodes = Handler{ .length = nodesLength, .get_item = nodesItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .use_cache = true, .nameless = true };
 pub const nodeset = Handler{ .length = nodesetLength, .get_item = nodesetItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .use_cache = false, .nameless = true };
 pub const entities = Handler{ .length = xmlhtLength, .get_item = entityItem, .get_ns_named_item = namedEntity, .has_ns_named_item = hasNamedXmlht, .use_cache = false, .nameless = false };
 pub const notations = Handler{ .length = xmlhtLength, .get_item = notationItem, .get_ns_named_item = namedNotation, .has_ns_named_item = hasNamedXmlht, .use_cache = false, .nameless = false };
-pub const child_elements = Handler{ .length = elementsLength, .get_item = elementsItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .use_cache = true, .nameless = true };
-pub const noop = Handler{ .length = zeroLength, .get_item = nullItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .use_cache = false, .nameless = true };
+pub const child_elements = Handler{ .length = elementsLength, .get_item = elementsItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .collection_named_item_iter = namedItemElementsIter, .use_cache = true, .nameless = true };
+pub const noop = Handler{ .length = zeroLength, .get_item = nullItem, .get_ns_named_item = namedNull, .has_ns_named_item = hasNamedNull, .collection_named_item_iter = namedItemNullIter, .use_cache = false, .nameless = true };

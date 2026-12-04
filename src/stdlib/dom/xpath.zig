@@ -111,8 +111,16 @@ fn xpathOf(ctx: *NativeContext) RuntimeError!*DomObject {
 }
 
 pub fn construct(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return constructAs(ctx, a, "DOMDocument");
+}
+
+pub fn modernConstruct(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return constructAs(ctx, a, "Dom\\Document");
+}
+
+fn constructAs(ctx: *NativeContext, a: []const Value, document_ce: []const u8) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
-    const doc = try p.object(0, "document", "DOMDocument");
+    const doc = try p.object(0, "document", document_ce);
     const register_node_ns = if (p.has(1)) try p.boolean(1, "registerNodeNS", true) else true;
     const i = try xpathOf(ctx);
     const x = i.xpath.?;
@@ -177,15 +185,16 @@ pub fn registerNamespace(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
 const EvalType = enum { query, evaluate };
 
 // php_xpath_eval
-fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType) RuntimeError!NativeResult {
+fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType, modern: bool) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
     const i = try xpathOf(ctx);
     const x = i.xpath.?;
     const expr = try dom.zstr(ctx, try p.str(0, "expression"));
-    const context = if (p.has(1)) try p.objectOrNull(1, "contextNode", "DOMNode") else null;
+    const context = if (p.has(1)) (if (modern) try p.objectOrNull(1, "contextNode", "Dom\\Node") else try p.objectOrNull(1, "contextNode", "DOMNode")) else null;
     const register_node_ns = if (p.has(2)) try p.boolean(2, "registerNodeNS", true) else x.register_node_ns;
     const ctxp = x.ctx orelse return invalidContext(ctx);
     const docp: *c.xmlDoc = ctxp.*.doc orelse {
+        if (modern) return dom.throwFmt(ctx, "Error", "Invalid XPath Document Pointer", .{});
         try dom.warn(ctx, "Invalid XPath Document Pointer", .{});
         return dom.false_result;
     };
@@ -198,15 +207,11 @@ fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType) Runtime
     const old_namespaces = ctxp.*.namespaces;
     const old_nsnr = ctxp.*.nsNr;
     ctxp.*.node = nodep;
-    var ns_list: [*c][*c]c.xmlNs = null;
+    var in_scope: ?dom.nsc.InScopeNs = null;
     if (register_node_ns and nodep != null) {
-        ns_list = c.xmlGetNsList(docp, nodep);
-        var count: c_int = 0;
-        if (ns_list != null) {
-            while (ns_list[@intCast(count)] != null) count += 1;
-        }
-        ctxp.*.namespaces = ns_list;
-        ctxp.*.nsNr = count;
+        in_scope = if (modern) dom.nsc.getInScopeNs(dom.nsc.getNsMapper(i), nodep.?, false) else dom.nsc.getInScopeNsLegacy(nodep.?);
+        ctxp.*.namespaces = @ptrCast(in_scope.?.list.ptr);
+        ctxp.*.nsNr = @intCast(in_scope.?.list.len);
     }
     x.evaluation_depth += 1;
     const xpathobjp = c.xmlXPathEvalExpression(expr.ptr, ctxp);
@@ -214,11 +219,17 @@ fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType) Runtime
     ctxp.*.node = old_node;
     ctxp.*.namespaces = old_namespaces;
     ctxp.*.nsNr = old_nsnr;
-    if (ns_list != null) c.xmlFree.?(@ptrCast(ns_list));
+    if (in_scope) |*s| s.deinit();
     try dom.checkDeferred(ctx);
 
-    // libxml already warned
-    const obj = xpathobjp orelse return dom.false_result;
+    const obj = xpathobjp orelse {
+        if (modern) {
+            if (ctx.vm.pending_exception == null) return dom.throwFmt(ctx, "Error", "Could not evaluate XPath expression", .{});
+            return error.RuntimeError;
+        }
+        // libxml already warned
+        return dom.false_result;
+    };
     defer c.xmlXPathFreeObject(obj);
     const xpath_type: @TypeOf(obj.*.type) = if (eval_type == .query) @intCast(c.XPATH_NODESET) else obj.*.type;
     switch (xpath_type) {
@@ -231,6 +242,12 @@ fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType) Runtime
                 for (0..@intCast(set.*.nodeNr)) |idx| {
                     const node: *c.xmlNode = set.*.nodeTab[idx];
                     var child: Value = undefined;
+                    if (node.type == c.XML_NAMESPACE_DECL and modern) {
+                        if (ctx.vm.pending_exception == null) {
+                            try dom.throwErrorMsg(ctx, .not_supported, "The namespace axis is not well-defined in the living DOM specification. Use Dom\\Element::getInScopeNamespaces() or Dom\\Element::getDescendantNamespaces() instead.", true);
+                        }
+                        break;
+                    }
                     if (node.type == c.XML_NAMESPACE_DECL) {
                         const nsparent: *c.xmlNode = @ptrCast(@alignCast(node._private));
                         const original: *c.xmlNs = @ptrCast(node);
@@ -244,7 +261,7 @@ fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType) Runtime
                     try arr.append(ctx.allocator, child);
                 }
             };
-            const list = try ctx.createObject("DOMNodeList");
+            const list = try ctx.createObject(if (modern) "Dom\\NodeList" else "DOMNodeList");
             const li = try dom.ensure(ctx.vm, list);
             const map = li.map.?;
             map.array = arr;
@@ -260,11 +277,19 @@ fn xpathEval(ctx: *NativeContext, a: []const Value, eval_type: EvalType) Runtime
 }
 
 pub fn query(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    return xpathEval(ctx, a, .query);
+    return xpathEval(ctx, a, .query, false);
 }
 
 pub fn evaluate(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
-    return xpathEval(ctx, a, .evaluate);
+    return xpathEval(ctx, a, .evaluate, false);
+}
+
+pub fn modernQuery(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return xpathEval(ctx, a, .query, true);
+}
+
+pub fn modernEvaluate(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
+    return xpathEval(ctx, a, .evaluate, true);
 }
 
 pub fn registerPhpFunctions(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {

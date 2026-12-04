@@ -196,6 +196,7 @@ const c_import_specs = [_]CImport{
     .{ .name = "c_gd", .pkgs = &.{"gdlib"} },
     .{ .name = "c_ldap", .pkgs = &.{"ldap"} },
     .{ .name = "c_libxml_tree", .pkgs = &.{"libxml-2.0"} },
+    .{ .name = "c_lexbor", .pkgs = &.{} },
     .{ .name = "c_mysql", .pkgs = &.{ "mysqlclient", "libmariadb" } },
     .{ .name = "c_openssl", .pkgs = &.{"openssl"} },
     .{ .name = "c_tls", .pkgs = &.{"openssl"} },

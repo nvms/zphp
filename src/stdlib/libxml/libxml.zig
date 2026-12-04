@@ -82,6 +82,24 @@ pub const RefObj = struct {
     refcount: u32,
     class_type: ClassType = .unset,
     quirks_mode: QuirksMode = .no_quirks,
+    handlers: *const DocumentHandlers = &default_document_handlers,
+};
+
+// php_libxml_document_handlers: how a document's saves serialize it (the
+// modern dom swaps in its own xml serializer). string results belong to
+// the caller (freeDump)
+pub const DocumentHandlers = struct {
+    dump_node_to_str: *const fn (?*c.xmlDoc, *c.xmlNode, bool, [*c]const u8) ?[]u8,
+    dump_doc_to_str: *const fn (*c.xmlDoc, c_int, [*c]const u8) ?[]u8,
+    dump_node_to_file: *const fn ([*:0]const u8, ?*c.xmlDoc, *c.xmlNode, bool, [*c]const u8) i64,
+    dump_doc_to_file: *const fn ([*:0]const u8, *c.xmlDoc, bool, [*c]const u8) i64,
+};
+
+pub const default_document_handlers: DocumentHandlers = .{
+    .dump_node_to_str = dumpNodeToStr,
+    .dump_doc_to_str = dumpDocToStr,
+    .dump_node_to_file = dumpNodeToFile,
+    .dump_doc_to_file = dumpDocToFile,
 };
 
 // php_libxml_node_ptr: a node's _private, counting the objects on it
@@ -883,6 +901,14 @@ fn ioWrite(context: ?*anyopaque, buffer: [*c]const u8, len: c_int) callconv(.c) 
     return @intCast(n orelse return -1);
 }
 
+// php_stream_tell on the stream an output buffer from
+// xmlOutputBufferCreateFilename writes to
+pub fn outputBufferTell(out: *c.xmlOutputBuffer) i64 {
+    const io: *IoContext = @ptrCast(@alignCast(out.context orelse return -1));
+    var ctx = ioCtx(io.vm);
+    return streams.tell(&ctx, io.stream) catch -1;
+}
+
 fn ioClose(context: ?*anyopaque) callconv(.c) c_int {
     const io: *IoContext = @ptrCast(@alignCast(context orelse return -1));
     var ctx = ioCtx(io.vm);
@@ -1266,7 +1292,7 @@ pub fn nodeObjectOf(obj: *PhpObject) ?*NodeObject {
 
 // ---------------------------------------------------------------- default document handlers
 
-fn writeSmartStr(context: ?*anyopaque, buffer: [*c]const u8, len: c_int) callconv(.c) c_int {
+pub fn writeSmartStr(context: ?*anyopaque, buffer: [*c]const u8, len: c_int) callconv(.c) c_int {
     const list: *std.ArrayListUnmanaged(u8) = @ptrCast(@alignCast(context.?));
     if (len <= 0) return 0;
     list.appendSlice(allocator, buffer[0..@intCast(len)]) catch return -1;
@@ -1368,3 +1394,4 @@ pub fn register(vm: *VM, a: std.mem.Allocator) !void {
 }
 
 pub extern fn zphp_libxml_save_no_empty_tags(value: c_int) callconv(.c) c_int;
+pub extern fn zphp_libxml_get_save_no_empty_tags() callconv(.c) c_int;

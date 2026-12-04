@@ -24,6 +24,8 @@ pub const NativeFn = *const fn (*NativeContext, []const Value) RuntimeError!Nati
 pub const domexception = @import("domexception.zig");
 pub const ErrorCode = domexception.ErrorCode;
 const obj_map = @import("obj_map.zig");
+pub const nsc = @import("namespace_compat.zig");
+pub const private_data_mod = @import("private_data.zig");
 
 const allocator = std.heap.c_allocator;
 
@@ -32,7 +34,7 @@ pub const DOM_XMLNS_NS_URI = "http://www.w3.org/2000/xmlns/";
 
 // ---------------------------------------------------------------- the dom object
 
-pub const Kind = enum { node, map, xpath, plain };
+pub const Kind = enum { node, map, xpath, plain, token_list };
 
 // dom_object: the node a DOMNode wraps (php's ptr), the document's reference
 // object, and what the list, map and xpath classes keep in ptr instead
@@ -45,6 +47,15 @@ pub const DomObject = struct {
     xpath: ?*@import("xpath.zig").XPathState = null,
     // DOMNameSpaceNode: the object of the element whose declaration it is
     parent_intern: ?*DomObject = null,
+    // Dom\TokenList: dom_token_list_object
+    token_list: ?*@import("token_list.zig").TokenList = null,
+    // the [SameObject] values php caches in a property slot: an element's
+    // classList, and the children collection of an element, document or
+    // fragment; a clone starts without them
+    class_list: ?*PhpObject = null,
+    children: ?*PhpObject = null,
+    // a modern document's implementation, which a clone shares
+    implementation: ?*PhpObject = null,
 
     pub fn obj(self: *const DomObject) *PhpObject {
         return self.nobj.obj.?;
@@ -61,6 +72,7 @@ pub const DomObject = struct {
             .map => self.map != null,
             .xpath => if (self.xpath) |x| x.ctx != null else false,
             .plain => true,
+            .token_list => self.token_list != null,
         };
     }
 };
@@ -75,9 +87,12 @@ pub fn intern(obj: *const PhpObject) ?*DomObject {
 }
 
 fn kindOf(vm: *VM, class_name: []const u8) Kind {
-    if (vm.isInstanceOf(class_name, "DOMNodeList") or vm.isInstanceOf(class_name, "DOMNamedNodeMap")) return .map;
-    if (vm.isInstanceOf(class_name, "DOMXPath")) return .xpath;
-    if (vm.isInstanceOf(class_name, "DOMImplementation")) return .plain;
+    if (vm.isInstanceOf(class_name, "DOMNodeList") or vm.isInstanceOf(class_name, "DOMNamedNodeMap") or
+        vm.isInstanceOf(class_name, "Dom\\NodeList") or vm.isInstanceOf(class_name, "Dom\\NamedNodeMap") or
+        vm.isInstanceOf(class_name, "Dom\\DtdNamedNodeMap") or vm.isInstanceOf(class_name, "Dom\\HTMLCollection")) return .map;
+    if (vm.isInstanceOf(class_name, "DOMXPath") or vm.isInstanceOf(class_name, "Dom\\XPath")) return .xpath;
+    if (vm.isInstanceOf(class_name, "DOMImplementation") or vm.isInstanceOf(class_name, "Dom\\Implementation")) return .plain;
+    if (vm.isInstanceOf(class_name, "Dom\\TokenList")) return .token_list;
     return .node;
 }
 
@@ -283,6 +298,7 @@ fn copyDocumentRef(source_doc: ?*libxml.RefObj, dest_doc: ?*libxml.RefObj) void 
         dest.classmap = copy;
     }
     dst.class_type = src.class_type;
+    dst.handlers = src.handlers;
 }
 
 // dom_set_doc_classmap
@@ -518,6 +534,27 @@ pub fn normalizeLegacy(nodep: *c.xmlNode) void {
     }
 }
 
+// php_dom_normalize_modern
+pub fn normalizeModern(this_node: *c.xmlNode) void {
+    if (stackOverflowed()) return;
+    var node: ?*c.xmlNode = this_node.children;
+    while (node) |n| {
+        if (n.type == c.XML_TEXT_NODE) {
+            if (isEmptyNode(n)) {
+                const next = n.next;
+                c.xmlUnlinkNode(n);
+                freeNodeIfUnheld(n);
+                node = next;
+                continue;
+            }
+            mergeAdjacentExclusiveTextNodes(n);
+        } else if (n.type == c.XML_ELEMENT_NODE) {
+            normalizeModern(n);
+        }
+        node = n.next;
+    }
+}
+
 // dom_reconcile_ns_internal
 fn reconcileNsInternal(doc: ?*c.xmlDoc, nodep: *c.xmlNode, search_parent: ?*c.xmlNode) void {
     var prevns: ?*c.xmlNs = null;
@@ -710,7 +747,25 @@ pub fn createFakeNamespaceDecl(ctx: *NativeContext, nodep: ?*c.xmlNode, original
 
 // ---------------------------------------------------------------- object creation
 
-pub fn classForNode(node: *const c.xmlNode) ?[]const u8 {
+pub fn classForNode(node: *const c.xmlNode, modern: bool) ?[]const u8 {
+    if (modern) return switch (node.type) {
+        c.XML_DOCUMENT_NODE => "Dom\\XMLDocument",
+        c.XML_HTML_DOCUMENT_NODE => "Dom\\HTMLDocument",
+        c.XML_DTD_NODE, c.XML_DOCUMENT_TYPE_NODE => "Dom\\DocumentType",
+        c.XML_ELEMENT_NODE => if (nsc.isFast(node, nsc.html_token)) "Dom\\HTMLElement" else "Dom\\Element",
+        c.XML_ATTRIBUTE_NODE => "Dom\\Attr",
+        c.XML_TEXT_NODE => "Dom\\Text",
+        c.XML_COMMENT_NODE => "Dom\\Comment",
+        c.XML_PI_NODE => "Dom\\ProcessingInstruction",
+        c.XML_ENTITY_REF_NODE => "Dom\\EntityReference",
+        c.XML_ENTITY_DECL, c.XML_ELEMENT_DECL => "Dom\\Entity",
+        c.XML_CDATA_SECTION_NODE => "Dom\\CDATASection",
+        c.XML_DOCUMENT_FRAG_NODE => "Dom\\DocumentFragment",
+        c.XML_NOTATION_NODE => "Dom\\Notation",
+        // no modern equivalent
+        c.XML_NAMESPACE_DECL => "DOMNameSpaceNode",
+        else => null,
+    };
     return switch (node.type) {
         c.XML_DOCUMENT_NODE, c.XML_HTML_DOCUMENT_NODE => "DOMDocument",
         c.XML_DTD_NODE, c.XML_DOCUMENT_TYPE_NODE => "DOMDocumentType",
@@ -739,7 +794,8 @@ pub fn createObject(ctx: *NativeContext, node: *c.xmlNode, domobj: ?*DomObject) 
 pub fn createObjectIn(ctx: *NativeContext, node: *c.xmlNode, document: ?*libxml.RefObj) RuntimeError!Value {
     if (probe_object) |p| return .{ .object = p };
     if (objectGetData(node)) |existing| return .{ .object = existing.obj() };
-    const base = classForNode(node) orelse return throwFmt(ctx, "Error", "Unsupported node type: {d}", .{node.type});
+    const modern = if (document) |d| d.class_type == .modern else false;
+    const base = classForNode(node, modern) orelse return throwFmt(ctx, "Error", "Unsupported node type: {d}", .{node.type});
     const ce = if (document != null) getDocClassmap(document, base) else base;
     const i = try instantiateObjectHelperIn(ctx, ce, node, document);
     return .{ .object = i.obj() };
@@ -866,13 +922,122 @@ pub fn getContentValue(ctx: *NativeContext, nodep: *const c.xmlNode, null_on_fai
     return ownedString(ctx, "");
 }
 
-// dom_clone_node (the classic api's path)
-pub fn cloneNode(node: *c.xmlNode, doc: ?*c.xmlDoc, recursive: bool) ?*c.xmlNode {
+// dom_clone_container_helper
+fn cloneContainerHelper(ns_mapper: *nsc.NsMapper, src_node: *c.xmlNode, dst_doc: ?*c.xmlDoc) ?*c.xmlNode {
+    const clone: *c.xmlNode = c.xmlDocCopyNode(src_node, dst_doc, 0) orelse return null;
+    // the original's namespace; reconciliation fixes it up
+    clone.ns = src_node.ns;
+    if (src_node.type == c.XML_ELEMENT_NODE) {
+        var last_added_attr: ?*c.xmlAttr = null;
+        if (src_node.nsDef != null) {
+            var current_ns: ?*c.xmlNs = src_node.nsDef;
+            while (current_ns) |cur| : (current_ns = cur.next) _ = nsc.markAttribute(ns_mapper, clone, cur);
+            last_added_attr = clone.properties;
+            while (last_added_attr.?.next) |n| last_added_attr = n;
+        }
+        var attr: ?*c.xmlAttr = src_node.properties;
+        while (attr) |at| : (attr = at.next) {
+            const new_attr: *c.xmlAttr = @ptrCast(c.xmlDocCopyNode(@ptrCast(at), dst_doc, 0) orelse {
+                c.xmlFreeNode(clone);
+                return null;
+            });
+            if (last_added_attr) |l| {
+                new_attr.prev = l;
+                l.next = new_attr;
+            } else {
+                clone.properties = new_attr;
+            }
+            new_attr.parent = clone;
+            last_added_attr = new_attr;
+            new_attr.ns = at.ns;
+        }
+    }
+    return clone;
+}
+
+// dom_clone_helper
+fn cloneHelper(ns_mapper: *nsc.NsMapper, src_in: *c.xmlNode, dst_doc_in: ?*c.xmlDoc, recursive: bool) ?*c.xmlNode {
+    var dst_doc = dst_doc_in;
+    const outer_clone = cloneContainerHelper(ns_mapper, src_in, dst_doc) orelse return null;
+    const t = src_in.type;
+    if (!recursive or (t != c.XML_ELEMENT_NODE and t != c.XML_DOCUMENT_FRAG_NODE and t != c.XML_DOCUMENT_NODE and t != c.XML_HTML_DOCUMENT_NODE)) return outer_clone;
+    // the dtd is linked twice and has its own copy function
+    if (t == c.XML_DOCUMENT_NODE or t == c.XML_HTML_DOCUMENT_NODE) {
+        const new_doc: *c.xmlDoc = @ptrCast(outer_clone);
+        dst_doc = new_doc;
+        const src_doc: *c.xmlDoc = @ptrCast(src_in);
+        if (src_doc.intSubset) |subset| {
+            const copied: *c.xmlDtd = c.xmlCopyDtd(subset) orelse {
+                c.xmlFreeNode(outer_clone);
+                return null;
+            };
+            new_doc.intSubset = copied;
+            copied.parent = new_doc;
+            _ = c.xmlSetTreeDoc(@ptrCast(copied), new_doc);
+            new_doc.children = @ptrCast(copied);
+            new_doc.last = @ptrCast(copied);
+        }
+    }
+    var cloned_parent: *c.xmlNode = outer_clone;
+    const base = src_in;
+    var src_node: ?*c.xmlNode = src_in.children;
+    while (src_node) |src| {
+        var cloned: ?*c.xmlNode = null;
+        if (src.type == c.XML_ELEMENT_NODE) {
+            cloned = cloneContainerHelper(ns_mapper, src, dst_doc);
+        } else if (src.type != c.XML_DTD_NODE) {
+            cloned = c.xmlDocCopyNode(src, dst_doc, 1);
+        }
+        if (cloned) |cl| {
+            if (cloned_parent.children == null) {
+                cloned_parent.children = cl;
+            } else {
+                cl.prev = cloned_parent.last;
+                cloned_parent.last.*.next = cl;
+            }
+            cl.parent = cloned_parent;
+            cloned_parent.last = cl;
+        }
+        if (src.type == c.XML_ELEMENT_NODE and src.children != null) {
+            cloned_parent = cloned.?;
+            src_node = src.children;
+        } else if (src.next != null) {
+            src_node = src.next;
+        } else {
+            var up = src;
+            while (true) {
+                up = up.parent;
+                if (up == base) return outer_clone;
+                cloned_parent = cloned_parent.parent;
+                if (up.next != null) break;
+            }
+            src_node = up.next;
+        }
+    }
+    return outer_clone;
+}
+
+// dom_clone_node: with a namespace mapper (a modern document) the clone's
+// namespaces go into it
+pub fn cloneNode(ns_mapper: ?*nsc.NsMapper, node: *c.xmlNode, doc: ?*c.xmlDoc, recursive: bool) ?*c.xmlNode {
     if (node.type == c.XML_DTD_NODE) {
         // the internal subset is copied regardless of the recursiveness
         const dtd = c.xmlCopyDtd(@ptrCast(node)) orelse return null;
         _ = c.xmlSetTreeDoc(@ptrCast(dtd), doc);
         return @ptrCast(dtd);
+    }
+    if (ns_mapper) |mapper| {
+        const clone = cloneHelper(mapper, node, doc, recursive) orelse return null;
+        // only a change of document puts the namespaces in another mapper
+        if (clone.doc != node.doc) {
+            if (clone.type == c.XML_DOCUMENT_NODE or clone.type == c.XML_HTML_DOCUMENT_NODE or clone.type == c.XML_DOCUMENT_FRAG_NODE) {
+                var child: ?*c.xmlNode = clone.children;
+                while (child) |ch| : (child = ch.next) nsc.reconcileModern(mapper, ch);
+            } else {
+                nsc.reconcileModern(mapper, clone);
+            }
+        }
+        return clone;
     }
     var extended: c_int = @intFromBool(recursive);
     if (!recursive and node.type == c.XML_ELEMENT_NODE) extended = 2;
@@ -895,6 +1060,36 @@ pub fn hasSiblingPrecedingNode(node: *c.xmlNode, t: c.xmlElementType) bool {
     var prev: ?*c.xmlNode = node.prev;
     while (prev) |p| : (prev = p.*.prev) if (p.*.type == t) return true;
     return false;
+}
+
+// php_dom_get_attribute_node: an html element in an html document matches
+// the name lowercased
+pub fn getAttributeNodeByName(elem: *c.xmlNode, name_in: []const u8) ?*c.xmlAttr {
+    // a C string to php's compare
+    const name = std.mem.sliceTo(name_in, 0);
+    var lower_buf: [256]u8 = undefined;
+    var heap: ?[]u8 = null;
+    defer if (heap) |h| allocator.free(h);
+    var processed = name;
+    if (nsc.isHtmlAndDocumentIsHtml(elem)) {
+        const buf = if (name.len <= lower_buf.len) lower_buf[0..name.len] else blk: {
+            heap = allocator.alloc(u8, name.len) catch return null;
+            break :blk heap.?;
+        };
+        processed = std.ascii.lowerString(buf, name);
+    }
+    var attr: ?*c.xmlAttr = elem.properties;
+    while (attr) |a| : (attr = a.next) {
+        if (matchQualifiedNameAccordingToSpec(processed, @ptrCast(a))) return a;
+    }
+    return null;
+}
+
+// php_dom_create_html_doc
+pub fn createHtmlDoc() ?*c.xmlDoc {
+    const doc: *c.xmlDoc = c.htmlNewDocNoDtD(null, null) orelse return null;
+    doc.dict = c.xmlDictCreate();
+    return doc;
 }
 
 // php_dom_libxml_fix_file_path: libxml on windows writes file:/x for a path
@@ -996,7 +1191,14 @@ fn freeStorage(vm: ?*VM, i: *DomObject) void {
             i.map = null;
         },
         .xpath => @import("xpath.zig").objectsFree(vm, i),
+        .token_list => @import("token_list.zig").freeObj(vm, i),
         else => {},
+    }
+    inline for (.{ "class_list", "children", "implementation" }) |field| {
+        if (@field(i, field)) |cached| {
+            @field(i, field) = null;
+            if (vm) |v| v.releaseValue(.{ .object = cached });
+        }
     }
     if (i.parent_intern) |p| {
         i.parent_intern = null;
@@ -1081,8 +1283,18 @@ fn cloneHook(vm: *VM, src: *PhpObject, copy: *PhpObject) bool {
         updateRefcountAfterClone(i, node, clone, cloned);
         return true;
     }
-    const cloned_node = cloneNode(node, node.doc, true) orelse return true;
+    var private_data: ?*private_data_mod.PrivateData = null;
+    if (followSpecIntern(i)) {
+        private_data = if (isDocument(node)) private_data_mod.create() else private_data_mod.getPrivateData(i);
+    }
+    const cloned_node = cloneNode(private_data_mod.nsMapperFromPrivate(private_data), node, node.doc, true) orelse return true;
     updateRefcountAfterClone(i, node, clone, cloned_node);
+    if (private_data) |pd| clone.nobj.document.?.private_data = private_data_mod.header(pd);
+    // zend_objects_clone_members copies the cached implementation slot
+    if (i.implementation) |impl| {
+        impl.retain();
+        clone.implementation = impl;
+    }
     return true;
 }
 
@@ -1124,6 +1336,33 @@ pub fn propNode(ctx: *NativeContext, i: *DomObject) RuntimeError!*c.xmlNode {
         try throwError(ctx, .invalid_state, true);
         return error.RuntimeError;
     };
+}
+
+// zend_hash_merge without overwrite: the parent's handlers this table lacks
+// go after its own
+pub fn mergeProps(comptime own: []const Prop, comptime parent: []const Prop) []const Prop {
+    comptime {
+        var out: []const Prop = own;
+        for (parent) |p| {
+            if (findProp(own, p.name) == null) out = out ++ &[_]Prop{p};
+        }
+        const final = out[0..out.len].*;
+        return &final;
+    }
+}
+
+// DOM_OVERWRITE_PROP_HANDLER: replaced where they stand
+pub fn overwriteProps(comptime table: []const Prop, comptime with: []const Prop) []const Prop {
+    comptime {
+        var arr = table[0..table.len].*;
+        for (&arr) |*p| {
+            for (with) |w| if (std.mem.eql(u8, p.name, w.name)) {
+                p.* = w;
+            };
+        }
+        const final = arr;
+        return &final;
+    }
 }
 
 fn findProp(comptime table: []const Prop, name: []const u8) ?*const Prop {
@@ -1236,6 +1475,8 @@ pub const Method = struct {
     name: []const u8,
     func: NativeFn,
     is_static: bool = false,
+    visibility: ClassDef.Visibility = .public,
+    is_final: bool = false,
 };
 
 pub const ClassSpec = struct {
@@ -1245,6 +1486,7 @@ pub const ClassSpec = struct {
     methods: []const Method = &.{},
     props: ?[]const Prop = null,
     is_final: bool = false,
+    is_abstract: bool = false,
     uncloneable: bool = false,
     constants: []const struct { []const u8, i64 } = &.{},
 };
@@ -1265,7 +1507,7 @@ pub fn wrapNative(comptime f: NativeFn) NativeFn {
 }
 
 pub fn registerClass(vm: *VM, a: std.mem.Allocator, comptime spec: ClassSpec) !void {
-    var def = ClassDef{ .name = spec.name, .parent = spec.parent, .is_final = spec.is_final, .uncloneable = spec.uncloneable };
+    var def = ClassDef{ .name = spec.name, .parent = spec.parent, .is_final = spec.is_final, .is_abstract = spec.is_abstract, .uncloneable = spec.uncloneable };
     inline for (spec.interfaces) |iface| try def.interfaces.append(a, iface);
     inline for (spec.constants) |k| {
         try def.constants.put(a, k[0], .{ .int = k[1] });
@@ -1278,7 +1520,7 @@ pub fn registerClass(vm: *VM, a: std.mem.Allocator, comptime spec: ClassSpec) !v
         def.native_clone = cloneHook;
     }
     inline for (spec.methods) |m| {
-        try def.addMethod(a, .{ .name = m.name, .arity = 0, .is_static = m.is_static });
+        try def.addMethod(a, .{ .name = m.name, .arity = 0, .is_static = m.is_static, .visibility = m.visibility, .is_final = m.is_final });
         try vm.native_fns.put(a, spec.name ++ "::" ++ m.name, wrapNative(m.func));
     }
     if (spec.props) |table| {
@@ -1316,6 +1558,7 @@ pub fn nodeObjectOf(obj: *PhpObject) ?*libxml.NodeObject {
 pub fn register(vm: *VM, a: std.mem.Allocator) !void {
     try @import("classes.zig").register(vm, a);
     libxml.registerExport("DOMNode", exportNode, nodeObjectOf);
+    libxml.registerExport("Dom\\Node", exportNode, nodeObjectOf);
     vm.setNativeGcEdges(.dom, gcEdges);
 }
 
@@ -1323,6 +1566,32 @@ pub fn register(vm: *VM, a: std.mem.Allocator) !void {
 fn gcEdges(obj: *PhpObject, out: *std.ArrayListUnmanaged(Value), a: std.mem.Allocator) void {
     const i = intern(obj) orelse return;
     if (i.xpath) |x| x.callbacks.gcEdges(out, a);
+    // the cached collections php keeps in property slots
+    if (i.class_list) |o| out.append(a, .{ .object = o }) catch {};
+    if (i.children) |o| out.append(a, .{ .object = o }) catch {};
+    if (i.implementation) |o| out.append(a, .{ .object = o }) catch {};
+    // dom_html_collection_get_gc: a collection holds its base
+    if (i.map) |m| if (m.baseobj) |b| if (std.mem.eql(u8, obj.class_name, "Dom\\HTMLCollection")) {
+        out.append(a, .{ .object = b.obj() }) catch {};
+    };
+}
+
+// zend_illegal_container_offset: a quiet (isset/empty) access words it
+// differently
+pub fn illegalContainerOffset(ctx: *NativeContext, container: []const u8, offset: Value, quiet: bool) RuntimeError {
+    const tn: []const u8 = switch (offset) {
+        .null, .undef => "null",
+        .bool => "bool",
+        .int => "int",
+        .float => "float",
+        .string => "string",
+        .array => "array",
+        .object => |o| o.class_name,
+        .resource => "resource",
+        else => "mixed",
+    };
+    if (quiet) return throwFmt(ctx, "TypeError", "Cannot access offset of type {s} in isset or empty", .{tn});
+    return throwFmt(ctx, "TypeError", "Cannot access offset of type {s} on {s}", .{ tn, container });
 }
 
 // dom_nodemap_or_nodelist_process_offset_as_named: true for a name

@@ -13,6 +13,19 @@ const Value = dom.Value;
 const RuntimeError = dom.RuntimeError;
 const DomObject = dom.DomObject;
 
+// dom_parent_node_children_read: one collection per node ([SameObject])
+pub fn childrenRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
+    if (dom.probe_object) |p| return .{ .object = p };
+    if (i.children == null) {
+        const obj = try ctx.createObject("Dom\\HTMLCollection");
+        obj.retain();
+        i.children = obj;
+        const mi = try dom.ensure(ctx.vm, obj);
+        try @import("../obj_map.zig").createObjMap(i, mi, null, null, null, &@import("../obj_map.zig").child_elements);
+    }
+    return .{ .object = i.children.? };
+}
+
 pub fn firstElementChildRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
     const nodep = try dom.propNode(ctx, i);
     var first: ?*c.xmlNode = nodep.children;
@@ -121,6 +134,26 @@ pub fn fragmentInsertionHierarchyCheckPreInsertion(ctx: *NativeContext, parent: 
             try dom.throwErrorMsg(ctx, .hierarchy_request, "Document types must be the first child in a document", true);
             return false;
         };
+    }
+    return true;
+}
+
+// php_dom_fragment_insertion_hierarchy_check_replace
+pub fn fragmentInsertionHierarchyCheckReplace(ctx: *NativeContext, parent: *c.xmlNode, node: *c.xmlNode, child: *c.xmlNode) RuntimeError!bool {
+    var seen_element = false;
+    if (!try fragmentCommonHierarchyCheck(ctx, node, &seen_element)) return false;
+    if (seen_element) {
+        var iter: ?*c.xmlNode = parent.children;
+        while (iter) |it| : (iter = it.next) {
+            if (it.type == c.XML_ELEMENT_NODE and it != child) {
+                try dom.throwErrorMsg(ctx, .hierarchy_request, "Cannot have more than one element child in a document", true);
+                return false;
+            }
+        }
+        if (dom.hasSiblingFollowingNode(child, c.XML_DTD_NODE)) {
+            try dom.throwErrorMsg(ctx, .hierarchy_request, "Document types must be the first child in a document", true);
+            return false;
+        }
     }
     return true;
 }

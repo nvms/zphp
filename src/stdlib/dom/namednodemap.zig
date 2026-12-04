@@ -39,10 +39,11 @@ pub fn item(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
 
 pub fn getNamedItemNS(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
-    const uri = try p.strOrNull(0, "namespace");
+    var uri = try p.strOrNull(0, "namespace");
     const named = try p.str(1, "localName");
     const i = try nodelist.mapIntern(ctx);
     const map = i.map orelse return dom.null_result;
+    if (uri != null and uri.?.len == 0 and map.baseobj != null and dom.followSpecIntern(map.baseobj)) uri = null;
     return nodelist.result(try obj_map.getNsNamedItem(ctx, map, named, uri));
 }
 
@@ -72,6 +73,41 @@ pub fn hasDimension(ctx: *NativeContext, obj: *PhpObject, member: Value, _: bool
     const map = i.map orelse return false;
     var offset: i64 = 0;
     if (try dom.nodemapOrNodelistProcessOffsetAsNamed(member, &offset)) return try map.handler.has_ns_named_item(ctx, map, member.string.bytes(), null);
+    return offset >= 0 and offset < obj_map.namednodemapLength(i);
+}
+
+// dom_modern_nodemap_read_dimension
+pub fn modernReadDimension(ctx: *NativeContext, obj: *PhpObject, offset: Value, quiet: bool) RuntimeError!?Value {
+    libxml.activate(ctx.vm);
+    if (offset == .undef) return dom.throwFmt(ctx, "Error", "Cannot append to {s}", .{obj.class_name});
+    const i = try dom.ensure(ctx.vm, obj);
+    const map = i.map orelse return .null;
+    return switch (offset) {
+        .string => |s| blk: {
+            const key = dom.PhpArray.normalizeKey(.{ .string = s });
+            if (key == .int) break :blk try map.handler.get_item(ctx, map, key.int);
+            break :blk try obj_map.getNsNamedItem(ctx, map, s.bytes(), null);
+        },
+        .int => |n| try map.handler.get_item(ctx, map, n),
+        .float => |f| try map.handler.get_item(ctx, map, try @import("../intl/php_intl.zig").dvalToLvalSafe(ctx, f)),
+        else => dom.illegalContainerOffset(ctx, obj.class_name, offset, quiet),
+    };
+}
+
+pub fn modernHasDimension(ctx: *NativeContext, obj: *PhpObject, member: Value, _: bool) RuntimeError!?bool {
+    libxml.activate(ctx.vm);
+    const i = try dom.ensure(ctx.vm, obj);
+    const map = i.map orelse return false;
+    const offset: i64 = switch (member) {
+        .string => |s| blk: {
+            const key = dom.PhpArray.normalizeKey(.{ .string = s });
+            if (key == .int) break :blk key.int;
+            return try map.handler.has_ns_named_item(ctx, map, s.bytes(), null);
+        },
+        .int => |n| n,
+        .float => |f| try @import("../intl/php_intl.zig").dvalToLvalSafe(ctx, f),
+        else => return dom.illegalContainerOffset(ctx, obj.class_name, member, true),
+    };
     return offset >= 0 and offset < obj_map.namednodemapLength(i);
 }
 

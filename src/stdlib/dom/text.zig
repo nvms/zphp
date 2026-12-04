@@ -43,7 +43,10 @@ pub fn splitText(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResul
     if (offset < 0) return p.valueError(0, "offset", "must be greater than or equal to 0");
     const cur = characterdata.content(self.node);
     const length = c.xmlUTF8Strlen(cur);
-    if (characterdata.longIntOvfl(offset) or offset > length) return dom.false_result;
+    if (characterdata.longIntOvfl(offset) or offset > length) {
+        if (dom.followSpecIntern(self.intern)) try dom.throwError(ctx, .index_size, true);
+        return dom.false_result;
+    }
     const off: c_int = @intCast(offset);
     const first = c.xmlUTF8Strndup(cur, off);
     const second = c.xmlUTF8Strsub(cur, off, length - off);

@@ -67,6 +67,38 @@ pub fn hasDimension(ctx: *NativeContext, obj: *PhpObject, member: Value, _: bool
     return offset >= 0 and offset < obj_map.nodelistLength(ctx.vm, i);
 }
 
+pub const DimensionIndex = union(enum) { illegal, string: []const u8, long: i64 };
+
+// dom_modern_nodelist_get_index
+pub fn modernGetIndex(ctx: *NativeContext, offset: Value) RuntimeError!DimensionIndex {
+    return switch (offset) {
+        .int => |n| .{ .long = n },
+        .float => |f| .{ .long = try @import("../intl/php_intl.zig").dvalToLvalSafe(ctx, f) },
+        .string => |s| blk: {
+            const key = dom.PhpArray.normalizeKey(.{ .string = s });
+            break :blk if (key == .int) .{ .long = key.int } else .{ .string = s.bytes() };
+        },
+        else => .illegal,
+    };
+}
+
+pub fn modernReadDimension(ctx: *NativeContext, obj: *PhpObject, offset: Value, quiet: bool) RuntimeError!?Value {
+    libxml.activate(ctx.vm);
+    if (offset == .undef) return dom.throwFmt(ctx, "Error", "Cannot append to {s}", .{obj.class_name});
+    const index = try modernGetIndex(ctx, offset);
+    if (index != .long) return dom.illegalContainerOffset(ctx, obj.class_name, offset, quiet);
+    const i = try dom.ensure(ctx.vm, obj);
+    return try obj_map.getItem(ctx, i.map, index.long);
+}
+
+pub fn modernHasDimension(ctx: *NativeContext, obj: *PhpObject, member: Value, _: bool) RuntimeError!?bool {
+    libxml.activate(ctx.vm);
+    const index = try modernGetIndex(ctx, member);
+    if (index != .long) return dom.illegalContainerOffset(ctx, obj.class_name, member, true);
+    const i = try dom.ensure(ctx.vm, obj);
+    return index.long >= 0 and index.long < obj_map.nodelistLength(ctx.vm, i);
+}
+
 pub const props = [_]dom.Prop{
     .{ .name = "length", .read = lengthRead, .decl = "DOMNodeList" },
 };
