@@ -477,6 +477,7 @@ pub fn normalizeDocument(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     try node.noArgs(ctx, a);
     const self = try docThis(ctx);
     dom.normalizeLegacy(@ptrCast(self.doc));
+    try dom.takeStackOverflow(ctx, dom.normalize_overflow_msg);
     return dom.null_result;
 }
 

@@ -641,6 +641,7 @@ pub fn normalize(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResul
     try noArgs(ctx, a);
     const self = try this(ctx);
     dom.normalizeLegacy(self.node);
+    try dom.takeStackOverflow(ctx, dom.normalize_overflow_msg);
     return dom.null_result;
 }
 
@@ -744,6 +745,7 @@ pub fn isEqualAttr(a: *const c.xmlAttr, b: *const c.xmlAttr) bool {
 
 // php_dom_node_is_equal_node
 fn isEqualNode(this_n: *const c.xmlNode, other: *const c.xmlNode, spec: bool) bool {
+    if (dom.stackOverflowed()) return false;
     if (this_n.type != other.type) return false;
     switch (this_n.type) {
         c.XML_ELEMENT_NODE => return c.xmlStrEqual(this_n.name, other.name) != 0 and
@@ -781,7 +783,9 @@ pub fn isEqualNodeMethod(ctx: *NativeContext, a: []const Value) RuntimeError!Nat
     const other = try dom.getObj(ctx, node);
     const self = try this(ctx);
     if (self.node == other.node) return dom.true_result;
-    return dom.boolResult(isEqualNode(self.node, other.node, false));
+    const equal = isEqualNode(self.node, other.node, false);
+    try dom.takeStackOverflow(ctx, "Maximum call stack size reached.");
+    return dom.boolResult(equal);
 }
 
 pub fn lookupPrefix(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult {

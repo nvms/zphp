@@ -470,8 +470,30 @@ fn mergeAdjacentExclusiveTextNodes(node: *c.xmlNode) void {
     }
 }
 
+// a recursive walk ran out of native stack: the native that started it
+// throws php's Error once the walk is back (takeStackOverflow)
+threadlocal var stack_overflowed: bool = false;
+
+// dom_normalize_check_stack_limit and its node.c twin
+pub fn stackOverflowed() bool {
+    if (!vm_mod.stack_limit.overflowed()) return false;
+    stack_overflowed = true;
+    return true;
+}
+
+// throws the Error for a walk that ran out of stack, unless one is pending
+pub fn takeStackOverflow(ctx: *NativeContext, msg: []const u8) RuntimeError!void {
+    if (!stack_overflowed) return;
+    stack_overflowed = false;
+    if (ctx.vm.pending_exception == null) try ctx.vm.setPendingException("Error", msg);
+    return error.RuntimeError;
+}
+
+pub const normalize_overflow_msg = "Maximum call stack size reached. Infinite recursion?";
+
 // php_dom_normalize_legacy
 pub fn normalizeLegacy(nodep: *c.xmlNode) void {
+    if (stackOverflowed()) return;
     var child: ?*c.xmlNode = nodep.children;
     while (child) |ch| {
         switch (ch.type) {
