@@ -11,6 +11,8 @@ const value_mod = @import("../../runtime/value.zig");
 const NativeResult = @import("../../runtime/native_result.zig").NativeResult;
 const filesystem = @import("../filesystem.zig");
 const open_basedir = @import("../open_basedir.zig");
+const streams = @import("../streams.zig");
+const mime_sniff = @import("mime_sniff.zig");
 const user_streams = @import("../user_streams.zig");
 const platform = @import("../../platform.zig");
 const VM = vm_mod.VM;
@@ -889,7 +891,22 @@ fn inputBufferCreateFilename(uri: [*c]const u8, enc: c.xmlCharEncoding) callconv
     if (globals(vm).entity_loader_disabled) return null;
     if (uri == null) return null;
     const io = openWrapper(vm, @ptrCast(uri), "rb", true) orelse return null;
-    const ret = c.xmlParserInputBufferCreateIO(ioRead, ioClose, io, enc);
+    var encoding = enc;
+    // an external transport's encoding information: the charset of an http
+    // response's Content-Type
+    if (encoding == c.XML_CHAR_ENCODING_NONE) if (streams.get(io.stream)) |s| {
+        const charset = mime_sniff.charsetFromWrapperData(vm.allocator, s.wrapperdata) catch null;
+        if (charset) |cs| {
+            defer vm.allocator.free(cs);
+            const cs_z = vm.allocator.dupeSentinel(u8, cs, 0) catch null;
+            if (cs_z) |z| {
+                defer vm.allocator.free(z);
+                encoding = c.xmlParseCharEncoding(z.ptr);
+                if (encoding <= c.XML_CHAR_ENCODING_NONE) encoding = c.XML_CHAR_ENCODING_NONE;
+            }
+        }
+    };
+    const ret = c.xmlParserInputBufferCreateIO(ioRead, ioClose, io, encoding);
     if (ret == null) _ = ioClose(io);
     return ret;
 }

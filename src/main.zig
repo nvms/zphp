@@ -1315,6 +1315,7 @@ test {
     _ = @import("stdlib/uri_rfc3986.zig");
     _ = @import("stdlib/uri_whatwg.zig");
     _ = @import("stdlib/phar_path.zig");
+    _ = @import("stdlib/libxml/mime_sniff.zig");
     _ = @import("serve.zig");
     _ = @import("observe.zig");
     _ = @import("stdlib/pcre.zig");
