@@ -125,6 +125,9 @@ echo "-- a proxy that refuses\n";
 [$port, $pid] = serve(function ($conn) {
     head($conn);
     fwrite($conn, "HTTP/1.1 403 Forbidden\r\n\r\n");
+    // the client tries its handshake anyway, as php's wrapper does: closing
+    // with that hello unread would reset the connection instead of closing it
+    fread($conn, 65536);
 });
 var_dump(file_get_contents('https://localhost/', false, stream_context_create(['http' => ['proxy' => "tcp://127.0.0.1:$port"], 'ssl' => ['cafile' => "$dir/ca.pem"]])));
 pcntl_waitpid($pid, $status);
