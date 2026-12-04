@@ -1478,6 +1478,9 @@ pub const VM = struct {
     libxml_entity_loader: Value = .null,
     // ext/libxml's module globals (stdlib/libxml/libxml.zig), made on first use
     libxml_globals: ?*anyopaque = null,
+    // a failure a C library callback raised (it can't return one), handed
+    // to the native call that set the library running when it returns
+    deferred_native_error: ?RuntimeError = null,
     // each object's WeakReference, which php creates once per target
     weak_references: std.AutoHashMapUnmanaged(*PhpObject, *PhpObject) = .{},
     // cycle collector candidate roots whose refcount decremented without
@@ -32333,9 +32336,24 @@ pub const VM = struct {
         var byref_call: ByRefCall = .{ .input = @constCast(input_args), .native = @constCast(native_args) };
         const outer_byref_call = self.byref_call;
         self.byref_call = if (self.native_call == &record and record.ref_sources.len > 0) &byref_call else null;
+        const pending_before = self.pending_exception;
+        const deferred_before = self.deferred_native_error;
+        self.deferred_native_error = null;
         const result_or = native.call(ctx, native_args);
         self.byref_call = outer_byref_call;
+        const deferred = self.deferred_native_error;
+        self.deferred_native_error = deferred_before;
         const result = try result_or;
+        if (deferred) |err| {
+            self.releaseValue(result.value);
+            return err;
+        }
+        // ZEND_DO_ICALL: an exception the call left behind is thrown as it
+        // returns, whatever it returned
+        if (self.pending_exception) |exc| if (pending_before == null or !std.meta.eql(exc, pending_before.?)) {
+            self.releaseValue(result.value);
+            return error.RuntimeError;
+        };
         // php's interrupt check as an internal call returns: signals that
         // arrived under pcntl_async_signals() run their handlers, as called
         // by this function
