@@ -527,13 +527,15 @@ fn validFilePath(ctx: *NativeContext, source_in: []const u8) RuntimeError!?[:0]c
         }
     }
     if (uri.*.scheme == null or is_file_uri) {
+        // expand_filepath fails like virtual_file_ex for a path that can't
+        // fit MAXPATHLEN, before anything resolves it (windows would trim a
+        // path of spaces down to the working directory)
+        if (source.len == 0 or source.len >= platform.php_maxpathlen - 1) return null;
         if (platform.realpathAlloc(ctx.allocator, source)) |real| {
             defer ctx.allocator.free(real);
             return try dom.zstr(ctx, real);
         } else |_| {}
-        // expand_filepath: absolute against the working directory, failing
-        // like virtual_file_ex for a path that can't fit MAXPATHLEN
-        if (source.len == 0 or source.len >= std.fs.max_path_bytes - 1) return null;
+        // absolute against the working directory
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const expanded = paths.expand(&buf, source) orelse source;
         return try dom.zstr(ctx, expanded);

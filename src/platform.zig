@@ -476,6 +476,14 @@ fn typeBits(kind: File.Kind) u32 {
 
 pub const max_path_bytes = std.fs.max_path_bytes;
 
+// php's MAXPATHLEN (PHP_MAXPATHLEN): PATH_MAX from sys/param.h, and on
+// windows PHP_WIN32_IOUTIL_MAXPATHLEN
+pub const php_maxpathlen: usize = switch (builtin.os.tag) {
+    .windows => 2048,
+    .macos, .ios, .freebsd, .netbsd, .openbsd, .dragonfly => 1024,
+    else => 4096,
+};
+
 pub fn isSep(c: u8) bool {
     return c == '/' or (is_windows and c == '\\');
 }

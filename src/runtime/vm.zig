@@ -3529,7 +3529,6 @@ pub const VM = struct {
         try c.put(a, "PHP_ZTS", .{ .bool = false });
         try c.put(a, "ZEND_THREAD_SAFE", .{ .bool = false });
         try c.put(a, "ZEND_DEBUG_BUILD", .{ .bool = @import("builtin").mode == .debug });
-        try c.put(a, "PHP_MAXPATHLEN", .{ .int = 1024 });
         // FD_SETSIZE as php is built: the system's, 256 in php's windows build
         try c.put(a, "PHP_FD_SETSIZE", .{ .int = if (@import("builtin").os.tag == .windows) 256 else 1024 });
         try c.put(a, "ICONV_VERSION", .{ .string = Value.String.borrowed("1.11") });
@@ -3979,7 +3978,7 @@ pub const VM = struct {
         try c.put(a, "PHP_FLOAT_MAX", .{ .float = std.math.floatMax(f64) });
         try c.put(a, "PHP_FLOAT_MIN", .{ .float = std.math.floatMin(f64) });
         try c.put(a, "PHP_FLOAT_EPSILON", .{ .float = std.math.floatEps(f64) });
-        try c.put(a, "PHP_MAXPATHLEN", .{ .int = 4096 });
+        try c.put(a, "PHP_MAXPATHLEN", .{ .int = @intCast(platform.php_maxpathlen) });
         // the literals of php's basic_functions.stub.php
         try c.put(a, "M_E", .{ .float = 2.718281828459045235360 });
         try c.put(a, "M_LOG2E", .{ .float = 1.4426950408889634074 });
