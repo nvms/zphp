@@ -249,6 +249,12 @@ fn addCImports(mod: *std.Build.Module, mods: CImports) void {
 // the includedir via pkg-config / xml2-config and append libxml2/ explicitly
 fn addLibxml2(b: *std.Build, mod: *std.Build.Module) void {
     linkLib(b, mod, "libxml-2.0", "xml2", .dynamic, .no);
+    // libxml's printf-style error callbacks and its deprecated parser
+    // globals (macros over per-thread accessors) are C
+    defer mod.addCSourceFile(.{
+        .file = b.path("src/stdlib/libxml/libxml_shim.c"),
+        .flags = &.{"-std=c11"},
+    });
 
     if (pkgConfigVariable(b, "libxml-2.0", "includedir")) |inc| {
         const sub = std.fs.path.join(b.allocator, &.{ inc, "libxml2" }) catch return;

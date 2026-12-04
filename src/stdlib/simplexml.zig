@@ -5,7 +5,7 @@ const Value = @import("../runtime/value.zig").Value;
 const PhpArray = @import("../runtime/value.zig").PhpArray;
 const PhpObject = @import("../runtime/value.zig").PhpObject;
 const NativeHandle = @import("../runtime/value.zig").NativeHandle;
-const dom = @import("dom.zig");
+const libxml = @import("libxml/libxml.zig");
 const vm_mod = @import("../runtime/vm.zig");
 const NativeResult = @import("../runtime/native_result.zig").NativeResult;
 const VM = vm_mod.VM;
@@ -14,8 +14,7 @@ const ClassDef = vm_mod.ClassDef;
 const Allocator = std.mem.Allocator;
 const RuntimeError = error{ RuntimeError, OutOfMemory };
 
-const tree = dom.tree;
-const c = dom.c;
+const c = libxml.c;
 
 // SimpleXMLElement wraps a single xmlNodePtr plus tracking state for the
 // "sibling set" semantics PHP exposes - $root->item is a wrapper around the
@@ -24,7 +23,8 @@ const c = dom.c;
 // the native handle (kind .simplexml) carries the pointers: ptr is the
 // xmlNodePtr of the current element, aux the xmlDocPtr, extra the iteration
 // cursor. every wrapper holds a reference on its document and its node
-// through libxml_tree.zig, shared with any DOM wrappers of the same tree
+// through ext/libxml's node object (libxml/libxml.zig), shared with any DOM
+// wrappers of the same tree
 //
 // state stored on the PhpObject:
 //   __ns    : optional default namespace filter (URI)
@@ -35,7 +35,6 @@ pub const entries = .{
     .{ "simplexml_load_string", sxmlLoadString },
     .{ "simplexml_load_file", sxmlLoadFile },
     .{ "simplexml_import_dom", sxmlImportDom },
-    .{ "dom_import_simplexml", sxmlExportDom },
 };
 
 // a copy that lives until the next statement boundary unless stored
@@ -64,12 +63,25 @@ fn getThis(ctx: *NativeContext) ?*PhpObject {
     return v.object;
 }
 
+// php_sxe_object's php_libxml_node_object head
+const SxeState = struct {
+    nobj: libxml.NodeObject = .{},
+};
+
+fn sxeState(obj: *const PhpObject) ?*SxeState {
+    return obj.native.get(SxeState, .simplexml);
+}
+
 fn getNodePtr(obj: *const PhpObject) ?*c.xmlNode {
-    return obj.native.get(c.xmlNode, .simplexml);
+    const st = sxeState(obj) orelse return null;
+    const ptr = st.nobj.node orelse return null;
+    return ptr.node;
 }
 
 fn getDocPtr(obj: *const PhpObject) ?*c.xmlDoc {
-    return obj.native.getAux(c.xmlDoc, .simplexml);
+    const st = sxeState(obj) orelse return null;
+    const ref = st.nobj.document orelse return null;
+    return ref.ptr;
 }
 
 fn getCursor(obj: *const PhpObject) ?*c.xmlNode {
@@ -80,17 +92,33 @@ fn setCursor(obj: *PhpObject, node: ?*c.xmlNode) void {
     obj.native.extra = NativeHandle.addr(node);
 }
 
+// php_libxml_increment_doc_ref and php_libxml_increment_node_ptr, with no
+// object of its own on the node (dom keeps that slot)
 fn setHandle(obj: *PhpObject, doc: ?*c.xmlDoc, node: ?*c.xmlNode) !void {
-    try tree.hold(doc, node);
-    obj.native = .{ .kind = .simplexml, .ptr = NativeHandle.addr(node), .aux = NativeHandle.addr(doc) };
+    const st = try std.heap.c_allocator.create(SxeState);
+    st.* = .{};
+    st.nobj.obj = obj;
+    if (doc) |d| _ = libxml.incrementDocRef(&st.nobj, d);
+    if (node) |n| _ = libxml.incrementNodePtr(&st.nobj, n, null);
+    const extra = if (obj.native.kind == .simplexml) obj.native.extra else 0;
+    obj.native = .{ .kind = .simplexml, .ptr = @intFromPtr(st), .extra = extra };
 }
 
+// php_libxml_node_decrement_resource
 fn detach(obj: *PhpObject) void {
-    if (obj.native.kind != .simplexml) return;
-    const node = getNodePtr(obj);
-    const doc = getDocPtr(obj);
+    const st = sxeState(obj) orelse return;
     obj.native = .{};
-    tree.release(doc, node);
+    libxml.nodeDecrementResource(&st.nobj);
+    std.heap.c_allocator.destroy(st);
+}
+
+fn exportNode(obj: *PhpObject) ?*c.xmlNode {
+    return getNodePtr(obj);
+}
+
+fn nodeObjectOf(obj: *PhpObject) ?*libxml.NodeObject {
+    const st = sxeState(obj) orelse return null;
+    return &st.nobj;
 }
 
 fn cleanupWrapper(obj: *PhpObject) bool {
@@ -353,7 +381,8 @@ fn sxmlLoadFile(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRes
 
 fn sxmlImportDom(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (args.len < 1 or args[0] != .object) return NativeResult.scalar(.null);
-    const node: *c.xmlNode = @ptrCast(dom.getNodePtr(args[0].object) orelse return NativeResult.scalar(.null));
+    libxml.activate(ctx.vm);
+    const node: *c.xmlNode = libxml.importNode(ctx.vm, args[0]) orelse return NativeResult.scalar(.null);
     // for a DOMDocument, descend to root; for any node, use it
     const target: *c.xmlNode = if (node.type == c.XML_DOCUMENT_NODE or node.type == c.XML_HTML_DOCUMENT_NODE)
         c.xmlDocGetRootElement(@ptrCast(node)) orelse return NativeResult.scalar(.null)
@@ -362,12 +391,6 @@ fn sxmlImportDom(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     const doc = target.doc orelse return NativeResult.scalar(.null);
     const wrapper = try buildWrapper(ctx, doc, target);
     return NativeResult.borrowed(.{ .object = wrapper });
-}
-
-fn sxmlExportDom(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
-    if (args.len < 1 or args[0] != .object) return NativeResult.scalar(.null);
-    const node = getNodePtr(args[0].object) orelse return NativeResult.scalar(.null);
-    return NativeResult.borrowed(try dom.wrapNode(ctx, node));
 }
 
 // ---------------- SimpleXMLElement::__construct ----------------
@@ -894,7 +917,7 @@ fn sxmlOffsetSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
     if (args[0] != .string or args[1] != .string) return NativeResult.scalar(.null);
     const name_z = try dupZ(ctx, args[0].string.bytes());
     const val_z = try dupZ(ctx, args[1].string.bytes());
-    if (c.xmlHasProp(node, @ptrCast(name_z.ptr))) |existing| tree.rescueChildren(@ptrCast(existing));
+    if (c.xmlHasProp(node, @ptrCast(name_z.ptr))) |existing| libxml.unlinkReferenced(existing.*.children);
     _ = c.xmlSetProp(node, @ptrCast(name_z.ptr), @ptrCast(val_z.ptr));
     return NativeResult.scalar(.null);
 }
@@ -903,7 +926,7 @@ fn sxmlOffsetSet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeRe
 // removes all existing text/element children first so the post-state is a
 // single text node, matching PHP's `$elem->child = 'value'` semantics
 fn setNodeText(ctx: *NativeContext, n: *c.xmlNode, text: []const u8) !void {
-    tree.rescueChildren(n);
+    libxml.unlinkReferenced(n.children);
     var ch = n.children;
     while (ch != null) {
         const nxt = ch.*.next;
@@ -956,7 +979,11 @@ fn sxmlOffsetUnset(ctx: *NativeContext, args: []const Value) RuntimeError!Native
     const name_z = try dupZ(ctx, args[0].string.bytes());
     if (c.xmlHasProp(node, @ptrCast(name_z.ptr))) |found| {
         const attr: *c.xmlNode = @ptrCast(found);
-        if (attr.type == c.XML_ATTRIBUTE_NODE) tree.discard(attr);
+        if (attr.type == c.XML_ATTRIBUTE_NODE) {
+            // sxe_unlink_node: freed unless an object uses it
+            c.xmlUnlinkNode(attr);
+            if (attr._private == null) libxml.nodeFreeResource(attr);
+        }
     }
     return NativeResult.scalar(.null);
 }
@@ -1015,6 +1042,7 @@ fn castObject(obj: *PhpObject, target: @import("../runtime/value.zig").NumericCa
 // ---------------- registration ----------------
 
 pub fn register(vm: *VM, a: Allocator) !void {
+    libxml.registerExport("SimpleXMLElement", exportNode, nodeObjectOf);
     var def = ClassDef{ .name = "SimpleXMLElement", .native_clone = cloneHandle, .native_cleanup = cleanupWrapper, .native_cast = castObject };
     // php's dimension handlers are the offset methods below, which no stub
     // declares, so listings and method_exists() leave them out

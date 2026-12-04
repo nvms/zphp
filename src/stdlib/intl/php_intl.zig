@@ -320,6 +320,9 @@ pub const ObjectIterator = struct {
     // get_iterator makes a new zend_object_iterator (a handle of its own);
     // false when it hands out one the object keeps
     fresh: bool = true,
+    // no rewind function (dom's): InternalIterator::rewind() refuses once
+    // the iteration moved
+    no_rewind: bool = false,
 };
 
 // the intl class whose get_iterator an object uses: none once a subclass
@@ -336,6 +339,9 @@ pub fn objectIterator(vm: *VM, obj: *PhpObject) ?*const ObjectIterator {
     const providers = [_]Provider{
         .{ "ResourceBundle", &@import("resourcebundle_iterator.zig").funcs },
         .{ "IntlBreakIterator", &@import("breakiterator_iterators.zig").funcs },
+        // dom's php_dom_get_iterator shares the mechanism
+        .{ "DOMNodeList", &@import("../dom/nodelist.zig").funcs },
+        .{ "DOMNamedNodeMap", &@import("../dom/nodelist.zig").funcs },
     };
     for (providers) |p| {
         if (!vm.isInstanceOf(obj.class_name, p[0])) continue;

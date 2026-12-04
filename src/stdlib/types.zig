@@ -885,6 +885,8 @@ fn property_exists(ctx: *NativeContext, args: []const Value) RuntimeError!Native
             if (obj.getSlotIndex(prop_name) != null) return NativeResult.scalar(.{ .bool = true });
             if (obj.properties.contains(prop_name)) return NativeResult.scalar(.{ .bool = true });
         }
+        // a class's own property handlers (has_property with check_empty 2)
+        if (ctx.vm.nativeProp(obj, prop_name) != null) return NativeResult.scalar(.{ .bool = true });
         // spl_array_has_property: under ARRAY_AS_PROPS, an element
         if (try @import("spl.zig").propertyAsElementExists(ctx, obj, args[1])) |found| return NativeResult.scalar(.{ .bool = found });
         return NativeResult.scalar(.{ .bool = false });

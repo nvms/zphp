@@ -656,6 +656,7 @@ fn iiRewind(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     const was_rewound = sic.thisObj(ctx) != null and sic.thisObj(ctx).?.get("__ii_rewound") == .bool and sic.thisObj(ctx).?.get("__ii_rewound").bool;
     const ii = try iiFetch(ctx, "InternalIterator::rewind", args);
     if (php_intl.objectIterator(ctx.vm, ii.target)) |f| {
+        if (f.no_rewind and iiIndex(ii.it) != 0) return sic.throwNow(ctx, "Error", "Iterator does not support rewinding", .{});
         if (was_rewound) try f.rewind(ctx, ii.target, ii.it);
         try ii.it.set(ctx.allocator, "__ii_index", .{ .int = 0 });
         if (ctx.vm.pending_exception != null) return error.RuntimeError;

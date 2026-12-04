@@ -4,7 +4,7 @@ const bundle = @import("../bundle.zig");
 const Value = @import("../runtime/value.zig").Value;
 const PhpObject = @import("../runtime/value.zig").PhpObject;
 const NativeHandle = @import("../runtime/value.zig").NativeHandle;
-const dom = @import("dom.zig");
+const dom = @import("dom/php_dom.zig");
 const vm_mod = @import("../runtime/vm.zig");
 const NativeResult = @import("../runtime/native_result.zig").NativeResult;
 const VM = vm_mod.VM;
@@ -289,12 +289,15 @@ fn xrExpand(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     const r = getReader(obj) orelse return NativeResult.scalar(.{ .bool = false });
     const node = c.xmlTextReaderExpand(r) orelse return NativeResult.scalar(.{ .bool = false });
     var doc: ?*dom.c.xmlDoc = null;
+    var domobj: ?*dom.DomObject = null;
     if (args.len > 0 and args[0] == .object) {
-        const base = dom.getNodePtr(args[0].object) orelse return NativeResult.scalar(.{ .bool = false });
-        doc = if (dom.tree.isDocument(base)) @ptrCast(base) else base.doc;
+        domobj = dom.intern(args[0].object);
+        const base = dom.getNode(domobj) orelse return NativeResult.scalar(.{ .bool = false });
+        doc = base.doc;
     }
+    dom.libxml.activate(ctx.vm);
     const copy = dom.c.xmlDocCopyNode(@ptrCast(node), doc, 1) orelse return NativeResult.scalar(.{ .bool = false });
-    return NativeResult.borrowed(try dom.wrapNode(ctx, copy));
+    return NativeResult.borrowed(try dom.createObject(ctx, copy, domobj));
 }
 
 fn xrGet(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {

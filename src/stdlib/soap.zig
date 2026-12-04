@@ -265,6 +265,8 @@ fn soapClientConstruct(ctx: *NativeContext, args: []const Value) RuntimeError!Na
     try obj.set(ctx.allocator, "__functions", .{ .array = try ctx.createArray() });
     try obj.set(ctx.allocator, "__types", .{ .array = try ctx.createArray() });
     if (wsdl == .string) try parseWsdl(ctx, obj, wsdl.string.bytes());
+    // a native that returns normally leaves its exception unthrown
+    if (ctx.vm.pending_exception != null) return error.RuntimeError;
 
     if (wsdl != .null and wsdl != .string) {
         // PHP throws SoapFault here. we accept null only for non-WSDL.

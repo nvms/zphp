@@ -708,6 +708,23 @@ pub const AttributeCallSite = struct {
     frame: usize,
 };
 
+// a property a built-in class's own handlers answer (ClassDef.native_props)
+pub const NativeProp = struct {
+    // the class php declares it on, as its errors name it
+    declaring: []const u8,
+    // its declared type, which a write is coerced to
+    type_str: []const u8,
+    access: Access,
+
+    pub const Access = enum {
+        writable,
+        // declared private(set), without a write handler
+        private_set,
+        // declared writable, but this class has no write handler
+        readonly,
+    };
+};
+
 pub const StreamWrapperEntry = struct {
     // the user class, null for a builtin wrapper
     class: ?[]const u8 = null,
@@ -830,6 +847,13 @@ pub const ClassDef = struct {
     // (int), (float), (bool), and the numeric conversion array_sum uses, for a
     // class whose value lives in its native handle (GMP)
     native_cast: ?*const fn (*PhpObject, @import("value.zig").NumericCast) ?Value = null,
+    // php's read, write, has and unset property handlers of a class that
+    // answers some names itself before the standard handlers (DOM's prop
+    // handler tables): the property's description, or null for a name the
+    // standard handlers take. reads and isset run the class's hidden natives
+    // "__prop_get" and "__prop_isset", writes "__prop_set" once the vm has
+    // checked the property is writable and coerced the value to its type
+    native_props: ?*const fn (*PhpObject, []const u8) ?NativeProp = null,
     // set when any property-hook method ($hook_get/$hook_set) is registered on
     // this class. lets hasPropHook skip the per-access bufPrint + method lookup
     // for the >99% of classes that declare no hooks (PHP 8.4 feature). does not
@@ -1446,6 +1470,8 @@ pub const VM = struct {
     // the callable libxml_set_external_entity_loader() set, for
     // libxml_get_external_entity_loader(); held, released by reset()
     libxml_entity_loader: Value = .null,
+    // ext/libxml's module globals (stdlib/libxml/libxml.zig), made on first use
+    libxml_globals: ?*anyopaque = null,
     // each object's WeakReference, which php creates once per target
     weak_references: std.AutoHashMapUnmanaged(*PhpObject, *PhpObject) = .{},
     // cycle collector candidate roots whose refcount decremented without
@@ -3263,7 +3289,8 @@ pub const VM = struct {
         try @import("../stdlib/curl.zig").register(vm, allocator);
         try @import("../stdlib/phar_class.zig").register(vm, allocator);
         try @import("../stdlib/random.zig").register(vm, allocator);
-        try @import("../stdlib/dom.zig").register(vm, allocator);
+        try @import("../stdlib/libxml/libxml.zig").register(vm, allocator);
+        try @import("../stdlib/dom/php_dom.zig").register(vm, allocator);
         try @import("../stdlib/simplexml.zig").register(vm, allocator);
         try @import("../stdlib/xmlreader.zig").register(vm, allocator);
         try @import("../stdlib/xmlwriter.zig").register(vm, allocator);
@@ -4304,7 +4331,7 @@ pub const VM = struct {
         @import("../stdlib/curl.zig").cleanupResources(self.objects);
         @import("../stdlib/io_poll.zig").cleanupResources(self.objects);
         @import("../stdlib/filesystem.zig").cleanupHandles(self.objects);
-        @import("../stdlib/dom.zig").cleanupResources(self.objects);
+        @import("../stdlib/dom/php_dom.zig").cleanupResources(self.objects);
         @import("../stdlib/simplexml.zig").cleanupResources(self.objects);
         @import("../stdlib/xmlreader.zig").cleanupResources(self.objects);
         @import("../stdlib/xmlwriter.zig").cleanupResources(self.objects);
@@ -4474,6 +4501,8 @@ pub const VM = struct {
         @import("../stdlib/mbstring/globals.zig").deinit(self);
         @import("../stdlib/intl/php_intl.zig").requestShutdown(self);
         @import("../stdlib/openssl/openssl.zig").deinitGlobals(self);
+        @import("../stdlib/libxml/libxml.zig").requestShutdown(self);
+        @import("../stdlib/libxml/libxml.zig").deinit(self);
         if (self.sapi_mimetype) |m| self.allocator.free(m);
         self.sensitive_params.deinit(self.allocator);
         self.fcc_cache.deinit(self.allocator);
@@ -4788,6 +4817,7 @@ pub const VM = struct {
         if (self.duration_cache) |cached| self.releaseValue(.{ .object = cached });
         self.duration_cache = null;
         self.releaseValue(self.libxml_entity_loader);
+        @import("../stdlib/libxml/libxml.zig").requestShutdown(self);
         self.libxml_entity_loader = .null;
         self.stream_errors.reset(self);
         self.iap_positions.clearRetainingCapacity();
@@ -8489,6 +8519,20 @@ pub const VM = struct {
                                 return error.RuntimeError;
                             };
                             try self.pushOverloadedElement(obj, result) orelse continue;
+                        } else if (self.classHook(obj.class_name, "native_read_dimension")) |hook| {
+                            // the class's read_dimension for a write fetch
+                            // (BP_VAR_W); no offset is .undef
+                            var ctx = self.makeContext(null);
+                            const got = hook(&ctx, obj, if (append) .undef else key, false) catch {
+                                if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                                return error.RuntimeError;
+                            };
+                            if (got) |v| {
+                                try self.pushOverloadedElement(obj, v) orelse continue;
+                            } else {
+                                if (try self.throwBadArrayAccess(obj.class_name)) continue;
+                                return error.RuntimeError;
+                            }
                         } else {
                             if (try self.throwBadArrayAccess(obj.class_name)) continue;
                             return error.RuntimeError;
@@ -29293,6 +29337,8 @@ pub const VM = struct {
     // for this property), then __get gives the value. with only __get and it
     // already running, an inaccessible property is an access error
     fn coalesceMagic(self: *VM, obj: *PhpObject, name: []const u8, inaccessible: bool) RuntimeError!Value {
+        // a class's own read_property answers a quiet read directly
+        if (self.nativeProp(obj, name) != null) return self.callMagicProperty(obj, .get, name, .null);
         if (self.hasMethod(obj.class_name, "__isset")) {
             if (!self.magicGuarded(obj, name, .isset)) {
                 const present = try self.callMagicProperty(obj, .isset, name, .null);
@@ -33014,7 +33060,7 @@ pub const VM = struct {
 
     // a scalar's string form as a transient: a slot that keeps it takes a
     // reference, anything else reads it before the next statement boundary
-    fn coerceToStringValue(self: *VM, val: Value) RuntimeError!Value {
+    pub fn coerceToStringValue(self: *VM, val: Value) RuntimeError!Value {
         return .{ .string = try self.transientFormatted(val) };
     }
 
@@ -34801,7 +34847,71 @@ pub const VM = struct {
             .unset => "__unset",
         };
         if (self.splArrayAsProps(obj)) return true;
+        if (self.nativeProp(obj, name) != null) return true;
         return self.hasMethod(obj.class_name, method) and !self.magicGuarded(obj, name, kind);
+    }
+
+    pub const NativePropOwner = struct { owner: []const u8, prop: NativeProp };
+
+    // the property handlers a class or an ancestor answers `name` with
+    pub fn nativeProp(self: *VM, obj: *PhpObject, name: []const u8) ?NativePropOwner {
+        var current: ?[]const u8 = obj.class_name;
+        while (current) |cn| {
+            const def = self.classes.getPtr(cn) orelse return null;
+            if (def.native_props) |f| {
+                const prop = f(obj, name) orelse return null;
+                return .{ .owner = def.name, .prop = prop };
+            }
+            current = def.parent;
+        }
+        return null;
+    }
+
+    // a class's own property handlers: dom_read_property and its siblings
+    fn callNativeProp(self: *VM, obj: *PhpObject, np: NativePropOwner, kind: MagicKind, name: Value, value: Value) RuntimeError!Value {
+        const prop_name = name.string.bytes();
+        switch (kind) {
+            .unset => {
+                const msg = try std.fmt.allocPrint(self.allocator, "Cannot unset {s}::${s}", .{ obj.class_name, prop_name });
+                defer self.allocator.free(msg);
+                try self.setPendingException("Error", msg);
+                return error.RuntimeError;
+            },
+            .set => {
+                if (np.prop.access == .readonly) {
+                    const msg = try std.fmt.allocPrint(self.allocator, "Cannot modify readonly property {s}::${s}", .{ obj.class_name, prop_name });
+                    defer self.allocator.free(msg);
+                    try self.setPendingException("Error", msg);
+                    return error.RuntimeError;
+                }
+                if (np.prop.access == .private_set) {
+                    const msg = if (self.currentDefiningClass()) |scope|
+                        try std.fmt.allocPrint(self.allocator, "Cannot modify private(set) property {s}::${s} from scope {s}", .{ np.prop.declaring, prop_name, scope })
+                    else
+                        try std.fmt.allocPrint(self.allocator, "Cannot modify private(set) property {s}::${s} from global scope", .{ np.prop.declaring, prop_name });
+                    defer self.allocator.free(msg);
+                    try self.setPendingException("Error", msg);
+                    return error.RuntimeError;
+                }
+                const accepted = try self.propertyTypeAccepts(value, np.prop.type_str, np.prop.declaring, self.currentStrictTypes()) orelse {
+                    if (self.pending_exception != null) return error.RuntimeError;
+                    const msg = try std.fmt.allocPrint(self.allocator, "Cannot assign {s} to property {s}::${s} of type {s}", .{ valueTypeName(value), np.prop.declaring, prop_name, try self.propertyTypeText(np.prop.type_str, np.prop.declaring) });
+                    defer self.allocator.free(msg);
+                    try self.setPendingException("TypeError", msg);
+                    return error.RuntimeError;
+                };
+                const full = try self.nativePropMethod(np.owner, "__prop_set");
+                return self.callMethodAs(obj, "__prop_set", full, &.{ name, accepted });
+            },
+            .get => return self.callMethodAs(obj, "__prop_get", try self.nativePropMethod(np.owner, "__prop_get"), &.{name}),
+            .isset => return self.callMethodAs(obj, "__prop_isset", try self.nativePropMethod(np.owner, "__prop_isset"), &.{name}),
+        }
+    }
+
+    fn nativePropMethod(self: *VM, owner: []const u8, method: []const u8) RuntimeError![]const u8 {
+        var buf: [256]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{s}::{s}", .{ owner, method }) catch return error.RuntimeError;
+        return self.internName(name);
     }
 
     pub fn isSplArray(self: *VM, obj: *PhpObject) bool {
@@ -34841,6 +34951,7 @@ pub const VM = struct {
     pub fn callMagicProperty(self: *VM, obj: *PhpObject, kind: MagicKind, name: []const u8, value: Value) RuntimeError!Value {
         const owned = try Value.String.create(self.allocator, name);
         defer self.stackRelease(.{ .string = owned });
+        if (self.nativeProp(obj, name)) |np| return self.callNativeProp(obj, np, kind, .{ .string = owned }, value);
         if (self.isSplArray(obj)) {
             if (self.splArrayAsProps(obj)) return self.splPropertyAsDimension(obj, kind, .{ .string = owned }, value);
             // php's std handlers behind ArrayObject's own: a property the
