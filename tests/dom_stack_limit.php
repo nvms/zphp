@@ -41,7 +41,7 @@ PHP;
 $file = tempnam(sys_get_temp_dir(), 'dsl');
 file_put_contents($file, $child);
 $php = escapeshellarg(PHP_BINARY);
-echo shell_exec("$php -n -d zend.max_allowed_stack_size=256K " . escapeshellarg($file));
+echo shell_exec("$php -d zend.max_allowed_stack_size=256K " . escapeshellarg($file));
 unlink($file);
 
 $a = new DOMDocument();
