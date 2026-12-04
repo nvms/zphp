@@ -15,8 +15,10 @@ const DomObject = dom.DomObject;
 
 pub const int_max = std.math.maxInt(c_int);
 
+// ZEND_LONG_INT_OVFL: only the top end, negative longs wrap modulo 2^32 in
+// the modern dom
 pub fn longIntOvfl(n: i64) bool {
-    return n > int_max or n < std.math.minInt(c_int);
+    return n > int_max;
 }
 
 // dom_convert_number_unsigned: false once it threw or warned

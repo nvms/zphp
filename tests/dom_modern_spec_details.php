@@ -47,3 +47,30 @@ try {
 } catch (TypeError $e) {
     echo $e->getMessage(), "\n";
 }
+
+// negative offsets and counts wrap modulo 2^32 in the modern dom
+$doc = Dom\HTMLDocument::createEmpty();
+$comment = $doc->createComment('foobarbaz');
+var_dump($comment->substringData(2, -(2 ** 32 - 2)));
+$comment->insertData(-(2 ** 32 - 1), 'A');
+$comment->replaceData(5, -(2 ** 32 - 1), 'B');
+echo $doc->saveHtml($comment), "\n";
+$classic = (new DOMDocument())->createComment('foobarbaz');
+try {
+    $classic->substringData(2, -(2 ** 32 - 2));
+} catch (DOMException $e) {
+    echo $e->getMessage(), "\n";
+}
+
+// named arguments and the Dom\DOMException alias
+echo Dom\XMLDocument::createFromString('<?xml version="1.0"?><root/>')->saveXml(options: LIBXML_NOXMLDECL), "\n";
+try {
+    Dom\XMLDocument::createEmpty(encoding: 'foo');
+} catch (ValueError $e) {
+    echo $e->getMessage(), "\n";
+}
+try {
+    $doc->createElement('');
+} catch (Dom\DOMException $e) {
+    echo get_class($e), ': ', $e->getMessage(), "\n";
+}

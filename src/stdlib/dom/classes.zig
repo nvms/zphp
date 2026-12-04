@@ -40,6 +40,8 @@ const node_constants = [_]struct { []const u8, i64 }{
 };
 
 pub fn register(vm: *VM, a: std.mem.Allocator) !void {
+    // the stub's @alias: one class entry under both names
+    try vm.classes.putAlias(vm.allocator, try vm.internName("Dom\\DOMException"), "DOMException");
     try vm.registerStringBackedEnum("Dom\\AdjacentPosition", &.{
         .{ "BeforeBegin", "beforebegin" },
         .{ "AfterBegin", "afterbegin" },
