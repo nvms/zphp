@@ -45,6 +45,7 @@ pub const entries = .{
 fn debug_zval_dump(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
     if (ctx.vm.hasPendingReleases()) ctx.vm.drainPendingDestruct();
     for (args) |arg| try debugZvalDump(ctx, arg, 1, true);
+    try thrownWhileListing(ctx);
     return NativeResult.scalar(.null);
 }
 
@@ -214,7 +215,15 @@ fn var_dump(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult 
     // that lost its other holders shows unmarked
     if (ctx.vm.hasPendingReleases()) ctx.vm.drainPendingDestruct();
     for (args) |arg| try varDumpValue(ctx, arg, 0);
+    try thrownWhileListing(ctx);
     return NativeResult.scalar(.null);
+}
+
+// a class's debug view that threw while it was built (dom's property
+// handlers) leaves the exception for the dump to throw once it is printed,
+// as php's EG(exception) outlives the get_debug_info handler
+fn thrownWhileListing(ctx: *NativeContext) RuntimeError!void {
+    if (ctx.vm.pending_exception != null) return error.RuntimeError;
 }
 
 fn varDumpValue(ctx: *NativeContext, val: Value, depth: usize) !void {
@@ -443,10 +452,12 @@ fn print_r(ctx: *NativeContext, args: []const Value) RuntimeError!NativeResult {
         var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(ctx.allocator);
         try printRValueImpl(ctx.allocator, &buf, args[0], 0, ctx.vm);
+        try thrownWhileListing(ctx);
         const s = try buf.toOwnedSlice(ctx.allocator);
         return NativeResult.takeString(try Value.String.adopt(ctx.allocator, s));
     }
     try printRValueImpl(ctx.allocator, &ctx.vm.output, args[0], 0, ctx.vm);
+    try thrownWhileListing(ctx);
     return NativeResult.scalar(.{ .bool = true });
 }
 

@@ -1198,8 +1198,25 @@ pub fn PropHandlers(comptime table: []const Prop) type {
             defer suppress_warnings = false;
             probe_object = obj;
             defer probe_object = null;
+            // a failing read's exception stays thrown, as in php's EG(exception):
+            // the view is still printed, and each later one chains the earlier
+            // (one an earlier object in the same dump left too)
+            var held: ?Value = ctx.vm.takePending();
+            defer if (held) |h| {
+                if (ctx.vm.pending_exception == null) ctx.vm.setPendingOwned(h) else ctx.vm.stackRelease(h);
+            };
             for (table) |*p| {
-                const v = p.read(ctx, i) catch continue;
+                const v = p.read(ctx, i) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    if (ctx.vm.takePending()) |ex| {
+                        if (held) |h| {
+                            if (ex == .object and h == .object) _ = ctx.vm.chainPrevious(ex.object, h.object) catch {};
+                            ctx.vm.stackRelease(h);
+                        }
+                        held = ex;
+                    }
+                    continue;
+                };
                 if (v == .object) {
                     dropValue(ctx.vm, v);
                     try t.setCopiedString(ctx.allocator, .{ .string = Value.String.borrowed(p.name) }, "(object value omitted)");
