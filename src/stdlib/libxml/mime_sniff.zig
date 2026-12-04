@@ -160,7 +160,9 @@ test "charset from content type" {
     const a = std.testing.allocator;
     const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "text/xml; charset=ISO-8859-1", "ISO-8859-1" },
-        .{ "  text/xml ;charset=\"utf\\-8\" ; x=y", "utf-8" },
+        .{ "  text/xml;charset=\"utf\\-8\" ; x=y", "utf-8" },
+        // php checks the subtype before trimming it
+        .{ "text/xml ;charset=utf-8", null },
         .{ "text/xml; foo=bar; CharSet=latin1  ", "latin1" },
         .{ "text/xml; charset=", null },
         .{ "text/xml; charset", null },
