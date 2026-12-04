@@ -1325,6 +1325,30 @@ fn gcEdges(obj: *PhpObject, out: *std.ArrayListUnmanaged(Value), a: std.mem.Allo
     if (i.xpath) |x| x.callbacks.gcEdges(out, a);
 }
 
+// dom_nodemap_or_nodelist_process_offset_as_named: true for a name
+pub fn nodemapOrNodelistProcessOffsetAsNamed(offset: Value, lval: *i64) RuntimeError!bool {
+    switch (offset) {
+        .string => |s| {
+            // is_numeric_string with errors allowed: a leading number will do
+            if (!hasNumericPrefix(s.bytes())) return true;
+            lval.* = Value.toInt(offset);
+            return false;
+        },
+        else => {
+            lval.* = Value.toInt(offset);
+            return false;
+        },
+    }
+}
+
+fn hasNumericPrefix(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\n' or s[i] == '\r' or s[i] == 0x0b or s[i] == 0x0c)) i += 1;
+    if (i < s.len and (s[i] == '-' or s[i] == '+')) i += 1;
+    if (i < s.len and std.ascii.isDigit(s[i])) return true;
+    return i + 1 < s.len and s[i] == '.' and std.ascii.isDigit(s[i + 1]);
+}
+
 // ---------------------------------------------------------------- id cache tracking (internal_helpers.h)
 
 fn minimumModificationNrSinceParsing(doc: *const libxml.RefObj) usize {

@@ -16,12 +16,18 @@ const document = @import("document.zig");
 const element = @import("element.zig");
 const attr = @import("attr.zig");
 const characterdata = @import("characterdata.zig");
+const text = @import("text.zig");
+const comment = @import("comment.zig");
+const cdatasection = @import("cdatasection.zig");
 const processinginstruction = @import("processinginstruction.zig");
 const documentfragment = @import("documentfragment.zig");
 const documenttype = @import("documenttype.zig");
+const entity = @import("entity.zig");
+const notation = @import("notation.zig");
 const entityreference = @import("entityreference.zig");
 const domimplementation = @import("domimplementation.zig");
 const nodelist = @import("nodelist.zig");
+const namednodemap = @import("namednodemap.zig");
 const xpath = @import("xpath.zig");
 
 const node_constants = [_]struct { []const u8, i64 }{
@@ -45,21 +51,17 @@ pub fn register(vm: *VM, a: std.mem.Allocator) !void {
     }, .props = &node.namespace_node_props });
     try dom.registerClass(vm, a, .{ .name = "DOMDocumentFragment", .parent = "DOMNode", .interfaces = &.{"DOMParentNode"}, .methods = &documentfragment.methods, .props = &documentfragment.props });
     try dom.registerClass(vm, a, .{ .name = "DOMDocument", .parent = "DOMNode", .interfaces = &.{"DOMParentNode"}, .methods = &document.methods, .props = &document.props });
-    try registerList(vm, a, "DOMNodeList", &nodelist.nodelist_methods, &nodelist.nodelist_props, nodelist.nodelistReadDimension, nodelist.nodelistHasDimension);
-    try registerList(vm, a, "DOMNamedNodeMap", &nodelist.namednodemap_methods, &nodelist.namednodemap_props, nodelist.nodemapReadDimension, nodelist.nodemapHasDimension);
+    try registerList(vm, a, "DOMNodeList", &nodelist.methods, &nodelist.props, nodelist.readDimension, nodelist.hasDimension);
+    try registerList(vm, a, "DOMNamedNodeMap", &namednodemap.methods, &namednodemap.props, namednodemap.readDimension, namednodemap.hasDimension);
     try dom.registerClass(vm, a, .{ .name = "DOMCharacterData", .parent = "DOMNode", .interfaces = &.{"DOMChildNode"}, .methods = &characterdata.methods, .props = &characterdata.props });
     try dom.registerClass(vm, a, .{ .name = "DOMAttr", .parent = "DOMNode", .methods = &attr.methods, .props = &attr.props });
     try dom.registerClass(vm, a, .{ .name = "DOMElement", .parent = "DOMNode", .interfaces = &.{ "DOMParentNode", "DOMChildNode" }, .methods = &element.methods, .props = &element.props });
-    try dom.registerClass(vm, a, .{ .name = "DOMText", .parent = "DOMCharacterData", .methods = &characterdata.text_methods, .props = &characterdata.text_props });
-    try dom.registerClass(vm, a, .{ .name = "DOMComment", .parent = "DOMCharacterData", .methods = &.{
-        .{ .name = "__construct", .func = characterdata.commentConstruct },
-    }, .props = &characterdata.props });
-    try dom.registerClass(vm, a, .{ .name = "DOMCdataSection", .parent = "DOMText", .methods = &.{
-        .{ .name = "__construct", .func = characterdata.cdataConstruct },
-    }, .props = &characterdata.text_props });
+    try dom.registerClass(vm, a, .{ .name = "DOMText", .parent = "DOMCharacterData", .methods = &text.methods, .props = &text.props });
+    try dom.registerClass(vm, a, .{ .name = "DOMComment", .parent = "DOMCharacterData", .methods = &comment.methods, .props = &comment.props });
+    try dom.registerClass(vm, a, .{ .name = "DOMCdataSection", .parent = "DOMText", .methods = &cdatasection.methods, .props = &cdatasection.props });
     try dom.registerClass(vm, a, .{ .name = "DOMDocumentType", .parent = "DOMNode", .props = &documenttype.props });
-    try dom.registerClass(vm, a, .{ .name = "DOMNotation", .parent = "DOMNode", .props = &documenttype.notation_props });
-    try dom.registerClass(vm, a, .{ .name = "DOMEntity", .parent = "DOMNode", .props = &documenttype.entity_props });
+    try dom.registerClass(vm, a, .{ .name = "DOMNotation", .parent = "DOMNode", .props = &notation.props });
+    try dom.registerClass(vm, a, .{ .name = "DOMEntity", .parent = "DOMNode", .props = &entity.props });
     try dom.registerClass(vm, a, .{ .name = "DOMEntityReference", .parent = "DOMNode", .methods = &entityreference.methods, .props = &entityreference.props });
     try dom.registerClass(vm, a, .{ .name = "DOMProcessingInstruction", .parent = "DOMNode", .methods = &processinginstruction.methods, .props = &processinginstruction.props });
     try dom.registerClass(vm, a, .{ .name = "DOMXPath", .methods = &xpath.methods, .props = &xpath.props, .uncloneable = true });

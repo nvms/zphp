@@ -1,5 +1,4 @@
-// php's ext/dom/documenttype.c, entity.c and notation.c: DOMDocumentType,
-// DOMEntity and DOMNotation, which only describe a dtd
+// php's ext/dom/documenttype.c: DOMDocumentType, which only describes a dtd
 
 const std = @import("std");
 const dom = @import("php_dom.zig");
@@ -17,7 +16,7 @@ fn dtd(ctx: *NativeContext, i: *DomObject) RuntimeError!*c.xmlDtd {
     return @ptrCast(try dom.propNode(ctx, i));
 }
 
-fn strOrEmpty(ctx: *NativeContext, s: [*c]const u8) RuntimeError!Value {
+pub fn strOrEmpty(ctx: *NativeContext, s: [*c]const u8) RuntimeError!Value {
     return dom.ownedString(ctx, if (s != null) span(s) else "");
 }
 
@@ -73,69 +72,4 @@ pub const props = [_]dom.Prop{
     .{ .name = "publicId", .read = publicIdRead, .decl = "DOMDocumentType" },
     .{ .name = "systemId", .read = systemIdRead, .decl = "DOMDocumentType" },
     .{ .name = "internalSubset", .read = internalSubsetRead, .decl = "DOMDocumentType" },
-} ++ node.props;
-
-// entity.c
-
-fn entity(ctx: *NativeContext, i: *DomObject) RuntimeError!*c.xmlEntity {
-    return @ptrCast(try dom.propNode(ctx, i));
-}
-
-pub fn entityPublicIdRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
-    const e = try entity(ctx, i);
-    if (e.etype != c.XML_EXTERNAL_GENERAL_UNPARSED_ENTITY or e.ExternalID == null) return .null;
-    return dom.ownedString(ctx, span(e.ExternalID));
-}
-
-pub fn entitySystemIdRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
-    const e = try entity(ctx, i);
-    if (e.etype != c.XML_EXTERNAL_GENERAL_UNPARSED_ENTITY) return .null;
-    return dom.ownedString(ctx, span(e.SystemID));
-}
-
-pub fn entityNotationNameRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
-    const e = try entity(ctx, i);
-    if (e.etype != c.XML_EXTERNAL_GENERAL_UNPARSED_ENTITY) return .null;
-    return dom.ownedString(ctx, if (e.content != null) span(e.content) else "");
-}
-
-pub fn entityActualEncodingRead(ctx: *NativeContext, _: *DomObject) RuntimeError!Value {
-    try dom.deprecatedProperty(ctx, "Property DOMEntity::$actualEncoding is deprecated");
-    return .null;
-}
-
-pub fn entityEncodingRead(ctx: *NativeContext, _: *DomObject) RuntimeError!Value {
-    try dom.deprecatedProperty(ctx, "Property DOMEntity::$encoding is deprecated");
-    return .null;
-}
-
-pub fn entityVersionRead(ctx: *NativeContext, _: *DomObject) RuntimeError!Value {
-    try dom.deprecatedProperty(ctx, "Property DOMEntity::$version is deprecated");
-    return .null;
-}
-
-pub const entity_props = [_]dom.Prop{
-    .{ .name = "publicId", .read = entityPublicIdRead, .decl = "DOMEntity" },
-    .{ .name = "systemId", .read = entitySystemIdRead, .decl = "DOMEntity" },
-    .{ .name = "notationName", .read = entityNotationNameRead, .decl = "DOMEntity" },
-    .{ .name = "actualEncoding", .read = entityActualEncodingRead, .decl = "DOMEntity" },
-    .{ .name = "encoding", .read = entityEncodingRead, .decl = "DOMEntity" },
-    .{ .name = "version", .read = entityVersionRead, .decl = "DOMEntity" },
-} ++ node.props;
-
-// notation.c
-
-pub fn notationPublicIdRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
-    const e: *c.xmlEntity = @ptrCast(try dom.propNode(ctx, i));
-    return strOrEmpty(ctx, e.ExternalID);
-}
-
-pub fn notationSystemIdRead(ctx: *NativeContext, i: *DomObject) RuntimeError!Value {
-    const e: *c.xmlEntity = @ptrCast(try dom.propNode(ctx, i));
-    return strOrEmpty(ctx, e.SystemID);
-}
-
-pub const notation_props = [_]dom.Prop{
-    .{ .name = "publicId", .read = notationPublicIdRead, .decl = "DOMNotation" },
-    .{ .name = "systemId", .read = notationSystemIdRead, .decl = "DOMNotation" },
 } ++ node.props;

@@ -340,8 +340,8 @@ pub fn objectIterator(vm: *VM, obj: *PhpObject) ?*const ObjectIterator {
         .{ "ResourceBundle", &@import("resourcebundle_iterator.zig").funcs },
         .{ "IntlBreakIterator", &@import("breakiterator_iterators.zig").funcs },
         // dom's php_dom_get_iterator shares the mechanism
-        .{ "DOMNodeList", &@import("../dom/nodelist.zig").funcs },
-        .{ "DOMNamedNodeMap", &@import("../dom/nodelist.zig").funcs },
+        .{ "DOMNodeList", &@import("../dom/dom_iterators.zig").funcs },
+        .{ "DOMNamedNodeMap", &@import("../dom/dom_iterators.zig").funcs },
     };
     for (providers) |p| {
         if (!vm.isInstanceOf(obj.class_name, p[0])) continue;
