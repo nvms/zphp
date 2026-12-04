@@ -112,8 +112,32 @@ fn detach(obj: *PhpObject) void {
     std.heap.c_allocator.destroy(st);
 }
 
+// simplexml_export_node: php_sxe_get_first_node, so an attribute wrapper or
+// an attributes() list hands over its (first) attribute
 fn exportNode(obj: *PhpObject) ?*c.xmlNode {
-    return getNodePtr(obj);
+    const node = getNodePtr(obj) orelse return null;
+    const is_attr = obj.get("__is_attr");
+    if (is_attr == .bool and is_attr.bool) {
+        const name = obj.get("__attr_name");
+        if (name != .string) return null;
+        var attr: ?*c.xmlAttr = node.properties;
+        while (attr) |a| : (attr = a.next) {
+            if (std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(a.name))), name.string.bytes())) return @ptrCast(a);
+        }
+        return null;
+    }
+    const view = obj.get("__attr_view");
+    if (view == .bool and view.bool) {
+        const ns = obj.get("__ns");
+        const want: []const u8 = if (ns == .string) ns.string.bytes() else "";
+        var attr: ?*c.xmlAttr = node.properties;
+        while (attr) |a| : (attr = a.next) {
+            const href: []const u8 = if (a.ns) |n| (if (n.*.href != null) std.mem.span(@as([*:0]const u8, @ptrCast(n.*.href))) else "") else "";
+            if (std.mem.eql(u8, href, want)) return @ptrCast(a);
+        }
+        return null;
+    }
+    return node;
 }
 
 fn nodeObjectOf(obj: *PhpObject) ?*libxml.NodeObject {

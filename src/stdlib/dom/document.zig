@@ -11,6 +11,7 @@ const tree = @import("parentnode/tree.zig");
 const node = @import("node.zig");
 const element = @import("element.zig");
 const platform = @import("../../platform.zig");
+const paths = @import("../../paths.zig");
 const vm_mod = @import("../../runtime/vm.zig");
 const NativeContext = vm_mod.NativeContext;
 const NativeResult = @import("../../runtime/native_result.zig").NativeResult;
@@ -530,11 +531,11 @@ fn validFilePath(ctx: *NativeContext, source_in: []const u8) RuntimeError!?[:0]c
             defer ctx.allocator.free(real);
             return try dom.zstr(ctx, real);
         } else |_| {}
-        // expand_filepath: absolute against the working directory
-        const cwd = platform.getCwdAlloc(ctx.allocator) catch return null;
-        defer ctx.allocator.free(cwd);
-        const expanded = std.fs.path.resolve(ctx.allocator, &.{ cwd, source }) catch return null;
-        defer ctx.allocator.free(expanded);
+        // expand_filepath: absolute against the working directory, failing
+        // like virtual_file_ex for a path that can't fit MAXPATHLEN
+        if (source.len == 0 or source.len >= std.fs.max_path_bytes - 1) return null;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const expanded = paths.expand(&buf, source) orelse source;
         return try dom.zstr(ctx, expanded);
     }
     return try dom.zstr(ctx, source);

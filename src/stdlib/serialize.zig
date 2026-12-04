@@ -60,6 +60,10 @@ fn refuseNotSerializable(ctx: *NativeContext, class_name: []const u8, direction:
         .always => try std.fmt.allocPrint(ctx.allocator, "{s} of '{s}' is not allowed", .{ verb, shown }),
         .unless_methods => blk: {
             if (ctx.vm.hasMethod(class_name, if (direction == .serialize) "__serialize" else "__unserialize")) return;
+            // the rule is how php's refusing __sleep/__wakeup show through
+            // reflection: a class that has them (DOMNode's own, or a
+            // subclass's) goes through them instead
+            if (ctx.vm.hasMethod(class_name, if (direction == .serialize) "__sleep" else "__wakeup")) return;
             const methods = if (direction == .serialize) "serialization" else "unserialization";
             break :blk try std.fmt.allocPrint(ctx.allocator, "{s} of '{s}' is not allowed, unless {s} methods are implemented in a subclass", .{ verb, shown, methods });
         },

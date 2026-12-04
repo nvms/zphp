@@ -151,10 +151,9 @@ pub fn updateMethodHandler(ctx: *NativeContext, registry: *Callbacks, ctxt: ?*c.
             }
             const key: []const u8 = switch (e.key) {
                 .string => |s| s.bytes(),
-                .int => blk: {
-                    if (entry != .string) return dom.throwFmt(ctx, "ValueError", "{s}(): Argument #1 ($restrict) must be an array containing valid callback names", .{dom.label(ctx)});
-                    break :blk entry.string.bytes();
-                },
+                // zval_try_get_tmp_string: a closure value has no name to
+                // register under and throws
+                .int => try ctx.vm.valueToString(entry),
             };
             if (!try nameValidOrThrow(ctx, key, validation, true)) return;
             try namespace.put(ctx.vm, key, entry);
