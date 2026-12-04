@@ -72,6 +72,16 @@ pub const Callbacks = struct {
         }
     }
 
+    // php_dom_xpath_callbacks_get_gc: the nodes handed to callbacks and the
+    // registered callables
+    pub fn gcEdges(self: *const Callbacks, out: *std.ArrayListUnmanaged(Value), a: std.mem.Allocator) void {
+        if (self.node_list) |list| for (list.entries.items) |e| {
+            out.append(a, if (e.ref) |r| r.* else e.value) catch return;
+        };
+        if (self.php_ns) |ns| out.appendSlice(a, ns.functions.values()) catch return;
+        for (self.namespaces.values()) |ns| out.appendSlice(a, ns.functions.values()) catch return;
+    }
+
     fn ensureNs(self: *Callbacks, ns: ?[]const u8) !*CallbackNs {
         const name = ns orelse {
             if (self.php_ns == null) {

@@ -1316,6 +1316,13 @@ pub fn nodeObjectOf(obj: *PhpObject) ?*libxml.NodeObject {
 pub fn register(vm: *VM, a: std.mem.Allocator) !void {
     try @import("classes.zig").register(vm, a);
     libxml.registerExport("DOMNode", exportNode, nodeObjectOf);
+    vm.setNativeGcEdges(.dom, gcEdges);
+}
+
+// dom_xpath_get_gc: what a DOMXPath's callbacks hold is part of the graph
+fn gcEdges(obj: *PhpObject, out: *std.ArrayListUnmanaged(Value), a: std.mem.Allocator) void {
+    const i = intern(obj) orelse return;
+    if (i.xpath) |x| x.callbacks.gcEdges(out, a);
 }
 
 // ---------------------------------------------------------------- id cache tracking (internal_helpers.h)

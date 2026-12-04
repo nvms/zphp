@@ -709,6 +709,12 @@ pub const AttributeCallSite = struct {
 };
 
 // a property a built-in class's own handlers answer (ClassDef.native_props)
+// a native kind's get_gc: appends the values the object's native state
+// holds a reference to (an allocation failure leaves some out, which only
+// keeps garbage alive)
+pub const NativeGcEdgesFn = *const fn (*PhpObject, *std.ArrayListUnmanaged(Value), std.mem.Allocator) void;
+const NativeGcEdges = struct { kind: value_mod.NativeHandle.Kind, edges: NativeGcEdgesFn };
+
 pub const NativeProp = struct {
     // the class php declares it on, as its errors name it
     declaring: []const u8,
@@ -1624,6 +1630,13 @@ pub const VM = struct {
     cycle_fiber_candidates: std.ArrayListUnmanaged(*Fiber) = .empty,
     // the cycle collector's walk stack, kept for its capacity
     cycle_work: std.ArrayListUnmanaged(CycleWork) = .empty,
+    // the values one object's native state holds (native_gc_edges), for
+    // the collector step that is looking at them
+    cycle_native_edges: std.ArrayListUnmanaged(Value) = .empty,
+    // each native kind's get_gc, set by the extension that registers it (on
+    // the vm, which the fast loop's object shares, rather than in a global)
+    native_gc_edges: [4]NativeGcEdges = undefined,
+    native_gc_edges_len: u8 = 0,
     // pass 3's worklist: nodes just found alive whose children are still
     // to be marked (php's gc_scan_black walks it the same way)
     cycle_alive: std.ArrayListUnmanaged(CycleAlive) = .empty,
@@ -4688,6 +4701,7 @@ pub const VM = struct {
         self.cycle_gen_candidates.deinit(self.allocator);
         self.cycle_fiber_candidates.deinit(self.allocator);
         self.cycle_work.deinit(self.allocator);
+        self.cycle_native_edges.deinit(self.allocator);
         self.cycle_alive.deinit(self.allocator);
         self.silence_saved.deinit(self.allocator);
         self.array_ref_bindings.deinit(self.allocator);
@@ -39202,6 +39216,7 @@ pub const VM = struct {
                         };
                         var pit = obj.properties.iterator();
                         while (pit.next()) |e| work.append(self.allocator, .{ .value = e.value_ptr.* }) catch return;
+                        for (self.nativeGcEdges(obj)) |edge| work.append(self.allocator, .{ .value = edge }) catch return;
                         if (obj.ref_mirrored) if (self.ref_index) |ri| {
                             var cells = ri.fwd.iterator();
                             while (cells.next()) |entry| for (entry.value_ptr.items) |target| {
@@ -39238,6 +39253,31 @@ pub const VM = struct {
         }
     }
 
+    // what an object's native state holds, as php's get_gc handlers list it
+    // beside the properties (a DOMXPath's callables and the nodes it handed
+    // them). the slice lasts until the next call
+    fn nativeGcEdges(self: *VM, obj: *PhpObject) []const Value {
+        if (obj.native.kind == .none) return &.{};
+        for (self.native_gc_edges[0..self.native_gc_edges_len]) |entry| {
+            if (entry.kind != obj.native.kind) continue;
+            self.cycle_native_edges.clearRetainingCapacity();
+            entry.edges(obj, &self.cycle_native_edges, self.allocator);
+            return self.cycle_native_edges.items;
+        }
+        return &.{};
+    }
+
+    // registration runs again after a serve-mode reset: a kind keeps one entry
+    pub fn setNativeGcEdges(self: *VM, kind: value_mod.NativeHandle.Kind, edges: NativeGcEdgesFn) void {
+        for (self.native_gc_edges[0..self.native_gc_edges_len]) |*entry| if (entry.kind == kind) {
+            entry.edges = edges;
+            return;
+        };
+        std.debug.assert(self.native_gc_edges_len < self.native_gc_edges.len);
+        self.native_gc_edges[self.native_gc_edges_len] = .{ .kind = kind, .edges = edges };
+        self.native_gc_edges_len += 1;
+    }
+
     fn cycleDecrementChildren(self: *VM, obj: *PhpObject, vo: anytype, va: anytype) void {
         if (obj.closureName()) |name| if (self.capture_index.get(name)) |range| {
             for (self.captures.items[range.start..][0..range.len]) |capture| {
@@ -39259,6 +39299,7 @@ pub const VM = struct {
         }
         var pit = obj.properties.iterator();
         while (pit.next()) |e| self.cycleDecChild(e.value_ptr.*, vo, va);
+        for (self.nativeGcEdges(obj)) |edge| self.cycleDecChild(edge, vo, va);
         // a property bound to a reference is one of the cell's binders, an
         // edge inside the graph as an array element's is
         if (obj.ref_mirrored) if (self.ref_index) |ri| {
@@ -39435,6 +39476,9 @@ pub const VM = struct {
         }
         var pit = obj.properties.iterator();
         while (pit.next()) |e| if (self.cycleMarkAliveChild(e.value_ptr.*, vo, va)) {
+            changed = true;
+        };
+        for (self.nativeGcEdges(obj)) |edge| if (self.cycleMarkAliveChild(edge, vo, va)) {
             changed = true;
         };
         if (obj.ref_mirrored) if (self.ref_index) |ri| {
