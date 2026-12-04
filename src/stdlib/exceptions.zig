@@ -151,6 +151,8 @@ pub fn register(vm: *VM, a: Allocator) !void {
             try def.properties.append(a, .{ .name = "code", .default = .{ .int = 0 }, .has_default = true, .visibility = .protected });
             try def.properties.append(a, .{ .name = "errorInfo", .default = .null, .has_default = true, .type_str = "?array" });
         }
+        // a redeclared property's slot names this class as its declarer
+        if (def.properties.items.len > 0) def.slot_layout = try vm.buildSlotLayout(&def);
         try vm.classes.put(a, entry[0], def);
     }
 

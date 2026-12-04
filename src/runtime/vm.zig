@@ -8450,6 +8450,19 @@ pub const VM = struct {
                                 return error.RuntimeError;
                             };
                             try self.pushOverloadedElement(obj, result) orelse continue;
+                        } else if (self.classHook(obj.class_name, "native_read_dimension")) |hook| {
+                            // the class's read_dimension with no offset
+                            var ctx = self.makeContext(null);
+                            const got = hook(&ctx, obj, .undef, false) catch {
+                                if (self.pending_exception != null and self.dispatchPendingException(base_frame)) continue;
+                                return error.RuntimeError;
+                            };
+                            if (got) |v| {
+                                try self.pushOverloadedElement(obj, v) orelse continue;
+                            } else {
+                                if (try self.throwBadArrayAccess(obj.class_name)) continue;
+                                return error.RuntimeError;
+                            }
                         } else {
                             if (try self.throwBadArrayAccess(obj.class_name)) continue;
                             return error.RuntimeError;

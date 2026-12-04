@@ -862,7 +862,7 @@ fn canonicalization(ctx: *NativeContext, a: []const Value, mode: u1) RuntimeErro
     defer if (ctxp) |x| c.xmlXPathFreeContext(x);
     if (xpath_array) |arr| {
         const tmp = arr.get(.{ .string = Value.String.borrowed("query") });
-        if (tmp == .undef) return dom.throwFmt(ctx, "ValueError", "{s}(): Argument #{d} ($xpath) must have a \"query\" key", .{ dom.label(ctx), 3 + @as(usize, mode) });
+        if (!arr.contains(.{ .string = Value.String.borrowed("query") })) return dom.throwFmt(ctx, "ValueError", "{s}(): Argument #{d} ($xpath) must have a \"query\" key", .{ dom.label(ctx), 3 + @as(usize, mode) });
         const q = derefValue(tmp);
         if (q != .string) return dom.throwFmt(ctx, "TypeError", "{s}(): Argument #{d} ($xpath) \"query\" option must be a string, {s} given", .{ dom.label(ctx), 3 + @as(usize, mode), q.valueName() });
         const xquery = try dom.zstr(ctx, q.string.bytes());
