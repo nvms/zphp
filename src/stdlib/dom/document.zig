@@ -973,9 +973,33 @@ pub fn validate(ctx: *NativeContext, a: []const Value) RuntimeError!NativeResult
     cvp.*.userData = null;
     cvp.*.@"error" = @ptrCast(&libxml.error_handler);
     cvp.*.warning = @ptrCast(&libxml.error_handler);
+    var guard = ValidateNsGuard.begin(self.doc);
     const valid = c.xmlValidateDocument(cvp, self.doc);
+    guard.end();
     return dom.boolResult(valid != 0);
 }
+
+// dom_validate_ns_guard: the modern dom keeps declarations as attributes,
+// so libxml's validators can't resolve prefixes used in content (an
+// xs:QName value) without the nsDef links c14n also relinks
+const ValidateNsGuard = struct {
+    links: dom.nsc.NsLinks = .{},
+    active: bool,
+
+    fn begin(docp: *c.xmlDoc) ValidateNsGuard {
+        var guard: ValidateNsGuard = .{ .active = dom.followSpecNode(@ptrCast(docp)) };
+        if (guard.active) {
+            if (c.xmlDocGetRootElement(docp)) |root_element| dom.nsc.relinkNsDecls(&guard.links, root_element);
+        }
+        return guard;
+    }
+
+    fn end(self: *ValidateNsGuard) void {
+        if (!self.active) return;
+        dom.nsc.unlinkNsDecls(&self.links);
+        self.links.deinit();
+    }
+};
 
 fn schemaValidate(ctx: *NativeContext, a: []const Value, mode: LoadMode) RuntimeError!NativeResult {
     const p = dom.args(ctx, a);
@@ -1020,7 +1044,9 @@ fn schemaValidate(ctx: *NativeContext, a: []const Value, mode: LoadMode) Runtime
     const saved2 = libxml.sanitizeGlobals();
     _ = c.xmlSchemaSetValidOptions(vptr, valid_opts);
     c.xmlSchemaSetValidErrors(vptr, @ptrCast(&libxml.error_handler), @ptrCast(&libxml.error_handler), vptr);
+    var guard = ValidateNsGuard.begin(docp);
     const is_valid = c.xmlSchemaValidateDoc(vptr, docp);
+    guard.end();
     c.xmlSchemaFree(schema);
     c.xmlSchemaFreeValidCtxt(vptr);
     libxml.restoreGlobals(saved2);
@@ -1069,7 +1095,9 @@ fn relaxNGValidate(ctx: *NativeContext, a: []const Value, mode: LoadMode) Runtim
         return dom.throwFmt(ctx, "Error", "Invalid RelaxNG Validation Context", .{});
     };
     c.xmlRelaxNGSetValidErrors(vptr, @ptrCast(&libxml.error_handler), @ptrCast(&libxml.error_handler), vptr);
+    var guard = ValidateNsGuard.begin(docp);
     const is_valid = c.xmlRelaxNGValidateDoc(vptr, docp);
+    guard.end();
     c.xmlRelaxNGFree(schema);
     c.xmlRelaxNGFreeValidCtxt(vptr);
     return dom.boolResult(is_valid == 0);

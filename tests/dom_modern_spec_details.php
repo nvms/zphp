@@ -90,6 +90,14 @@ foreach ([str_repeat('A', 4095) . "\xf0\x90" . str_repeat('B', 10), str_repeat('
     var_dump(strlen($doc->body->textContent), bin2hex(substr($doc->body->textContent, 4095, 4)));
 }
 
+// validators see the declarations the modern dom keeps as attributes
+$xsd = '<schema xmlns="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:test" elementFormDefault="qualified">'
+    . '<element name="root"><complexType><sequence><element name="item"><complexType>'
+    . '<attribute name="target" type="QName"/></complexType></element></sequence></complexType></element></schema>';
+$valid = Dom\XMLDocument::createFromString('<root xmlns="urn:test" xmlns:ref="urn:other"><item target="ref:x"/></root>');
+var_dump($valid->schemaValidateSource($xsd));
+echo $valid->saveXml(), "\n";
+
 try {
     (new DOMDocument())->registerNodeClass('Dom\HTMLDocument', 'DOMDocument');
 } catch (TypeError $e) {
