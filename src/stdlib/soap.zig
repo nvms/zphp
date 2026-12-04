@@ -139,13 +139,40 @@ fn attrValue(allocator: Allocator, node: *c.xmlNode, name: [*:0]const u8) !?[]u8
     return try allocator.dupe(u8, std.mem.span(@as([*:0]const u8, @ptrCast(raw))));
 }
 
+fn soapIgnorableWhitespace(_: ?*anyopaque, _: [*c]const c.xmlChar, _: c_int) callconv(.c) void {}
+fn soapComment(_: ?*anyopaque, _: [*c]const c.xmlChar) callconv(.c) void {}
+
+// php_xml.c's soap_xmlParse_ex: the parser's own warnings and errors are
+// switched off, a document that isn't well formed is no document
+fn soapXmlParseMemory(bytes: []const u8) ?*c.xmlDoc {
+    if (bytes.len > std.math.maxInt(c_int)) return null;
+    const ctxt = c.xmlCreateMemoryParserCtxt(bytes.ptr, @intCast(bytes.len)) orelse return null;
+    defer c.xmlFreeParserCtxt(ctxt);
+    var options: c_int = c.XML_PARSE_HUGE | c.XML_PARSE_NONET | c.XML_PARSE_NOBLANKS;
+    if (@hasDecl(c, "XML_PARSE_NO_XXE")) options |= c.XML_PARSE_NO_XXE;
+    _ = c.xmlCtxtUseOptions(ctxt, options);
+    const sax: *c.xmlSAXHandler = @ptrCast(ctxt.*.sax);
+    sax.ignorableWhitespace = soapIgnorableWhitespace;
+    sax.comment = soapComment;
+    sax.warning = null;
+    sax.@"error" = null;
+    _ = c.xmlParseDocument(ctxt);
+    const doc: ?*c.xmlDoc = @ptrCast(ctxt.*.myDoc);
+    if (ctxt.*.wellFormed == 0) {
+        if (doc) |d| c.xmlFreeDoc(d);
+        ctxt.*.myDoc = null;
+        return null;
+    }
+    return doc;
+}
+
 fn parseWsdl(ctx: *NativeContext, obj: *PhpObject, source: []const u8) RuntimeError!void {
     const bytes = loadText(ctx.allocator, source) catch {
         try ctx.vm.setPendingException("SoapFault", "SOAP-ERROR: Parsing WSDL: Couldn't load from source");
         return;
     };
     defer ctx.allocator.free(bytes);
-    const doc = c.xmlReadMemory(bytes.ptr, @intCast(bytes.len), null, null, c.XML_PARSE_NONET | c.XML_PARSE_NOBLANKS) orelse {
+    const doc = soapXmlParseMemory(bytes) orelse {
         try ctx.vm.setPendingException("SoapFault", "SOAP-ERROR: Parsing WSDL failed");
         return;
     };
