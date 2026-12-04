@@ -112,3 +112,10 @@ int zphp_libxml_save_no_empty_tags(int value)
 	xmlSaveNoEmptyTags = value;
 	return old;
 }
+
+// xmlParserVersion is a macro over a per-thread accessor in some libxml2
+// builds (macOS's), so its value is read here
+const char *zphp_libxml_parser_version(void)
+{
+	return xmlParserVersion;
+}

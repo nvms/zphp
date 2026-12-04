@@ -28,6 +28,8 @@ pub const c = @import("c_libxml_tree");
 
 const allocator = std.heap.c_allocator;
 
+extern fn zphp_libxml_parser_version() [*:0]const u8;
+
 pub const LIBXML_SAVE_NOEMPTYTAG: c_int = 1 << 2;
 pub const LIBXML_NS_TAG_HOOK: usize = 1;
 
@@ -373,7 +375,7 @@ pub fn nodeFreeList(start: ?*c.xmlNode) void {
                             if (dummy.oldNs) |old_ns| {
                                 const old = cur.nsDef;
                                 cur.nsDef = old_ns;
-                                old_ns.next = old;
+                                old_ns.*.next = old;
                             }
                         } else {
                             _ = c.xmlReconciliateNs(cur.doc, cur);
@@ -687,13 +689,18 @@ pub fn issueError(vm: *VM, level: i64, msg: []const u8) RuntimeError!void {
     }
 }
 
-// a failure raised inside a libxml callback stays pending until the native
-// that called into libxml returns
-threadlocal var deferred_error: ?RuntimeError = null;
+// a failure raised inside a libxml callback, which can't return it, stays
+// on the vm until the native that called into libxml returns (the vm checks
+// after every native call, whichever extension made it)
+fn deferError(err: RuntimeError) void {
+    const vm = active_vm orelse return;
+    if (vm.deferred_native_error == null) vm.deferred_native_error = err;
+}
 
 pub fn takeDeferredError() ?RuntimeError {
-    defer deferred_error = null;
-    return deferred_error;
+    const vm = active_vm orelse return null;
+    defer vm.deferred_native_error = null;
+    return vm.deferred_native_error;
 }
 
 // php_libxml_internal_error_handler_ex
@@ -719,7 +726,7 @@ fn internalErrorHandler(vm: *VM, error_type: ErrorLevel, ctx: ?*anyopaque, msg: 
             .error_ => docref(vm, E_WARNING, "{s}", .{text}),
         };
         result catch |err| {
-            if (deferred_error == null) deferred_error = err;
+            deferError(err);
         };
     }
 }
@@ -809,7 +816,7 @@ fn quietStatFails(vm: *VM, path: []const u8) bool {
     if (local.len == 0) return true;
     // the plain wrapper's stat checks open_basedir quietly
     if (!(open_basedir.check(vm, activeFunction(vm), local, false) catch false)) return true;
-    _ = @import("../../sys.zig").stat(local) catch return true;
+    _ = platform.statPath(local) catch return true;
     return false;
 }
 
@@ -818,7 +825,7 @@ fn openWrapper(vm: *VM, filename: [*:0]const u8, mode: []const u8, read_only: bo
     const name = std.mem.span(filename);
     if (hasPercentNul(name)) {
         docref(vm, E_WARNING, "URI must not contain percent-encoded NUL bytes", .{}) catch |err| {
-            if (deferred_error == null) deferred_error = err;
+            deferError(err);
         };
         return null;
     }
@@ -844,7 +851,7 @@ fn openWrapper(vm: *VM, filename: [*:0]const u8, mode: []const u8, read_only: bo
     const g = globals(vm);
     const context: ?Value = if (g.stream_context == .resource) g.stream_context else null;
     const opened = filesystem.openStreamValue(&ctx, resolved, mode, context) catch |err| {
-        if (deferred_error == null) deferred_error = err;
+        deferError(err);
         return null;
     };
     const v = opened orelse return null;
@@ -859,7 +866,7 @@ fn ioRead(context: ?*anyopaque, buffer: [*c]u8, len: c_int) callconv(.c) c_int {
     if (len <= 0) return 0;
     var ctx = ioCtx(io.vm);
     const n = filesystem.streamReadInto(&ctx, io.stream, buffer[0..@intCast(len)]) catch |err| {
-        if (deferred_error == null) deferred_error = err;
+        deferError(err);
         return -1;
     };
     return @intCast(n orelse return -1);
@@ -870,7 +877,7 @@ fn ioWrite(context: ?*anyopaque, buffer: [*c]const u8, len: c_int) callconv(.c) 
     if (len <= 0) return 0;
     var ctx = ioCtx(io.vm);
     const n = filesystem.streamWrite(&ctx, io.stream, buffer[0..@intCast(len)]) catch |err| {
-        if (deferred_error == null) deferred_error = err;
+        deferError(err);
         return -1;
     };
     return @intCast(n orelse return -1);
@@ -918,7 +925,7 @@ fn outputBufferCreateFilename(uri: [*c]const u8, encoder: c.xmlCharEncodingHandl
     const name = span(uri);
     if (hasPercentNul(name)) {
         docref(vm, E_WARNING, "URI must not contain percent-encoded NUL bytes", .{}) catch |err| {
-            if (deferred_error == null) deferred_error = err;
+            deferError(err);
         };
         return failOutput(encoder);
     }
@@ -978,7 +985,7 @@ fn externalEntityLoader(vm: *VM, url: [*c]const u8, id: [*c]const u8, context: c
     const callback = vm.libxml_entity_loader;
     if (callback == .null) return if (default_entity_loader) |f| f(url, id, context) else null;
     return userEntityLoader(vm, callback, url, id, context) catch |err| {
-        if (deferred_error == null) deferred_error = err;
+        deferError(err);
         return null;
     };
 }
@@ -1326,7 +1333,7 @@ pub fn register(vm: *VM, a: std.mem.Allocator) !void {
     const cs = &vm.php_constants;
     try cs.put(a, "LIBXML_VERSION", .{ .int = c.LIBXML_VERSION });
     try cs.put(a, "LIBXML_DOTTED_VERSION", .{ .string = Value.String.borrowed(c.LIBXML_DOTTED_VERSION) });
-    try cs.put(a, "LIBXML_LOADED_VERSION", .{ .string = Value.String.borrowed(span(c.xmlParserVersion)) });
+    try cs.put(a, "LIBXML_LOADED_VERSION", .{ .string = Value.String.borrowed(span(zphp_libxml_parser_version())) });
     const longs = .{
         .{ "LIBXML_RECOVER", c.XML_PARSE_RECOVER },
         .{ "LIBXML_NOENT", c.XML_PARSE_NOENT },
