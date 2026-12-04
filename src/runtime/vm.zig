@@ -14696,6 +14696,11 @@ pub const VM = struct {
                     if (obj_val == .object) {
                         var obj = obj_val.object;
                         const lazy_pinned = obj.lazy != null and obj.refcount > 0 and self.pinLazyOperand(obj);
+                        // a temporary an object's own read handler made
+                        // (`$sxe->a->b`) is freed as the read ends, as
+                        // FREE_OP1 does, before the next read allocates
+                        const native_temp = obj.refcount == 0 and self.nativeObjectOwner(obj) != null;
+                        defer if (native_temp and self.hasPendingReleases()) self.drainPendingDestruct();
                         obj.refcount +%= 1;
                         defer self.objUnpin(obj_val.object);
                         defer if (lazy_pinned) self.unpinLazyOperand();
